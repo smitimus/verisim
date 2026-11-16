@@ -19,11 +19,14 @@ Two halves are pinned here:
   2. every coupon seed (and every pass over an existing catalogue) leaves
      `max_uses` populated.
 
-The connection stub below is deliberately a *ledger*: it answers the two
-queries `_record_loyalty_points` runs and raises on any other SQL, so a change
-to the production query fails here instead of silently passing.
+The ledger fake (`loyalty_fakes.FakeLedger`) holds the rows and applies the
+production rules — the instant of a row is its parent transaction's, the
+balance is a running sum in `(instant, pt_id)` order — and raises on any SQL it
+does not recognise, so a change to a production query fails here instead of
+silently passing. The chain itself (one row's balance against the member's whole
+prefix) is the sibling suite's subject: `test_loyalty_chain.py` (t_4df9f782).
 """
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -34,103 +37,27 @@ import pytest
 import grocery.generator.models.pos as pos
 from grocery.generator.config import Config
 
-
-# ---------------------------------------------------------------------------
-# A connection stub that actually holds the loyalty ledger
-# ---------------------------------------------------------------------------
-
-class _LedgerCursor:
-    def __init__(self, conn):
-        self.conn = conn
-        self.closed = False
-        self.rowcount = 0
-        self._row = None
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        # A real psycopg2 cursor cannot be reused after its block. Closing here
-        # is what turns "wrote after the `with` exited" into a red test.
-        self.closed = True
-        return False
-
-    def execute(self, sql, params=None):
-        if self.closed:
-            raise RuntimeError("cursor used after its `with` block closed it")
-        q = " ".join(sql.split())
-        if q.startswith("SELECT points_balance, tier FROM pos.loyalty_members"):
-            member = self.conn.members.get(str(params[0]))
-            self._row = ((member['points_balance'], member['tier'])
-                         if member else None)
-        elif "COALESCE(SUM(points_earned - points_redeemed)" in q:
-            member_id = str(params[0])
-            self._row = (sum(row[2] - row[3] for row in self.conn.rows
-                             if row[0] == member_id),)
-        elif q.startswith("UPDATE pos.loyalty_members"):
-            balance, tier, member_id = params
-            member = self.conn.members[str(member_id)]
-            member['points_balance'] = balance
-            member['tier'] = tier
-            self.rowcount = 1
-        else:
-            raise AssertionError(
-                f"_record_loyalty_points ran an unexpected statement: {q}")
-
-    def fetchone(self):
-        return self._row
-
-    def fetchall(self):
-        return []
+from .loyalty_fakes import FakeLedger, apply_execute_values, ticket
 
 
-class _LedgerConn:
-    """Member table + point ledger, in insertion order."""
-
-    def __init__(self, opening_balances):
-        self.members = {
-            member_id: {'points_balance': balance, 'tier': tier}
-            for member_id, (balance, tier) in opening_balances.items()
-        }
-        self.rows = []
-        self.commits = 0
-        # seed_loyalty_members writes the opening balance as a `bonus` row, so
-        # the ledger's sum equals the member's balance from the start.
-        for member_id, (balance, _) in opening_balances.items():
-            if balance:
-                self.rows.append((member_id, None, balance, 0, 'bonus', balance))
-
-    def cursor(self, *a, **k):
-        return _LedgerCursor(self)
-
-    def commit(self):
-        self.commits += 1
-
-    # -- helpers -----------------------------------------------------------
-    def rows_for(self, member_id):
-        return [row for row in self.rows if row[0] == member_id]
-
-
-def _txn(txn_id, member_id, total):
+def _txn(txn_id, member_id, total, instant=None):
     """A `txn_records` row — only the fields _record_loyalty_points reads."""
-    return (txn_id, 'loc-1', 'emp-1', member_id, None,
-            0.0, 0.0, 0.0, 0.0, total, 'normal')
+    return ticket(txn_id, member_id, total,
+                  instant or datetime(2026, 1, 1, 10, 0))
 
 
 def _run(conn, txns, cfg=None, scenario=None):
     cfg = cfg or Config()
     scenario = scenario or SimpleNamespace(loyalty_redemption_modifier=1.0)
-
-    def _capture(cur, sql, records, template=None):
-        assert 'loyalty_point_transactions' in sql
-        conn.rows.extend(records)
-
-    with patch.object(pos, 'execute_values', side_effect=_capture):
+    conn.add_tickets(txns)
+    with patch.object(pos, 'execute_values',
+                      side_effect=apply_execute_values(conn)):
         pos._record_loyalty_points(conn, txns, cfg, scenario)
 
 
-def _tickets(member_id, count, total=40.0, start=0):
-    return [_txn(f'txn-{start + i}', member_id, total) for i in range(count)]
+def _tickets(member_id, count, total=40.0, start=0, instant=None):
+    return [_txn(f'txn-{start + i}', member_id, total, instant)
+            for i in range(count)]
 
 
 # ---------------------------------------------------------------------------
@@ -139,40 +66,41 @@ def _tickets(member_id, count, total=40.0, start=0):
 
 def test_each_row_is_exactly_one_of_earn_or_redeem():
     random.seed(11)
-    conn = _LedgerConn({'m1': (5000, 'gold')})
+    conn = FakeLedger({'m1': (5000, 'gold')})
     cfg = Config()
     cfg.loyalty.redemption_rate = 0.5          # so the sample is not all earns
 
     _run(conn, _tickets('m1', 200), cfg)
 
-    redemption_rows = [r for r in conn.rows if r[4] == 'redemption']
+    redemption_rows = [r for r in conn.rows if r.reason == 'redemption']
     assert redemption_rows, "no redemption row was ever written"
     for row in conn.rows:
-        assert (row[2] > 0) != (row[3] > 0), f"row is not earn-XOR-redeem: {row}"
-        if row[3] > 0:
-            assert row[4] == 'redemption'
+        assert (row.points_earned > 0) != (row.points_redeemed > 0), (
+            f"row is not earn-XOR-redeem: {row}")
+        if row.points_redeemed > 0:
+            assert row.reason == 'redemption'
         else:
-            assert row[4] in ('purchase', 'tier_upgrade', 'bonus')
+            assert row.reason in ('purchase', 'tier_upgrade', 'bonus')
 
 
 def test_redemption_never_exceeds_the_balance_at_that_point():
     random.seed(3)
-    conn = _LedgerConn({'m1': (700, 'silver')})
+    conn = FakeLedger({'m1': (700, 'silver')})
     cfg = Config()
     cfg.loyalty.redemption_rate = 0.9
 
     _run(conn, _tickets('m1', 120, total=25.0), cfg)
 
     running = 0
-    for row in conn.rows:
-        _, _, earned, redeemed, _, balance_after = row
-        if redeemed:
-            assert redeemed <= running, (
-                f"redeemed {redeemed} with only {running} on hand")
-        running = running + earned - redeemed
-        assert balance_after == running, (
-            f"balance_after {balance_after} is not the ledger running total {running}")
-        assert balance_after >= 0
+    for row in conn.chain('m1'):
+        if row.points_redeemed:
+            assert row.points_redeemed <= running, (
+                f"redeemed {row.points_redeemed} with only {running} on hand")
+        running = running + row.points_earned - row.points_redeemed
+        assert row.balance_after == running, (
+            f"balance_after {row.balance_after} is not the ledger running "
+            f"total {running}")
+        assert row.balance_after >= 0
 
 
 def test_redemption_is_written_before_the_earn_for_the_same_ticket():
@@ -180,18 +108,22 @@ def test_redemption_is_written_before_the_earn_for_the_same_ticket():
 
     `assert_loyalty_points_balance` orders same-instant rows by balance_after,
     so the redeem row must be the LOWER one — the shopper spends at the till
-    and the sale credits points afterwards.
+    and the sale credits points afterwards. `(instant, pt_id)` is the canonical
+    order, so the write order has to survive into it.
     """
     random.seed(5)
-    conn = _LedgerConn({'m1': (900, 'silver')})
+    conn = FakeLedger({'m1': (900, 'silver')})
     cfg = Config()
     cfg.loyalty.redemption_rate = 1.0
 
     _run(conn, [_txn('txn-a', 'm1', 60.0)], cfg)
 
-    rows = conn.rows[1:]  # skip the opening bonus row
-    assert [r[4] for r in rows] == ['redemption', 'purchase']
-    assert rows[0][5] < rows[1][5], "the redemption must land below the earn"
+    rows = [r for r in conn.chain('m1') if r.reason != 'bonus']
+    assert [r.reason for r in rows] == ['redemption', 'purchase']
+    assert rows[0].balance_after < rows[1].balance_after, (
+        "the redemption must land below the earn")
+    assert rows[0].pt_id < rows[1].pt_id, (
+        "the written order must also be the (instant, pt_id) order")
 
 
 # ---------------------------------------------------------------------------
@@ -200,12 +132,12 @@ def test_redemption_is_written_before_the_earn_for_the_same_ticket():
 
 def test_default_rate_keeps_redemptions_rare():
     random.seed(17)
-    conn = _LedgerConn({'m1': (20000, 'platinum')})
+    conn = FakeLedger({'m1': (20000, 'platinum')})
     tickets = _tickets('m1', 2000, total=40.0)
 
     _run(conn, tickets)  # Config() defaults: loyalty.redemption_rate = 0.03
 
-    redemptions = sum(1 for r in conn.rows if r[3] > 0)
+    redemptions = sum(1 for r in conn.rows if r.points_redeemed > 0)
     assert redemptions > 0, "the default mix still never redeems"
     assert redemptions < len(tickets) * 0.10, (
         f"{redemptions} redemptions in {len(tickets)} tickets is not a few percent")
@@ -213,20 +145,20 @@ def test_default_rate_keeps_redemptions_rare():
 
 def test_zero_rate_writes_no_redemption_row():
     random.seed(23)
-    conn = _LedgerConn({'m1': (5000, 'gold')})
+    conn = FakeLedger({'m1': (5000, 'gold')})
     cfg = Config()
     cfg.loyalty.redemption_rate = 0.0
 
     _run(conn, _tickets('m1', 50), cfg)
 
-    assert not [r for r in conn.rows if r[3] > 0]
+    assert not [r for r in conn.rows if r.points_redeemed > 0]
     assert len(conn.rows) == 51  # opening bonus + one earn per ticket
 
 
 def test_a_balance_below_the_minimum_never_redeems():
     """A member who cannot afford the smallest redemption pays as usual."""
     random.seed(29)
-    conn = _LedgerConn({'m1': (50, 'bronze')})   # < redemption_points_min (100)
+    conn = FakeLedger({'m1': (50, 'bronze')})   # < redemption_points_min (100)
     cfg = Config()
     cfg.loyalty.redemption_rate = 1.0
 
@@ -234,19 +166,19 @@ def test_a_balance_below_the_minimum_never_redeems():
     # the 100-point floor the whole way, so no redemption is ever drawn.
     _run(conn, _tickets('m1', 20, total=1.0), cfg)
 
-    assert not [r for r in conn.rows if r[3] > 0]
+    assert not [r for r in conn.rows if r.points_redeemed > 0]
     assert conn.members['m1']['points_balance'] == 70
 
 
 def test_redemption_is_capped_by_what_the_ticket_is_worth():
     random.seed(31)
-    conn = _LedgerConn({'m1': (100000, 'platinum')})
+    conn = FakeLedger({'m1': (100000, 'platinum')})
     cfg = Config()
     cfg.loyalty.redemption_rate = 1.0
 
     _run(conn, _tickets('m1', 40, total=5.0), cfg)
 
-    redeemed = [r[3] for r in conn.rows if r[3] > 0]
+    redeemed = [r.points_redeemed for r in conn.rows if r.points_redeemed > 0]
     assert redeemed
     assert max(redeemed) <= int(5.0 * pos.REDEMPTION_POINTS_PER_DOLLAR)
     assert all(amount % pos.REDEMPTION_POINT_STEP == 0 for amount in redeemed)
@@ -259,10 +191,10 @@ def test_redemption_is_capped_by_what_the_ticket_is_worth():
 def test_redemption_rush_modifier_raises_the_redemption_count():
     def run_with(modifier):
         random.seed(41)
-        conn = _LedgerConn({'m1': (50000, 'platinum')})
+        conn = FakeLedger({'m1': (50000, 'platinum')})
         scenario = SimpleNamespace(loyalty_redemption_modifier=modifier)
         _run(conn, _tickets('m1', 800, total=40.0), None, scenario)
-        return sum(1 for r in conn.rows if r[3] > 0)
+        return sum(1 for r in conn.rows if r.points_redeemed > 0)
 
     baseline = run_with(1.0)
     rushed = run_with(6.0)      # Config().scenarios.redemption_rush_modifier
@@ -272,7 +204,7 @@ def test_redemption_rush_modifier_raises_the_redemption_count():
 
 def test_member_balance_tracks_the_ledger_and_never_goes_negative():
     random.seed(47)
-    conn = _LedgerConn({'m1': (800, 'silver'), 'm2': (60, 'bronze')})
+    conn = FakeLedger({'m1': (800, 'silver'), 'm2': (60, 'bronze')})
     cfg = Config()
     cfg.loyalty.redemption_rate = 0.6
 
@@ -280,22 +212,24 @@ def test_member_balance_tracks_the_ledger_and_never_goes_negative():
     _run(conn, txns, cfg)
 
     for member_id in ('m1', 'm2'):
-        ledger_total = sum(r[2] - r[3] for r in conn.rows_for(member_id))
+        ledger_total = sum(r.points_earned - r.points_redeemed
+                           for r in conn.rows_for(member_id))
         assert conn.members[member_id]['points_balance'] == ledger_total
         assert conn.members[member_id]['points_balance'] >= 0
+    assert not conn.balance_mismatches()
 
 
 def test_a_redemption_never_demotes_a_tier():
     """Taking points back does not take the tier back."""
     random.seed(53)
     # Platinum by tier, but only 200 points on hand.
-    conn = _LedgerConn({'m1': (200, 'platinum')})
+    conn = FakeLedger({'m1': (200, 'platinum')})
     cfg = Config()
     cfg.loyalty.redemption_rate = 1.0
 
     _run(conn, _tickets('m1', 30, total=20.0), cfg)
 
-    assert [r for r in conn.rows if r[3] > 0], "no redemption was drawn"
+    assert [r for r in conn.rows if r.points_redeemed > 0], "no redemption was drawn"
     assert conn.members['m1']['tier'] == 'platinum'
 
 

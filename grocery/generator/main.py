@@ -1419,6 +1419,26 @@ def run_backfill(conn, cfg, state, locations, employees, departments,
     # Reconcile once here so a freshly loaded database reads exactly correct.
     pos.reconcile_promotions(conn)
 
+    # ... and the loyalty ledger's chain, from the pass's first instant to the
+    # end of the member histories it touches (t_4df9f782). A forced backfill
+    # empties the window's `pos.loyalty_point_transactions` rows; the rows
+    # written AFTER the window were funded by those, so re-writing the window
+    # re-draws its earnings against a chain that no longer exists. Settling the
+    # whole pass — not just the members each hour happened to touch — is what
+    # covers a member whose rows in the window were deleted and not re-written.
+    # On a fresh seed this is a no-op (the writer's forward chain is already
+    # this chain); on a narrow forced replay it is the repair.
+    if start is not None:
+        settled = pos.settle_loyalty_ledger(
+            conn, datetime(start.year, start.month, start.day))
+        if any(settled.values()):
+            log.info(
+                "Loyalty ledger settled from %s: %d balance(s) re-derived, "
+                "%d redemption(s) cut back to what the chain affords, "
+                "%d member balance(s) re-derived, %d tier(s) raised",
+                start, settled['rows_rechained'], settled['redemptions_reduced'],
+                settled['members_rebalanced'], settled['tier_changes'])
+
     # Dimension every loyalty card the backfill just wrote, in ONE pass over
     # the whole set — deliberately NOT per day. `plan_households` groups cards
     # by walking them in signup order and deciding, per card, whether it joins

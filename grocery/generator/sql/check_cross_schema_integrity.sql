@@ -344,6 +344,65 @@ SELECT coupon_id, code, uses_count
             FROM pos.coupons
             WHERE max_uses IS NULL;
 
+-- [HARD-42] pos.loyalty_point_transactions — balance_after is the member's chain up to that row
+-- The ledger is a CHAIN, and HARD-40 could only see one row at a time — the
+-- sign, not the arithmetic. `balance_after` must equal the sum of
+-- `points_earned - points_redeemed` over that member's rows AT OR BEFORE it,
+-- in the ledger's canonical order: `(transaction_dt, pt_id)`, with an opening
+-- `bonus` row (no transaction) ahead of everything (hence `-infinity`).
+--
+-- The order is not incidental. `_record_loyalty_points` used to derive
+-- `balance_after` from a whole-ledger SUM, so a forced backfill of a window
+-- narrower than a member's history re-derived the replayed rows against rows
+-- that came later and were funded by the rows the clear had just deleted: 0
+-- offenders on one pass over 14..16, **11** after a one-day replay (one member
+-- at -399), on the supported force-backfill path (t_4df9f782). The writer now
+-- anchors on "rows strictly before this instant" and `settle_loyalty_ledger`
+-- re-derives everything from a pass's start, so this holds by construction;
+-- it is asserted because "by construction" is exactly what the next writer
+-- will break.
+--
+-- Completed-day filter: a row's prefix is entirely in the past, so today's
+-- rows are excluded rather than checked against a chain that realtime is still
+-- extending (the harness requires the filter on any time-bounded column).
+SELECT pt_id, member_id, balance_after, chain
+            FROM (
+                SELECT lpt.pt_id, lpt.member_id, lpt.balance_after,
+                       SUM(lpt.points_earned - lpt.points_redeemed) OVER (
+                           PARTITION BY lpt.member_id
+                           ORDER BY COALESCE(t.transaction_dt,
+                                             TIMESTAMPTZ '-infinity'),
+                                    lpt.pt_id
+                           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                       ) AS chain
+                FROM pos.loyalty_point_transactions lpt
+                LEFT JOIN pos.transactions t
+                       ON t.transaction_id = lpt.transaction_id
+                WHERE t.transaction_dt IS NULL
+                   OR t.transaction_dt < CURRENT_DATE
+            ) s
+            WHERE balance_after <> chain;
+
+-- [HARD-43] pos.loyalty_members.points_balance is the end of the member's ledger
+-- `points_balance` is a STATE column that nothing unwinds: the forced-backfill
+-- clear deletes a window's ledger rows and leaves the member row holding the
+-- points those rows earned, so the two disagree by the whole of the deleted
+-- window (t_4df9f782). It is now DERIVED — recomputed from the ledger at the
+-- end of every backfill pass and after every batch — so the invariant is that
+-- the column is the member's ledger total, full stop. Measured 0 offenders on
+-- a healthy data dir (815,955 rows) and 300 of 300 after a narrow replay with
+-- the old code.
+SELECT lm.member_id, lm.points_balance,
+                   COALESCE(l.total, 0) AS ledger_total
+            FROM pos.loyalty_members lm
+            LEFT JOIN (
+                SELECT lpt.member_id,
+                       SUM(lpt.points_earned - lpt.points_redeemed)::INT AS total
+                FROM pos.loyalty_point_transactions lpt
+                GROUP BY lpt.member_id
+            ) l ON l.member_id = lm.member_id
+            WHERE lm.points_balance <> COALESCE(l.total, 0);
+
 -- --------------------------------------------------------------------------
 -- SEMANTIC_TYPE — ordering.store_orders.store_location_id must be a STORE location
 -- --------------------------------------------------------------------------

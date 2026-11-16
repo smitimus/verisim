@@ -9,7 +9,7 @@ import logging
 from datetime import datetime, date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from typing import List, Dict, Optional, Tuple
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from faker import Faker
 from psycopg2.extras import execute_values
@@ -1315,15 +1315,289 @@ def _draw_redemption(cfg: Config, scenario, transaction_total: float,
     return random.randint(min(floor_steps, steps), steps) * REDEMPTION_POINT_STEP
 
 
+# ---------------------------------------------------------------------------
+# The loyalty ledger's chain (t_4df9f782)
+# ---------------------------------------------------------------------------
+#
+# `pos.loyalty_point_transactions` carries no timestamp of its own: a row's
+# INSTANT is its parent transaction's `transaction_dt`, and an opening-balance
+# row (`reason = 'bonus'`, `transaction_id IS NULL`, written by
+# `seed_loyalty_members`) precedes every transaction — it is pre-history, not
+# "later than everything", which is why the instant coalesces to `-infinity`.
+#
+# `(instant, pt_id)` is the ledger's ONE canonical order, and two properties
+# follow from it:
+#
+#     balance_after(row) == SUM(points_earned - points_redeemed) over that
+#                           member's rows at or before it, and never negative.
+#
+# HARD-40 asserts the sign, HARD-42 the chain. `_record_loyalty_points` writes
+# the chain forward, `settle_loyalty_ledger` re-derives it over a window it did
+# not write — which is what a FORCED BACKFILL needs: the clear deletes one
+# day's rows, so every row AFTER that day was funded by points that no longer
+# exist.
+
+# The instant of a ledger row. `-infinity` for an opening balance: a row that
+# names no transaction is older than every transaction by definition.
+_LOYALTY_INSTANT = "COALESCE(t.transaction_dt, TIMESTAMPTZ '-infinity')"
+
+# What a member holds STRICTLY BEFORE `since`. This is the only anchor a writer
+# may spend against — a whole-ledger SUM is what let a replayed day inherit a
+# balance funded by rows written later (t_4df9f782).
+_LOYALTY_ANCHOR_SQL = f"""
+    SELECT lpt.member_id,
+           COALESCE(SUM(lpt.points_earned - lpt.points_redeemed)::INT, 0) AS committed
+    FROM pos.loyalty_point_transactions lpt
+    LEFT JOIN pos.transactions t ON t.transaction_id = lpt.transaction_id
+    WHERE lpt.member_id = ANY(%(members)s::uuid[])
+      AND {_LOYALTY_INSTANT} < %(since)s::timestamptz
+    GROUP BY lpt.member_id
+"""
+
+# Re-derive `balance_after` for every row at or after `since`, seeded with the
+# anchor, in the canonical order. Set-based on purpose: one window function
+# over the affected slice, not a row-by-row walk.
+_LOYALTY_CHAIN_SQL = f"""
+    WITH scoped AS (
+        SELECT lpt.pt_id, lpt.member_id,
+               lpt.points_earned - lpt.points_redeemed AS net,
+               {_LOYALTY_INSTANT} AS instant,
+               lpt.balance_after
+        FROM pos.loyalty_point_transactions lpt
+        LEFT JOIN pos.transactions t ON t.transaction_id = lpt.transaction_id
+        WHERE {_LOYALTY_INSTANT} >= %(since)s::timestamptz
+          AND (%(members)s::uuid[] IS NULL
+               OR lpt.member_id = ANY(%(members)s::uuid[]))
+    ), anchored AS (
+        SELECT s.*, COALESCE(a.base, 0) AS base
+        FROM scoped s
+        LEFT JOIN (
+            SELECT lpt.member_id,
+                   SUM(lpt.points_earned - lpt.points_redeemed) AS base
+            FROM pos.loyalty_point_transactions lpt
+            LEFT JOIN pos.transactions t ON t.transaction_id = lpt.transaction_id
+            WHERE {_LOYALTY_INSTANT} < %(since)s::timestamptz
+              AND (%(members)s::uuid[] IS NULL
+                   OR lpt.member_id = ANY(%(members)s::uuid[]))
+            GROUP BY lpt.member_id
+        ) a ON a.member_id = s.member_id
+    ), chain AS (
+        SELECT pt_id,
+               base + SUM(net) OVER (
+                   PARTITION BY member_id ORDER BY instant, pt_id
+                   ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS balance_after
+        FROM anchored
+    )
+    UPDATE pos.loyalty_point_transactions lpt
+    SET balance_after = c.balance_after
+    FROM chain c
+    WHERE lpt.pt_id = c.pt_id
+      AND lpt.balance_after <> c.balance_after
+"""
+
+# Members whose chain the re-derivation left below zero: the rows to walk.
+_LOYALTY_NEGATIVE_SQL = f"""
+    SELECT DISTINCT lpt.member_id
+    FROM pos.loyalty_point_transactions lpt
+    LEFT JOIN pos.transactions t ON t.transaction_id = lpt.transaction_id
+    WHERE {_LOYALTY_INSTANT} >= %(since)s::timestamptz
+      AND (%(members)s::uuid[] IS NULL
+           OR lpt.member_id = ANY(%(members)s::uuid[]))
+      AND lpt.balance_after < 0
+"""
+
+_LOYALTY_MEMBER_ROWS_SQL = f"""
+    SELECT lpt.pt_id, lpt.points_earned, lpt.points_redeemed, lpt.balance_after
+    FROM pos.loyalty_point_transactions lpt
+    LEFT JOIN pos.transactions t ON t.transaction_id = lpt.transaction_id
+    WHERE lpt.member_id = %(member)s::uuid
+      AND {_LOYALTY_INSTANT} >= %(since)s::timestamptz
+    ORDER BY {_LOYALTY_INSTANT}, lpt.pt_id
+"""
+
+# `points_balance` is DERIVED, not state: it is the end of the member's own
+# ledger chain. Recomputed at the end of a pass so a replayed window cannot
+# leave it disagreeing with the ledger by the whole of the deleted window.
+_LOYALTY_MEMBER_SQL = """
+    UPDATE pos.loyalty_members lm
+    SET points_balance = t.total, updated_at = NOW()
+    FROM (
+        SELECT lm2.member_id,
+               COALESCE(SUM(lpt.points_earned - lpt.points_redeemed)::INT, 0) AS total
+        FROM pos.loyalty_members lm2
+        LEFT JOIN pos.loyalty_point_transactions lpt
+               ON lpt.member_id = lm2.member_id
+        WHERE (%(members)s::uuid[] IS NULL
+               OR lm2.member_id = ANY(%(members)s::uuid[]))
+        GROUP BY lm2.member_id
+    ) t
+    WHERE lm.member_id = t.member_id
+      AND lm.points_balance <> t.total
+    RETURNING lm.member_id, lm.tier, lm.points_balance
+"""
+
+
+def _tier_for(balance: int) -> str:
+    """The tier a balance has EARNED."""
+    for tier in reversed(TIER_ORDER):
+        if balance >= TIER_THRESHOLDS[tier]:
+            return tier
+    return 'bronze'
+
+
+def _raise_tier(current: str, balance: int) -> str:
+    """`current`, or the tier `balance` earns — never a demotion.
+
+    A program that takes points back does not take the tier back, and a
+    re-derived (lower) balance must not either: that is the rule the old inline
+    threshold comparison in `_record_loyalty_points` encoded.
+    """
+    current = current or 'bronze'
+    earned = _tier_for(balance)
+    if TIER_THRESHOLDS.get(earned, 0) <= TIER_THRESHOLDS.get(current, 0):
+        return current
+    return earned
+
+
+def _ordered_pt_ids(count: int) -> List[UUID]:
+    """`count` pt_ids whose ASCENDING order is the order they are handed out.
+
+    The DDL defaults `pt_id` to `gen_random_uuid()`, so sorting a member's
+    same-instant rows by it sorts them by a random number — and then the chain
+    on disk is a permutation of the chain the writer computed, which no later
+    re-derivation can reproduce and data-lab's
+    `assert_loyalty_points_balance` cannot read. Keep the 96 random high bits
+    (uniqueness across batches, so a later batch never sorts below an earlier
+    one) and count in the low 32: `(instant, pt_id)` becomes
+    `(instant, write order)`, so a redemption written before its ticket's earn
+    sorts before it.
+    """
+    base = uuid4().int & ~0xFFFFFFFF
+    return [UUID(int=base | i) for i in range(count)]
+
+
+def _clamp_unfundable_redemptions(conn, member_ids: List[str], since) -> int:
+    """Cut back every redemption the re-derived chain cannot fund.
+
+    A forced backfill of a window NARROWER than a member's history re-draws the
+    window's earnings from new random baskets, so the rows written AFTER the
+    window were funded by points that were just replaced. The redemption amount
+    is the part that is now wrong — reduce it to what the chain affords, so
+    `balance_after` stays a real balance instead of going negative (the defect
+    HARD-40 caught: 0 offenders on one pass, 11 after a narrow replay).
+
+    Sequential by nature (a clamped redemption moves every later balance), so
+    this walks the members the set-based pass flagged — normally none at all.
+    """
+    reduced = 0
+    updates = []
+    for member_id in member_ids:
+        params = {'since': since, 'members': [member_id], 'member': member_id}
+        with conn.cursor() as cur:
+            cur.execute(_LOYALTY_ANCHOR_SQL, params)
+            row = cur.fetchone()
+            running = int(row[1]) if row else 0
+            cur.execute(_LOYALTY_MEMBER_ROWS_SQL, params)
+            rows = cur.fetchall()
+        for pt_id, earned, redeemed, old_balance in rows:
+            before = running
+            spent = redeemed
+            if redeemed > before:
+                spent = before
+                reduced += 1
+            running = before + earned - spent
+            if running != old_balance or spent != redeemed:
+                updates.append((str(pt_id), running, spent))
+    if updates:
+        with conn.cursor() as cur:
+            execute_values(cur, """
+                UPDATE pos.loyalty_point_transactions lpt
+                SET balance_after = v.balance_after, points_redeemed = v.redeemed
+                FROM (VALUES %s) AS v(pt_id, balance_after, redeemed)
+                WHERE lpt.pt_id = v.pt_id::uuid
+            """, updates, template="(%s::uuid,%s,%s)")
+    return reduced
+
+
+def settle_loyalty_ledger(conn, since, member_ids=None) -> Dict[str, int]:
+    """Re-derive the loyalty chain from `since` and make the member columns agree.
+
+    Three steps, in this order, because each depends on the one before:
+
+    1. `balance_after` of every row at or after `since` = the anchor (what the
+       member held strictly before `since`) plus the running sum in canonical
+       order. This is what repairs the tail of a member history when an earlier
+       window was cleared: those rows keep their amounts, and their balance is
+       re-derived from the rows that survived.
+    2. a redemption the new chain cannot fund is cut back to what it can (step
+       1 leaves it negative, which is not a balance at all); see
+       `_clamp_unfundable_redemptions`.
+    3. `pos.loyalty_members.points_balance` = the end of the chain, and the
+       tier is raised to match — never lowered.
+
+    `member_ids=None` settles every member with a row at or after `since`; pass
+    a list for the members a single batch just wrote (that is what keeps a
+    forward tick free — its tail is empty, so the pass changes nothing).
+
+    Idempotent. Callers: `_record_loyalty_points` (one batch) and
+    `run_backfill` (a whole pass, which is what covers a member whose rows in
+    the replayed window were deleted and never re-written).
+    """
+    members = None if member_ids is None else sorted({str(m) for m in member_ids})
+    stats = {'rows_rechained': 0, 'redemptions_reduced': 0,
+             'members_rebalanced': 0, 'tier_changes': 0}
+    if members is not None and not members:
+        return stats
+    params = {'since': since, 'members': members}
+
+    with conn.cursor() as cur:
+        cur.execute(_LOYALTY_CHAIN_SQL, params)
+        # `rowcount` is telemetry, not correctness: a stub cursor that does not
+        # model it must not take the tick loop down (a real cursor always has it).
+        stats['rows_rechained'] = max(0, getattr(cur, 'rowcount', 0) or 0)
+        cur.execute(_LOYALTY_NEGATIVE_SQL, params)
+        negative_members = [str(r[0]) for r in cur.fetchall()]
+
+    if negative_members:
+        stats['redemptions_reduced'] = _clamp_unfundable_redemptions(
+            conn, negative_members, since)
+
+    with conn.cursor() as cur:
+        cur.execute(_LOYALTY_MEMBER_SQL, params)
+        rebalanced = cur.fetchall()
+        stats['members_rebalanced'] = len(rebalanced)
+        tier_rows = []
+        for member_id, tier, balance in rebalanced:
+            wanted = _raise_tier(tier, int(balance or 0))
+            if wanted != tier:
+                tier_rows.append((str(member_id), wanted))
+        if tier_rows:
+            execute_values(cur, """
+                UPDATE pos.loyalty_members lm
+                SET tier = v.tier, updated_at = NOW()
+                FROM (VALUES %s) AS v(member_id, tier)
+                WHERE lm.member_id = v.member_id::uuid
+            """, tier_rows, template="(%s::uuid,%s)")
+            stats['tier_changes'] = len(tier_rows)
+    conn.commit()
+    return stats
+
+
 def _record_loyalty_points(conn, txn_records: list, cfg: Config,
                            scenario=None) -> None:
     """
     For each transaction that had a loyalty member, earn 1 point per dollar and,
     for `loyalty.redemption_rate` of them, spend points at the till — one
-    `pos.loyalty_point_transactions` row per event. Updates the member's
-    points_balance and tier, and computes balance_after as a running sum from
-    committed point_transactions (not from the inflated cumulative member
-    balance).
+    `pos.loyalty_point_transactions` row per event.
+
+    `balance_after` is the running sum of the member's own ledger rows UP TO the
+    row's own instant (t_4df9f782). The anchor is `_LOYALTY_ANCHOR_SQL` — what
+    the member held strictly before this batch — plus what this batch has queued
+    so far, never a whole-ledger SUM. The old SUM was unbounded in time, so a
+    forced backfill of a day that is narrower than a member's history re-derived
+    the replayed rows against rows that came later and were funded by the rows
+    the clear had just deleted: `balance_after` went negative on the fully
+    supported force-backfill path (11 offenders, one member at -399).
 
     Why both directions exist (t_74280120): the ledger only ever CREDITED —
     534,250 earn rows, zero redemption rows, `sum(points_redeemed) = 0` — so
@@ -1331,102 +1605,86 @@ def _record_loyalty_points(conn, txn_records: list, cfg: Config,
     `mart_loyalty_rfm.lifetime_points_redeemed` and both
     redemption-rate marts published 0 or NULL. A points program that never
     pays out is not a program.
-
-    This prevents backfill from writing inflated balance_after values when
-    realtime has already processed chronologically-later transactions.
     """
     # txn_records cols: txn_id[0], location_id[1], employee_id[2], member_id[3],
-    #                   ..., total[9], ...
-    member_txns = [(r[0], r[3], float(r[9])) for r in txn_records if r[3] is not None]
+    #                   transaction_dt[4], ..., total[9], ...
+    member_txns = [(r[0], str(r[3]), float(r[9]), r[4])
+                   for r in txn_records if r[3] is not None]
     if not member_txns:
         return
+    # One batch is one simulated instant (an hour of realtime ticks, or one
+    # backfilled hour) — take the earliest in case a caller ever mixes them.
+    batch_instant = min(t[3] for t in member_txns)
+    member_ids = sorted({t[1] for t in member_txns})
+
+    with conn.cursor() as cur:
+        cur.execute(_LOYALTY_ANCHOR_SQL,
+                    {'members': member_ids, 'since': batch_instant})
+        anchors = {str(r[0]): int(r[1]) for r in cur.fetchall()}
+        cur.execute("SELECT member_id, tier FROM pos.loyalty_members"
+                    " WHERE member_id = ANY(%(members)s::uuid[])",
+                    {'members': member_ids})
+        tiers = {str(r[0]): r[1] for r in cur.fetchall()}
 
     pt_records = []
-    with conn.cursor() as cur:
-        for txn_id, member_id, total in member_txns:
-            points_earned = max(0, int(total))
-            if points_earned == 0:
-                continue
+    running: Dict[str, int] = {}
+    pt_ids = iter(_ordered_pt_ids(len(member_txns) * 2))
+    for txn_id, member_id, total, _instant in member_txns:
+        if member_id not in tiers:
+            continue                  # a card with no member row cannot be posted to
+        points_earned = max(0, int(total))
+        if points_earned == 0:
+            continue
 
-            # Lock the member row so we can update points_balance + tier safely.
-            # Note: points_balance is the global cumulative total (includes
-            # future realtime transactions) — we do NOT use it for balance_after.
-            cur.execute(
-                "SELECT points_balance, tier FROM pos.loyalty_members WHERE member_id = %s::uuid FOR UPDATE",
-                (member_id,)
-            )
-            row = cur.fetchone()
-            if not row:
-                continue
-            current_balance, current_tier = row[0], row[1]
+        # The member's balance at this point in the ledger: everything before
+        # this instant (the anchor), advanced by the rows this batch has already
+        # queued. `running` holds the ABSOLUTE balance, seeded from the anchor
+        # on the member's first row — adding the anchor on every row would
+        # count it once per ticket.
+        available = running.get(member_id)
+        if available is None:
+            available = anchors.get(member_id, 0)
 
-            # Compute balance_after as running sum from committed transactions
-            # plus pending points from the current batch — NOT from the
-            # cumulative member balance (which includes future realtime points).
-            cur.execute("""
-                SELECT COALESCE(SUM(points_earned - points_redeemed)::INT, 0)
-                FROM pos.loyalty_point_transactions
-                WHERE member_id = %s::uuid
-            """, (member_id,))
-            committed = cur.fetchone()[0]
-            # Add pending points from earlier items in this batch for this member
-            pending = sum(p[2] - p[3] for p in pt_records if p[0] == member_id)
-            available = int(committed + pending)
-
-            # Spend points FIRST, then credit the sale. The shopper pays with
-            # points at the till and the purchase credits points afterwards, so
-            # the ledger's balance_after chain rises across the pair. That order
-            # is load-bearing: data-lab's `assert_loyalty_points_balance` orders
-            # same-instant rows by balance_after, and an earn-then-redeem pair
-            # reads as a chain break because the redeem row lands lower.
-            redeemed = _draw_redemption(cfg, scenario, total, available)
-            if redeemed:
-                pt_records.append((
-                    member_id, txn_id, 0, redeemed, 'redemption',
-                    available - redeemed,
-                ))
-
-            # A redemption is part of the member's balance too. `max(0, ...)`
-            # guards a legacy data dir whose member row lags its ledger; the
-            # ledger (`available`) is what bounds the redemption, so the chain
-            # on disk can never go negative.
-            new_balance = max(0, current_balance + points_earned - redeemed)
-
-            # Check tier upgrade. A redemption must never DEMOTE a member: a
-            # program that takes points back does not take the tier back, and
-            # re-deriving from the lower balance would do exactly that.
-            new_tier = current_tier
-            for tier in reversed(TIER_ORDER):
-                if new_balance >= TIER_THRESHOLDS[tier]:
-                    new_tier = tier
-                    break
-            if TIER_THRESHOLDS.get(new_tier, 0) <= TIER_THRESHOLDS.get(current_tier, 0):
-                new_tier = current_tier
-
-            cur.execute("""
-                UPDATE pos.loyalty_members
-                SET points_balance = %s, tier = %s, updated_at = NOW()
-                WHERE member_id = %s::uuid
-            """, (new_balance, new_tier, member_id))
-
-            balance_after = available + points_earned - redeemed
-
+        # Spend points FIRST, then credit the sale. The shopper pays with
+        # points at the till and the purchase credits points afterwards, so
+        # the ledger's balance_after chain rises across the pair. That order
+        # is load-bearing: data-lab's `assert_loyalty_points_balance` orders
+        # same-instant rows by balance_after, and an earn-then-redeem pair
+        # reads as a chain break because the redeem row lands lower.
+        redeemed = _draw_redemption(cfg, scenario, total, available)
+        if redeemed:
+            running[member_id] = available - redeemed
             pt_records.append((
-                member_id, txn_id, points_earned, 0,
-                'tier_upgrade' if new_tier != current_tier else 'purchase',
-                balance_after,
+                next(pt_ids), member_id, txn_id, 0, redeemed, 'redemption',
+                running[member_id],
             ))
+
+        current_tier = tiers[member_id]
+        running[member_id] = available + points_earned
+        tiers[member_id] = _raise_tier(current_tier, running[member_id])
+
+        pt_records.append((
+            next(pt_ids), member_id, txn_id, points_earned, 0,
+            'tier_upgrade' if tiers[member_id] != current_tier else 'purchase',
+            running[member_id],
+        ))
 
     if pt_records:
         with conn.cursor() as cur:
             execute_values(cur, """
                 INSERT INTO pos.loyalty_point_transactions
-                    (member_id, transaction_id, points_earned, points_redeemed,
-                     reason, balance_after)
+                    (pt_id, member_id, transaction_id, points_earned,
+                     points_redeemed, reason, balance_after)
                 VALUES %s
             """, pt_records,
-            template="(%s::uuid,%s::uuid,%s,%s,%s,%s)")
+            template="(%s::uuid,%s::uuid,%s::uuid,%s,%s,%s,%s)")
     conn.commit()
+
+    # The chain the batch wrote is authoritative going forward; this settles it
+    # (and the rows after it, which a replay of an earlier window may have
+    # under-funded) by the same rule. On a forward tick the tail is empty and
+    # the arithmetic above already IS the chain, so the pass writes nothing.
+    settle_loyalty_ledger(conn, batch_instant, member_ids)
 
 
 def _promo_line_indices(cart: List[Dict], promo: Dict, kind: str) -> List[int]:

@@ -580,6 +580,47 @@ ASSERTIONS: List[AssertionSpec] = [
             WHERE max_uses IS NULL
         """,
     ),
+    AssertionSpec(
+        id="HARD-42",
+        dimension="semantic_type",
+        title="pos.loyalty_point_transactions — balance_after is the member's chain up to that row",
+        sql="""
+            SELECT pt_id, member_id, balance_after, chain
+            FROM (
+                SELECT lpt.pt_id, lpt.member_id, lpt.balance_after,
+                       SUM(lpt.points_earned - lpt.points_redeemed) OVER (
+                           PARTITION BY lpt.member_id
+                           ORDER BY COALESCE(t.transaction_dt,
+                                             TIMESTAMPTZ '-infinity'),
+                                    lpt.pt_id
+                           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                       ) AS chain
+                FROM pos.loyalty_point_transactions lpt
+                LEFT JOIN pos.transactions t
+                       ON t.transaction_id = lpt.transaction_id
+                WHERE t.transaction_dt IS NULL
+                   OR t.transaction_dt < CURRENT_DATE
+            ) s
+            WHERE balance_after <> chain
+        """,
+    ),
+    AssertionSpec(
+        id="HARD-43",
+        dimension="semantic_type",
+        title="pos.loyalty_members.points_balance is the end of the member's ledger",
+        sql="""
+            SELECT lm.member_id, lm.points_balance,
+                   COALESCE(l.total, 0) AS ledger_total
+            FROM pos.loyalty_members lm
+            LEFT JOIN (
+                SELECT lpt.member_id,
+                       SUM(lpt.points_earned - lpt.points_redeemed)::INT AS total
+                FROM pos.loyalty_point_transactions lpt
+                GROUP BY lpt.member_id
+            ) l ON l.member_id = lm.member_id
+            WHERE lm.points_balance <> COALESCE(l.total, 0)
+        """,
+    ),
 
     # ---- SEMANTIC TYPE MISMATCHES (NOT FK-enforced) ----------------------
     AssertionSpec(

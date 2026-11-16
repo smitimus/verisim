@@ -490,6 +490,84 @@ were never written:
 Neither change alters the DDL: `max_uses` and `points_redeemed` were already
 there, they simply had no writer.
 
+### The loyalty ledger is a CHAIN, and a forced backfill owns it (t_4df9f782)
+
+`pos.loyalty_point_transactions.balance_after` is not a per-row fact. It is the
+running sum of that member's rows **up to that row**, and the closing sibling of
+the demand-ledger defect above: per-day state whose rewrite is not a function of
+the day alone.
+
+The row's **instant** is its parent transaction's `transaction_dt` — the ledger
+carries no timestamp of its own — and an opening-balance row
+(`reason = 'bonus'`, `transaction_id IS NULL`, written by `seed_loyalty_members`)
+is pre-history, i.e. `TIMESTAMPTZ '-infinity'`, not `NULLS LAST`. `(instant,
+pt_id)` is the ledger's ONE canonical order. Two properties follow, and both are
+asserted:
+
+| assertion | property |
+|---|---|
+| `HARD-40` | one direction per row, and `balance_after` is never negative |
+| `HARD-42` | `balance_after(row)` = Σ(`points_earned - points_redeemed`) over that member's rows at or before it |
+| `HARD-43` | `pos.loyalty_members.points_balance` = the member's whole ledger total |
+
+**What was wrong.** The writer derived the balance from a whole-ledger `SUM`
+with no time bound, so a row written by a backfill inherited whatever the rows
+*written after it* had left behind. `_clear_date_range` (the `force: true`
+backfill) deletes only the requested window, and `points_balance` was state
+nothing unwound. Replaying a window NARROWER than a member's history therefore
+re-derived the replayed rows against rows the clear had just deleted — measured
+on a 3-store scratch dir over 2026-11-14..16: **0** HARD-40 offenders after one
+pass, **11** after a forced clear + rewrite of 2026-11-14 alone (one member at
+-399). Consequently 300 of 300 members then disagreed with their own ledger.
+
+**What the writer does now.**
+
+* the anchor is `_LOYALTY_ANCHOR_SQL` — rows *strictly before* this batch's
+  instant — plus what the batch has queued, never a whole-ledger sum. A batch
+  is one simulated instant, so "strictly before" excludes both the batch's own
+  rows and everything a later pass wrote.
+* `_ordered_pt_ids(count)` hands out ascending `pt_id`s in write order. The DDL
+  defaults `pt_id` to `gen_random_uuid()`, so ordering a member's same-instant
+  rows by it ordered them by a random number: the chain on disk was then a
+  PERMUTATION of the chain the writer computed, and no later re-derivation could
+  reproduce it (measured 1,256 HARD-42 offenders on a clean single pass with
+  random pt_ids). 96 random high bits keep cross-batch uniqueness.
+* `settle_loyalty_ledger(conn, since, member_ids=None)` re-derives the chain from
+  `since` in three steps — set-based window re-derivation, then a clamp of any
+  redemption the re-derived chain cannot fund (the redemption amount is what is
+  wrong, so it is cut back to what the chain affords and `balance_after` stays a
+  real balance), then `points_balance`/tier from the ledger. It runs after every
+  batch, for the members that batch touched (a forward tick's tail is empty, so
+  it writes nothing), and at the END of every backfill pass over the whole
+  window — which is what covers a member whose rows in the replayed window were
+  deleted and never re-written. A member's tier is raised to match, never
+  lowered.
+
+**What a replayed window owes `points_balance`: nothing, it is derived.**
+`pos.loyalty_members.points_balance` is recomputed from the ledger (step 3), so
+it can no longer be the sum of a window that no longer exists. The column stays
+because data-lab and the API read it; it just stopped being state.
+
+**Downstream.** `HARD-42`/`HARD-43` are red on any data dir written before this
+fix (33,482 and — after a narrow replay — 300/300 on the dirs this was measured
+on), by construction: the old rows really are wrong. Two repairs exist and
+neither needs a regeneration of the whole history:
+
+* re-run the affected window with `{"mode":"backfill","force":true}` — the pass
+  settles the chain at its end (and `force:true` requires the clear to work,
+  see the transport note in the follow-up card);
+* `grocery/scripts/fix_loyalty_balance_after_source.sql` — one set-based
+  statement (the same law, in closed form), idempotent, verified from 11 → 0
+  HARD-40 / 3,916 → 0 HARD-42 / 300 → 0 HARD-43 on the dir the old code left
+  behind.
+
+An incremental ingest that watermarks on `created_at` picks the repaired rows
+up, but a repair or a narrow replay changes rows whose *business* date is
+OUTSIDE the window that was asked for (the redemption clamp rewrites the
+surviving tail), so a consumer re-ingesting only the window should re-pull the
+whole `pos.loyalty_point_transactions` for the affected members.
+
+
 ### Generation-order guarantee
 
 `grocery/generator/main.py::run_tick` runs the supply-chain block
