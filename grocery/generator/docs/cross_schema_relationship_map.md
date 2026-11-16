@@ -208,6 +208,7 @@ by any FK or CHECK:
 | `SEMA-11` | `inv.stockout_events.channel` agrees with which parent is set — `pos` ⇔ `pos_transaction_id`, `online` ⇔ `online_order_id` |
 | `SEMA-12` | a POS stockout's parent line exists at exactly `fulfilled_quantity` — the till never rang up more than it could hand over |
 | `SEMA-13` | `inv.sku_demand_daily` reconciles: `requested_units = fulfilled_units + lost_units` |
+| `SEMA-37` | on a closed day, `inv.sku_demand_daily.lost_units` equals the `inv.stockout_events.lost_quantity` written for that (location, product, day) — the ledger is the event feed, aggregated |
 
 The per-line facts live in `inv.stockout_events` (one row per short line, priced
 at the price of record) and the per-store-SKU-day running total in
@@ -821,9 +822,77 @@ No further serializer changes are required for #26–#31.
   them — regenerate via the module's generator snippet, or just re-run the
   pytest which reuses the module).
 
-**Assertion inventory:** 39 hard-FK checks + 37 semantic-type checks + 5
-temporal = 81 (t_2ffb43a0 added `HARD-29`, `SEMA-14`, `SEMA-15`; t_30410dea
-added `SEMA-34`, `SEMA-35`).
+**Assertion inventory:** 39 hard-FK checks + 38 semantic-type checks + 5
+temporal = 82 (t_2ffb43a0 added `HARD-29`, `SEMA-14`, `SEMA-15`; t_30410dea
+added `SEMA-34`, `SEMA-35`; t_7e719944 added `SEMA-37`).
+
+### A re-generated day must not accumulate its own ledger (t_7e719944)
+
+`inv.sku_demand_daily` is written with an ACCUMULATING upsert —
+`lost_units = inv.sku_demand_daily.lost_units + EXCLUDED.lost_units` — and that
+is correct, because a live day has many writers: 120 realtime ticks an hour, or
+one backfill tick per simulated hour. What was missing is the other half of the
+contract: **a day that is written from hour 0 owns a FRESH row**, the same way
+`timeclock.events` and `inv.stockout_events` are emptied before their day is
+rewritten.
+
+Without it a replay added to the day it replaced. Measured 2026-11-16:
+
+| slot | history | ledger lost units | event-feed lost units | ratio |
+|---|---|---|---|---|
+| dev/106 | 30-day window force-backfilled twice | 308,882.6 | 112,041.8 | 2.76 |
+| test/107 | written once, never re-written | 279,515.2 | 279,515.2 | 1.00 |
+
+At (location, product, day) grain dev/106 had 13,356 pairs with
+`events < ledger` and **none** the other way; test/107's only disagreeing pairs
+(625) sat on 2026-10-16, the front of the ledger, where retention had removed
+the ledger's rows for a day the event feed still held. `mart_lost_sales_safety_stock`
+publishes `lost_units` / `lost_value` / `fill_rate` from this table, so on a
+re-ingested slot those read 2-7x high.
+
+Two places now reset the day, and they are the two ways a day can be written
+from nothing:
+
+* `base/api/main.py::_clear_date_range` — the forced-backfill clear — deletes
+  `inv.sku_demand_daily` over the same `demand_date` window it already emptied
+  `inv.stockout_events` for. It cannot be derived from the FK graph (the
+  ledger's only foreign keys are reference data), so
+  `grocery/api/tests/test_clear_range_order.py` names it explicitly.
+* `run_backfill` calls `inventory.reset_demand_ledger_day` for a day whose
+  `plan['day_was_empty']` is true — the pass starts at hour 0 and there is
+  nothing on disk to resume after. A day it *resumes* after its newest row is
+  deliberately not reset: those earlier hours are not rewritten, so their
+  contribution is still the right one.
+
+The refresh-in-place alternative was rejected: a replayed day's
+`requested_units` / `fulfilled_units` are not recoverable from anything that
+survives (the event feed holds only the short falls), so a "correcting" UPDATE
+would have to know which pass wrote what, and the ledger does not carry that.
+
+**`SEMA-37` is the detector.** Both feeds must agree on a closed day, at
+(location, product, day) grain, with a FULL OUTER JOIN so a pair missing from
+either side cannot vanish. Two scoping decisions, both measured: closed days
+only (today is a snapshot of an in-flight pass), and days at or after the first
+day **both** feeds cover — retention trims the front of each table
+independently, so its boundary day is half-retained, not a disagreement.
+`greatest()` ignores NULLs, so an empty ledger against a populated event feed
+still fails.
+
+**What a slot that already holds inflated rows needs.** A plain boot does *not*
+repair them: the day's sales are complete, so `plan_day_write` skips it. The
+supported repair is the same forced backfill that created them —
+`POST /{industry}/generator/start {"mode":"backfill","force":true,
+"backfill_start":…,"backfill_end":…}` over the window — which now clears and
+rewrites the ledger with the day. A fresh data dir also works. `lost_units` could
+be recomputed from `stockout_events`, but `requested_units` / `fulfilled_units`
+cannot, so no in-place SQL repair is offered: half-repairing the row would leave
+`SEMA-13` (`requested = fulfilled + lost`) failing.
+
+**The mirror-image shape is now visible too.** A day whose *ledger* rows were
+deleted while its sales survived (a retention run trimming — but not deleting —
+`sku_demand_daily`) is never revisited by any pass, and it under-reports. Nothing
+regenerates it, but `SEMA-37` fails on it instead of the mart publishing a quiet
+zero.
 
 ### Day completeness is two streams, not one (t_30410dea)
 

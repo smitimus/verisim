@@ -431,6 +431,47 @@ def flush_sales(conn, allowance: 'StockAllowance', sim_dt,
     return len(stockout_records)
 
 
+def reset_demand_ledger_day(conn, day) -> int:
+    """Empty one simulated day out of `inv.sku_demand_daily`. Returns the rows.
+
+    `flush_sales` ACCUMULATES into the ledger (`ON CONFLICT ... DO UPDATE SET
+    lost_units = lost_units + EXCLUDED.lost_units`) because a live day has many
+    writers: 120 realtime ticks an hour, or one backfill tick per simulated
+    hour. That is the right shape while a day is being written ONCE, and it is
+    the wrong shape the moment a day is replayed on top of itself — the replay
+    adds to the day it replaced instead of replacing it, and nothing in the
+    ledger can tell the two contributions apart.
+
+    So the rule is: whoever writes a day from hour 0 owns a fresh row. The
+    forced-backfill path (`base/api/main.py::_clear_date_range`) deletes the
+    window it is about to regenerate — including this table — and `run_backfill`
+    calls this function before it writes a day it found empty. Together those
+    are the two ways a day can be written from nothing.
+
+    Refreshing the row instead of deleting it was rejected: `requested_units`
+    and `fulfilled_units` of a replayed day are not recoverable from anything
+    that survives (the stockout events hold only the short falls), so a
+    "correcting" UPDATE would need to know which pass wrote what, and the
+    ledger does not carry that. Deleting the day's rows and writing them again
+    is the same contract `timeclock.events` and `inv.stockout_events` are
+    cleared on.
+
+    Measured on dev/106 (t_7e719944): a 30-day window force-backfilled twice
+    read 308,882.6 lost units against the event feed's 112,041.8 for the same
+    store-SKU-days; test/107, written once, was exactly 1:1.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "DELETE FROM inv.sku_demand_daily WHERE demand_date = %s", (day,))
+        cleared = cur.rowcount
+    conn.commit()
+    if cleared:
+        log.info("Demand ledger: reset %d row(s) for %s — the day is being "
+                 "written from hour 0, so its accumulator starts empty",
+                 cleared, day)
+    return cleared
+
+
 def deplete_inventory(conn, depletion_info: List[Dict]) -> None:
     """
     Reduce inv.stock_levels for items sold in a batch of POS transactions, from

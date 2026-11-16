@@ -1186,6 +1186,19 @@ def run_backfill(conn, cfg, state, locations, employees, departments,
             cur_date += timedelta(days=1)
             continue
 
+        # This pass owns the day from hour 0 — it held no sales row when the
+        # plan was made — so the day's running accumulator starts from nothing
+        # (t_7e719944). `inventory.flush_sales` ADDS into
+        # `inv.sku_demand_daily` for every hour it writes, which is correct
+        # within one write of a day and wrong across two: a re-generated day
+        # used to read old + new (dev/106, 30-day window force-backfilled
+        # twice: 308,882.6 lost units against the event feed's 112,041.8).
+        # The forced-backfill clear deletes the ledger for its window, but a
+        # day can lose its fact rows by other means (a retention run, a
+        # by-hand delete), and then this is the only thing that owns the day.
+        if plan['day_was_empty']:
+            inventory.reset_demand_ledger_day(conn, cur_date)
+
         # Partial day: today gets only its unwritten hours; no end-of-day
         # events (they will run tonight via the realtime midnight handler).
         is_partial = (cur_date == today)

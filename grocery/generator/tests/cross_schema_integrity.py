@@ -1151,6 +1151,76 @@ ASSERTIONS: List[AssertionSpec] = [
                    OR current_price / reference_price < 0.25)
         """,
     ),
+    # ---- THE DEMAND LEDGER IS THE EVENT FEED, AGGREGATED (t_7e719944) ------
+    # `inv.sku_demand_daily` is the per-store-SKU-day accumulator that
+    # `mart_lost_sales_safety_stock` publishes lost_units / lost_value /
+    # fill_rate from, and `inv.stockout_events` is the same lost demand as the
+    # events `inventory.flush_sales` wrote the ledger from — one row per short
+    # line, `lost_quantity` equal to the ledger's `lost_units` contribution.
+    # On a day written ONCE they are identical: test/107 read 279,515.2 lost
+    # units on both sides, exactly 1:1 at (location, product, day) grain for
+    # every closed day above the retention floor.
+    #
+    # A day that is RE-GENERATED breaks it, because the ledger is written with
+    # `lost_units = lost_units + EXCLUDED.lost_units` (many writers per day is
+    # the normal shape): the replay adds to the day it replaced instead of
+    # replacing it. dev/106, 30-day window force-backfilled twice, held
+    # 308,882.6 lost units against the event feed's 112,041.8 — 2.76x, with
+    # 13,356 store-SKU-days on the inflated side and none on the other. The
+    # forced-backfill clear now deletes the ledger for the window it
+    # regenerates (base/api/main.py::_clear_date_range) and `run_backfill`
+    # resets a day it writes from hour 0 (inventory.reset_demand_ledger_day).
+    #
+    # Two scoping decisions, both measured rather than assumed:
+    #
+    #   * CLOSED days only (< CURRENT_DATE). Today's ledger and its events are
+    #     written by the same in-flight pass, so a mid-day snapshot is a
+    #     snapshot of a partial day.
+    #   * Days at or after the first day BOTH feeds cover. Retention trims the
+    #     front of each table independently, and a boundary day whose rows were
+    #     partly deleted is a half-retained day, not a disagreement. On
+    #     test/107 that day is 2026-10-16: 625 pairs where the event feed still
+    #     held 6,891.9 lost units and the ledger held no row at all (its
+    #     earliest `demand_date` is 10-17), while 10-17..11-16 reconciled to
+    #     the unit every day. `greatest()` ignores NULLs, so a feed with no
+    #     rows leaves the other feed's floor in force — an EMPTY ledger against
+    #     a populated event feed still fails, which is the point.
+    AssertionSpec(
+        id="SEMA-37",
+        dimension="semantic_type",
+        title="inv.sku_demand_daily — a closed day's lost_units equals the "
+              "stockout_events lost_quantity written for it",
+        sql="""
+            SELECT COALESCE(l.location_id, e.location_id) AS location_id,
+                   COALESCE(l.product_id, e.product_id)   AS product_id,
+                   COALESCE(l.demand_date, e.demand_date) AS demand_date,
+                   COALESCE(l.lost_units, 0)              AS ledger_lost_units,
+                   COALESCE(e.lost_units, 0)              AS event_lost_units
+            FROM (
+                SELECT location_id, product_id, demand_date,
+                       sum(lost_units) AS lost_units
+                FROM inv.sku_demand_daily
+                GROUP BY 1, 2, 3
+            ) l
+            FULL OUTER JOIN (
+                SELECT location_id, product_id, event_dt::date AS demand_date,
+                       sum(lost_quantity) AS lost_units
+                FROM inv.stockout_events
+                GROUP BY 1, 2, 3
+            ) e
+              ON e.location_id = l.location_id
+             AND e.product_id  = l.product_id
+             AND e.demand_date = l.demand_date
+            WHERE COALESCE(l.demand_date, e.demand_date) < CURRENT_DATE
+              AND COALESCE(l.demand_date, e.demand_date) >= GREATEST(
+                    (SELECT min(s.demand_date)
+                     FROM inv.sku_demand_daily s),
+                    (SELECT min(s.event_dt)::date
+                     FROM inv.stockout_events s))
+              AND ABS(COALESCE(l.lost_units, 0)
+                      - COALESCE(e.lost_units, 0)) > 0.001
+        """,
+    ),
     # ---- TEMPORAL WINDOW MISMATCHES ---------------------------------------
     # The promo key resolves, but the promotion's validity window does not
     # cover the transaction date it was applied to. Fixed at the source by

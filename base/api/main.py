@@ -676,6 +676,34 @@ def _clear_date_range(industry: str, start: date, end: date) -> None:
                  " WHERE event_dt BETWEEN %(s)s AND %(e)s"
                  "    OR pos_transaction_id IN (" + txn_window + ")"
                  "    OR online_order_id IN (" + order_window + ")"),
+                # --- demand ledger ---------------------------------------------
+                # The OTHER product of the flush that writes the stockouts, and
+                # the one that cannot be left behind: `inventory.flush_sales`
+                # ACCUMULATES into `inv.sku_demand_daily` (requested/fulfilled/
+                # lost are ADDED to whatever the row already holds, because a
+                # live day has many writers — 120 realtime ticks an hour, one
+                # backfill tick per simulated hour). That is right while a day
+                # is being written once and wrong the moment the day is
+                # replayed, and this routine is exactly the replay: it empties
+                # `inv.stockout_events` for the window and then regenerates it.
+                # Keeping the ledger turned the re-generated day into
+                # old + new (t_7e719944): dev/106 after a 30-day window was
+                # force-backfilled twice held 308,882.6 lost units against the
+                # event feed's 112,041.8 (2.76x; 13,356 store-SKU-days with
+                # events < ledger, 0 the other way), while test/107 — written
+                # once, never re-written — was exactly 1:1 (279,515.2 on both
+                # sides). `mart_lost_sales_safety_stock` publishes lost_units /
+                # lost_value / fill_rate from this table, so the inflation is
+                # a published number, not a private one.
+                #
+                # Keyed on its own `demand_date`: the row IS the day, it has no
+                # FK child, and its FKs (`hr.locations`, `pos.products`) are
+                # reference data this clear never touches — which is also why
+                # the closure audit in test_clear_range_order.py cannot derive
+                # this entry from the FK graph, and why it names it explicitly.
+                ("inv.sku_demand_daily", (),
+                 "DELETE FROM inv.sku_demand_daily"
+                 " WHERE demand_date BETWEEN %(sd)s AND %(ed)s"),
                 # --- online orders: events + items → orders --------------------
                 ("online.order_events", (),
                  "DELETE FROM online.order_events"

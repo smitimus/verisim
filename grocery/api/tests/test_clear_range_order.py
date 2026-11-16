@@ -161,3 +161,34 @@ def test_cross_window_children_join_the_parents_window():
     assert not missing, (
         "these relations are deleted by their own date only, so a dependent whose "
         "date is past the window would survive a cleared parent: %s" % ", ".join(missing))
+
+
+def test_the_demand_ledger_is_cleared_with_the_stockouts():
+    """`inv.sku_demand_daily` is the other product of the flush the stockout
+    events come from, and it is the one the FK audit above cannot see.
+
+    The two are written together by `inventory.flush_sales` — and the ledger is
+    written as an ACCUMULATOR (`lost_units = lost_units + EXCLUDED.lost_units`),
+    which is correct while a day has many writers and wrong the moment a day is
+    replayed. This routine IS the replay: it deletes `inv.stockout_events` for
+    the window and regenerates it. Leaving the ledger behind made the
+    re-generated day read old + new — dev/106 after a 30-day window was
+    force-backfilled twice held 308,882.6 lost units against the event feed's
+    112,041.8, and test/107 (written once) was exactly 1:1 (t_7e719944).
+
+    It cannot be derived from `schema.sql`'s FK graph: the ledger's only foreign
+    keys are `hr.locations` and `pos.products`, reference data this clear never
+    touches, so `test_every_fk_child_of_a_cleared_relation_is_cleared_first`
+    passes without it. That is exactly why this test names it.
+    """
+    by_relation = {rel: sql for rel, _requires, sql in _clear_statements()}
+    assert "inv.sku_demand_daily" in by_relation, (
+        "the forced-backfill clear deletes inv.stockout_events but not the demand "
+        "ledger written with it, so a replayed day accumulates on top of itself "
+        "(t_7e719944)")
+    assert "demand_date" in by_relation["inv.sku_demand_daily"], (
+        "the ledger row is the day: it must be cleared by its own demand_date, "
+        "not by a join to a parent this clear does not delete")
+    assert "%(sd)s" in by_relation["inv.sku_demand_daily"] and \
+           "%(ed)s" in by_relation["inv.sku_demand_daily"], (
+        "the ledger must be cleared over the same DATE window as the stockouts")
