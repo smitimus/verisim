@@ -23,6 +23,8 @@ than assuming one: only `/fuel/transactions` is paginated (and it *requires*
 A suite that assumed `{data, total}` everywhere would pass on a route that had
 silently stopped paginating, which is the opposite of what it is for.
 """
+import time
+
 import httpx
 import pytest
 
@@ -310,3 +312,91 @@ def test_grade_join_resolves_on_every_transaction(quiesced):
         f"grade_name — they were dropped by the inner join but still counted in "
         f"total={body['total']}"
     )
+
+
+# ---------------------------------------------------------------------------
+# PATCH /gas-station/generator/config — the scenario lever that IS live
+# ---------------------------------------------------------------------------
+
+TICK_TIMEOUT_SECONDS = 180.0
+TICK_SAMPLE_SECONDS = 3.0
+
+
+def _gas_state(client):
+    return client.get("/gas-station/status").json()["state"]
+
+
+def test_patch_active_scenario_is_the_live_lever(client):
+    """gas-station's engine READS the state column, so the PATCH is live (t_5f448f49).
+
+    Grocery and support derive their tag from `control.active_scenarios` every tick,
+    so `PATCH .../generator/config {"active_scenario": …}` was accepted there and
+    overwritten by the next tick while no regime ran; that route now refuses the
+    field for them and names `POST .../generator/scenarios`. gas-station is the
+    opposite shape — `run_tick` passes `state['active_scenario']` straight into
+    `get_scenario_context` — so here the PATCH IS the lever and the Streamlit
+    Scenarios tab arms this industry through it.
+
+    Proven with a tick rather than with the response body: `run_tick` re-writes
+    `active_scenario` on every tick from the context the tick generated under, so a
+    value still present after `last_tick_at` has moved is a regime that ran, not a
+    column something wrote once.
+    """
+    state = _gas_state(client)
+    if not state.get("is_running") or state.get("mode") != "realtime":
+        pytest.skip(
+            f"generator is not ticking in realtime (state: {state.get('mode')}, "
+            f"running={state.get('is_running')}) — no tick can prove the lever is live"
+        )
+
+    # The session-scoped `quiesced` fixture pauses the generator for the paging walks
+    # and keeps it paused until the session ends, so by the time this test runs it is
+    # normally paused. Resume for the duration and restore the pause afterwards rather
+    # than depending on the test order to be live.
+    was_paused = bool(state.get("is_paused"))
+    if was_paused:
+        client.post("/gas-station/generator/resume")
+
+    original = state.get("active_scenario")
+    wanted = "weekend" if original != "weekend" else "promotion"
+    tick_before = state.get("last_tick_at")
+    try:
+        resp = client.patch("/gas-station/generator/config",
+                            json={"active_scenario": wanted})
+        assert resp.status_code == 200, (
+            f"PATCH active_scenario answered {resp.status_code} on gas-station; this "
+            f"industry's engine reads the column, so the lever must stay live. "
+            f"Body: {resp.text[:300]}"
+        )
+        assert resp.json().get("active_scenario") == wanted
+
+        deadline = time.monotonic() + TICK_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            time.sleep(TICK_SAMPLE_SECONDS)
+            if _gas_state(client).get("last_tick_at") != tick_before:
+                break
+
+        after = _gas_state(client)
+        assert after.get("last_tick_at") != tick_before, (
+            f"no tick ran within {TICK_TIMEOUT_SECONDS:.0f}s, so the PATCH could not "
+            f"be shown to survive one"
+        )
+        assert after.get("active_scenario") == wanted, (
+            f"the tick after the PATCH reported active_scenario="
+            f"{after.get('active_scenario')!r}, not {wanted!r} — gas-station's engine "
+            f"must keep reading control.generator_state.active_scenario"
+        )
+    finally:
+        if original:
+            client.patch("/gas-station/generator/config",
+                         json={"active_scenario": original})
+        if was_paused:
+            client.post("/gas-station/generator/pause")
+
+
+def test_patch_active_scenario_still_validates_against_the_whitelist(client):
+    """The name still has to be one gas-station's engine honours."""
+    resp = client.patch("/gas-station/generator/config",
+                        json={"active_scenario": "moon_phase"})
+    assert resp.status_code == 400, resp.text[:300]
+    assert "active_scenario must be one of" in resp.json().get("detail", "")

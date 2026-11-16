@@ -261,6 +261,78 @@ def test_ui_exemptions_are_justified_and_really_omitted():
 
 
 # ---------------------------------------------------------------------------
+# Which industries may PATCH the state column (t_5f448f49)
+# ---------------------------------------------------------------------------
+
+STATE_COLUMN_SET = "STATE_COLUMN_SCENARIO_INDUSTRIES"
+
+
+def _module_set(source: pathlib.Path, name: str) -> set:
+    """A module-level `NAME = {...}` (string constants) parsed, never imported."""
+    tree = ast.parse(source.read_text())
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == name for t in node.targets
+        ):
+            return _string_constants(node.value)
+    raise AssertionError(f"no module-level {name} in {source}")
+
+
+def _engines_reading_the_scenario_tables(repo: pathlib.Path = REPO) -> set:
+    """Industries whose engine derives the tag from `control.active_scenarios`.
+
+    An engine that calls `get_active_scenario_names` reads the TABLES and then
+    overwrites `control.generator_state.active_scenario` with the merged tag, so for
+    that industry the column is a report of the last tick. An engine with no such
+    call reads `state['active_scenario']` as its INPUT. That difference is what makes
+    `PATCH .../generator/config {"active_scenario": …}` live for one industry and a
+    lie for the others, so the expectation is derived from the engine source here
+    rather than restated as a second hand-written list.
+    """
+    return {
+        industry
+        for industry, relative in ENGINES.items()
+        if "get_active_scenario_names(" in (repo / relative).read_text()
+    }
+
+
+def test_the_config_patch_accepts_the_scenario_only_where_the_engine_reads_it():
+    """A scenario lever must run, or be refused with the route that works.
+
+    `PATCH /{industry}/generator/config {"active_scenario": "weekend"}` answered 200
+    on grocery and was overwritten by the next tick: measured 2026-11-16, the column
+    read `weekend` and 30 s later `rush_hour`, with `control.active_scenarios` empty
+    throughout, so no regime ever ran (t_5f448f49). The route now refuses the field
+    for every industry whose engine derives the tag from the tables
+    (`STATE_COLUMN_SCENARIO_INDUSTRIES` in the API source), and the set of refused
+    industries is the complement of the engines that read the tables.
+    """
+    table_driven = _engines_reading_the_scenario_tables()
+    patched = _module_set(REPO / API_SOURCE, STATE_COLUMN_SET)
+    assert table_driven == set(ENGINES) - patched, (
+        f"{sorted(table_driven)} derive their scenario from control.active_scenarios "
+        f"and overwrite control.generator_state.active_scenario every tick, so PATCH "
+        f"active_scenario must be REFUSED for them; {STATE_COLUMN_SET} in "
+        f"{API_SOURCE} is {sorted(patched)}, which accepts it for "
+        f"{sorted(patched & table_driven) or 'nobody'} and refuses it for "
+        f"{sorted(set(ENGINES) - table_driven - patched)}. An accepted name whose "
+        f"engine overwrites it is the defect this card closed — and a refused one "
+        f"whose engine reads it is a broken gas-station lever."
+    )
+
+
+def test_the_table_driven_industries_are_the_ones_the_card_named():
+    """Pinned by name, so a refactor that empties both sides cannot pass.
+
+    The defect was measured on grocery; the card covers support too, and support has
+    no API suite of its own (the grocery image strips its routes). Naming them here
+    keeps the contract explicit rather than emergent from `ENGINES`.
+    """
+    assert _engines_reading_the_scenario_tables() == {"grocery", "support"}
+    assert _module_set(REPO / API_SOURCE, STATE_COLUMN_SET) == {"gas-station"}
+
+
+# ---------------------------------------------------------------------------
 # The guard has teeth
 # ---------------------------------------------------------------------------
 
@@ -380,3 +452,45 @@ def _copy_sources(tmp_path: pathlib.Path) -> pathlib.Path:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text((REPO / relative).read_text())
     return repo
+
+
+# ---------------------------------------------------------------------------
+# The PATCH contract's guard has teeth too
+# ---------------------------------------------------------------------------
+
+def _patch_contract_is_consistent(repo: pathlib.Path) -> bool:
+    """The assertion under test, as a value, so a mutation can be watched failing."""
+    table_driven = _engines_reading_the_scenario_tables(repo)
+    patched = _module_set(repo / API_SOURCE, STATE_COLUMN_SET)
+    return table_driven == set(ENGINES) - patched
+
+
+def test_the_patch_contract_check_fails_when_the_api_accepts_a_table_driven_engine(tmp_path):
+    """Watch the check fail on the defect it exists for: the pre-fix API accepted all.
+
+    Before t_5f448f49 the route accepted `active_scenario` for every industry, i.e.
+    `STATE_COLUMN_SCENARIO_INDUSTRIES` behaved like all three. Planted here so the
+    guard is proven against that shape rather than only asserted to pass on the fix.
+    """
+    repo = _copy_sources(tmp_path)
+    api = repo / API_SOURCE
+    api.write_text(_replace_assignment(
+        api.read_text(), STATE_COLUMN_SET,
+        f'{STATE_COLUMN_SET} = {{"gas-station", "grocery", "support"}}',
+    ))
+    assert not _patch_contract_is_consistent(repo)
+
+
+def test_the_patch_contract_check_fails_when_an_engine_stops_reading_the_tables(tmp_path):
+    """The other direction: the expectation follows the ENGINE, not a second list.
+
+    If support's engine ever read `state['active_scenario']` instead of the tables,
+    its PATCH would become live and the API's refusal would be the broken lever — so
+    the check has to notice without anyone editing the expected set.
+    """
+    repo = _copy_sources(tmp_path)
+    engine = repo / ENGINES["support"]
+    source = engine.read_text()
+    assert "get_active_scenario_names(" in source
+    engine.write_text(source.replace("get_active_scenario_names(", "_previous_names("))
+    assert not _patch_contract_is_consistent(repo)

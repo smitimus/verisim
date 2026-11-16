@@ -32,7 +32,7 @@ source file (which also carries every other industry's routes).
 | POST | `/{industry}/generator/stop` | reads `control.generator_state` |
 | POST | `/{industry}/generator/pause` | reads `control.generator_state` |
 | POST | `/{industry}/generator/resume` | reads `control.generator_state` |
-| PATCH | `/{industry}/generator/config` | reads `control.generator_state` |
+| PATCH | `/{industry}/generator/config` | Update the volume multiplier and tick interval, plus the scenario tag where the tick reads it (gas-station); grocery/support arm scenarios via POST .../scenarios. |
 
 ## HR
 

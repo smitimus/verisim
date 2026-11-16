@@ -494,8 +494,10 @@ def status(industry: str):
 
 VALID_SCENARIOS = {
     # The reachability contract for every scenario route: POST
-    # /{industry}/generator/scenarios, .../scenario-schedules and
-    # PATCH /{industry}/generator/config all validate against this mapping.
+    # /{industry}/generator/scenarios and .../scenario-schedules validate against
+    # this mapping for every industry, and PATCH /{industry}/generator/config
+    # validates against it wherever the patch is accepted at all — i.e. only for
+    # the industries in STATE_COLUMN_SCENARIO_INDUSTRIES below.
     #
     # It must name every scenario the industry's engine special-cases — plus the
     # two the engine applies OUTSIDE its per-name switch (`normal`, the no-op
@@ -516,6 +518,40 @@ VALID_SCENARIOS = {
     "support":     {"normal", "rush_hour", "weekend", "service_outage", "weather_outage",
                     "product_launch", "marketing_blast", "holiday_week"},
 }
+
+
+# Which industries treat `control.generator_state.active_scenario` as an INPUT?
+#
+# gas-station's `run_tick` passes `state['active_scenario']` straight into
+# `get_scenario_context` and writes the tag it gets back into the same row, so for
+# gas-station the column is the lever and `PATCH .../generator/config` is live.
+#
+# grocery and support are the other shape: their `run_tick` derives the tag from
+# `control.active_scenarios` + `control.scenario_schedules`
+# (`scenario_engine.get_active_scenario_names`), and only then UPDATEs
+# `active_scenario` with the merged tag "for API display". For those two the column
+# is a REPORT of the last tick, not a lever — a PATCH that wrote it answered 200,
+# showed the new name in `/status` for up to one tick, and was overwritten by the
+# next tick while no regime ever ran. Measured on grocery 2026-11-16: PATCH
+# `{"active_scenario":"weekend"}` → 200, column `weekend`, 30 s later `rush_hour`,
+# `control.active_scenarios` 0 rows throughout (t_5f448f49).
+#
+# So the PATCH REFUSES the field for every industry not listed here, naming the
+# routes that do work (`POST .../generator/scenarios` to arm, DELETE to disarm,
+# `POST .../scenario-schedules` for a dated window) — the same routes the Streamlit
+# Scenarios tab already uses for these industries (`base/ui/app.py`, `_scenarios`).
+# Refusing beats teaching the PATCH to write the table: replacing
+# `control.active_scenarios` would still not make the requested regime the only
+# active one (a `scenario_schedules` row covering today keeps contributing names),
+# so the lever would remain a half-truth, and it would add a second writer to a
+# table the scenario routes already own.
+#
+# Keep this set honest, and keep it in step with the engines: an industry belongs
+# here only while its `run_tick` reads the column as an input.
+# `grocery/generator/tests/test_scenario_api_parity.py` derives the expected set
+# from the engine sources (the engines that call `get_active_scenario_names` are
+# the table-driven ones) and fails on drift.
+STATE_COLUMN_SCENARIO_INDUSTRIES = {"gas-station"}
 
 
 def _clear_support_range(start_ts, end_ts) -> None:
@@ -887,6 +923,18 @@ def generator_resume(industry: str):
 
 @app.patch("/{industry}/generator/config", tags=["Generator Control"])
 def generator_config(industry: str, req: GeneratorConfigPatch):
+    """Update the volume multiplier and tick interval, plus the scenario tag where the tick reads it (gas-station); grocery/support arm scenarios via POST .../scenarios.
+
+    `active_scenario` is accepted only for the industries whose tick READS
+    `control.generator_state.active_scenario` as its input
+    (`STATE_COLUMN_SCENARIO_INDUSTRIES`, i.e. gas-station). grocery and support
+    derive the tag from `control.active_scenarios` + `control.scenario_schedules`
+    on every tick and overwrite this column with it, so a PATCH there answered 200
+    and was gone by the next tick (t_5f448f49). For those industries the route
+    answers 400 and names the lever that works: `POST /{industry}/generator/scenarios`
+    to arm a regime, `DELETE /{industry}/generator/scenarios/{name}` to disarm it, or
+    `POST /{industry}/generator/scenario-schedules` for a dated window.
+    """
     pool_for(industry)
     updates, params = [], []
     if req.volume_multiplier is not None:
@@ -895,9 +943,20 @@ def generator_config(industry: str, req: GeneratorConfigPatch):
         updates.append("volume_multiplier = %s")
         params.append(req.volume_multiplier)
     if req.active_scenario is not None:
+        if industry not in STATE_COLUMN_SCENARIO_INDUSTRIES:
+            raise HTTPException(400, (
+                f"PATCH active_scenario is not supported for '{industry}': its generator "
+                f"derives the scenario from control.active_scenarios and "
+                f"control.scenario_schedules on every tick and overwrites "
+                f"control.generator_state.active_scenario with the merged tag, so a value "
+                f"written here would be gone by the next tick and no regime would run. "
+                f'Use POST /{industry}/generator/scenarios {{"scenario_name": "<name>"}} to '
+                f"arm a scenario, DELETE /{industry}/generator/scenarios/<name> to disarm it, "
+                f"or POST /{industry}/generator/scenario-schedules for a dated window."
+            ))
         valid = VALID_SCENARIOS.get(industry, set())
         if req.active_scenario not in valid:
-            raise HTTPException(400, f"active_scenario must be one of {valid}")
+            raise HTTPException(400, f"active_scenario must be one of {sorted(valid)}")
         updates.append("active_scenario = %s")
         params.append(req.active_scenario)
     if req.tick_interval_seconds is not None:
