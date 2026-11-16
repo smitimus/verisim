@@ -15,7 +15,7 @@ from faker import Faker
 from psycopg2.extras import execute_values
 
 from config import Config
-from scenarios.scenario_engine import ScenarioContext
+from scenarios.scenario_engine import ScenarioContext, store_volume_weights
 from elasticity import (
     choose_products,
     demand_weight,
@@ -976,8 +976,18 @@ def generate_pos_transactions(
     enforce_stock = stock_allowance is not None and getattr(
         cfg.inventory, 'enforce_stock_availability', True)
 
+    # Which store each sale lands at. `None` is the unarmed regime (no scenario
+    # names a store) — then the draw stays exactly the plain uniform choice it
+    # has always been. A `regional_peak` returns one weight per store, and the
+    # weighted draw is what puts the scenario's effect on
+    # `pos.transactions.location_id` instead of only on a tag (t_0d4f0365).
+    store_weights = store_volume_weights(scenario, store_locations)
+
     for _ in range(count):
-        loc = random.choice(store_locations)
+        if store_weights is None:
+            loc = random.choice(store_locations)
+        else:
+            loc = random.choices(store_locations, weights=store_weights, k=1)[0]
         loc_cashiers = [e for e in cashiers if e['location_id'] == loc['location_id']]
         employee_id = random.choice(loc_cashiers)['employee_id'] if loc_cashiers else None
 

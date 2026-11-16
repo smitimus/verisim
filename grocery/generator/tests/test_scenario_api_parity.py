@@ -59,14 +59,12 @@ UI_CATALOGUES = {
 # Names the UI deliberately does not offer, each with the reason. An entry must
 # still be an engine-honoured, API-accepted name (asserted below), so a stale
 # exemption cannot silently hide a drift.
-UI_OMITS = {
-    "grocery": {
-        "regional_peak": (
-            "the engine only fills ctx.per_store_multipliers, which no model reads, "
-            "so a card here would be a button that changes nothing"
-        ),
-    },
-}
+#
+# Grocery is empty on purpose: `regional_peak` was the last exemption, and it
+# expired when the scenario got a consumer (t_0d4f0365). An omission is only
+# honest while the name changes nothing — the moment the effect is wired, the
+# card belongs in the catalogue or the lever is unreachable for a human.
+UI_OMITS: dict = {}
 
 # The parameter each engine passes the scenario name in. A comparison against
 # one of these identifiers is a scenario-name switch; `ctx.scenario_tag ==
@@ -218,6 +216,20 @@ def test_redemption_rush_is_reachable():
     assert "redemption_rush" in _api_names("grocery")
 
 
+def test_regional_peak_is_reachable_and_offered():
+    """The per-store peak must stay armable AND pressable (t_0d4f0365).
+
+    This name was the last deliberate omission from the grocery UI catalogue,
+    because the engine filled `ctx.per_store_multipliers` and no model read it.
+    Wiring the consumer (both channels' store draw) is what makes a card honest,
+    so the omission had to go in the same change — a lever nobody is offered is
+    as inert as one that reports success and moves nothing.
+    """
+    assert "regional_peak" in _engine_names("grocery")
+    assert "regional_peak" in _api_names("grocery")
+    assert "regional_peak" in _ui_catalogue("grocery")
+
+
 @pytest.mark.parametrize("industry", sorted(ENGINES))
 def test_the_ui_offers_exactly_the_scenarios_the_api_accepts(industry):
     """The Streamlit tab is the surface a human arms a scenario from.
@@ -273,6 +285,7 @@ def test_the_ui_catalogue_check_fails_when_the_tab_is_stale(tmp_path):
         "inflation_pressure",
         "severe_weather",
         "supplier_disruption",
+        "regional_peak",
         "deep_discount",
         "redemption_rush",
     }

@@ -46,6 +46,7 @@ from psycopg2.extras import execute_values
 from config import Config
 from elasticity import choose_products
 from models import inventory
+from scenarios.scenario_engine import store_volume_weights
 
 log = logging.getLogger(__name__)
 
@@ -99,8 +100,17 @@ def generate_online_orders(conn, cfg: Config, sim_dt: datetime, count: int, ctx,
         if promoted is not None:
             price_record[product_id] = float(promoted)
 
+    # Which store fills each order — the same draw POS makes, from the same
+    # helper, so a per-store scenario (`regional_peak`) moves both channels'
+    # `location_id` together instead of in-store demand alone (t_0d4f0365).
+    # `None` is the unarmed regime: the plain uniform choice, unchanged.
+    store_weights = store_volume_weights(ctx, store_locations)
+
     for _ in range(n):
-        loc = random.choice(store_locations)
+        if store_weights is None:
+            loc = random.choice(store_locations)
+        else:
+            loc = random.choices(store_locations, weights=store_weights, k=1)[0]
         ftype = 'pickup' if random.random() < cfg.online.pickup_share else 'delivery'
 
         # weekly-haul basket: 8-30 lines, mostly whole units. The mix is

@@ -259,7 +259,14 @@ class ScenarioConfig:
     weather_volume_multiplier: float = 0.7
     weather_attendance_modifier: float = 0.75
     supply_disruption_shrinkage_modifier: float = 1.3
-    regional_peak_stores: Dict[str, float] = field(default_factory=dict)
+    # {store identifier -> volume multiplier} for `regional_peak`: a store's
+    # `location_id` (as a string) or, case-insensitively, its `name`. Mirrors
+    # `scenarios.regional_peak.stores` in config.yaml; the names are the seeded
+    # `Mega Lo Mart #N` labels because a static file cannot carry a UUID. An
+    # empty map is a scenario with no effect to apply — see
+    # `store_volume_weights` in scenario_engine.py for the consumer.
+    regional_peak_stores: Dict[str, float] = field(
+        default_factory=lambda: {'Mega Lo Mart #2': 1.4, 'Mega Lo Mart #3': 1.2})
     deep_discount_price_modifier: float = 0.8
     # Heavy-redemption regime (t_74280120). Multiplies
     # `loyalty.redemption_rate` for the tickets it covers, so the A/B harness

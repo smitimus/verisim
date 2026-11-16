@@ -193,7 +193,12 @@ class ScenarioContext:
     # coupon/deal usage — a heavy-redemption regime must be measurable on its
     # own in the A/B harness, not inferred from a coupon lift.
     loyalty_redemption_modifier: float = 1.0
-    per_store_multipliers: Dict[str, float] = field(default_factory=dict)  # per-store volume overrides
+    # Per-store volume overrides (`regional_peak`): {store identifier ->
+    # multiplier}. Read by `store_volume_weights` below, which is the ONE place
+    # that turns this map into something a model draws from — both channels use
+    # it for the store they pick for each transaction, so the peak reaches
+    # `pos.transactions.location_id` and `online.orders.location_id` together.
+    per_store_multipliers: Dict[str, float] = field(default_factory=dict)
 
     # Synthetic weather (t_2ab1fb0a). The day's WEATHER volume response, which
     # is NOT the same number as the manual `severe_weather` scenario's: a mild
@@ -208,6 +213,89 @@ class ScenarioContext:
     # severity, kept for the scenario tag and for downstream attribution.
     weather_condition: str = ''
     weather_severity: float = 0.0
+
+
+# ---------------------------------------------------------------------------
+# Per-store volume — the consumer for `ctx.per_store_multipliers`
+# ---------------------------------------------------------------------------
+
+def store_volume_weights(
+    scenario: ScenarioContext,
+    store_locations: Optional[List[Dict]],
+) -> Optional[List[float]]:
+    """Per-store sampling weights for `regional_peak`, or None when unarmed.
+
+    `regional_peak` merges `{identifier: multiplier}` into
+    `ctx.per_store_multipliers` (t_0d4f0365); this function is the one place
+    that turns that map into something a model can draw from. Both channels call
+    it before their per-transaction store draw, so one tick's POS and online
+    volume move to the same stores — they sell the same shelf, and a second copy
+    of this arithmetic is how the two channels' volume laws drifted apart before
+    t_94bbf1ce/t_eb31c99f.
+
+    An identifier matches a store by its `location_id` (as a string — YAML
+    cannot hold a UUID) or, case-insensitively, by its `name`. Names are what
+    the shipped default uses: `hr.locations.location_id` is `gen_random_uuid()`,
+    so a static `config.yaml` can never name a store by id.
+
+    Returning None when nothing resolves is deliberate — the callers then keep
+    their plain `random.choice`, so a generator with no peak armed consumes the
+    RNG exactly as it did before this lever had a consumer, and an id map
+    pointing at a previous data dir's stores degrades to "no effect" instead of
+    a crash.
+
+    A non-positive multiplier is clamped to 0.0 (a store the peak closed). If
+    every store lands at 0.0 the regime would leave the chain with no traffic at
+    all, which this generator cannot represent; the weights are then ignored
+    rather than raising `ValueError` inside the tick loop.
+    """
+    multipliers = getattr(scenario, 'per_store_multipliers', None)
+    if not isinstance(multipliers, dict) or not multipliers or not store_locations:
+        # A non-mapping is "this caller's context has no per-store overrides" —
+        # duck-typed contexts and stubs in the tests are free to answer any
+        # unknown attribute with 1.0, and resolving that as a map would be a
+        # crash inside the tick loop.
+        return None
+
+    by_id = {str(key): float(value) for key, value in multipliers.items()}
+    by_name = {str(key).strip().lower(): float(value) for key, value in multipliers.items()}
+
+    weights = []
+    for store in store_locations:
+        value = by_id.get(str(store.get('location_id')))
+        if value is None:
+            value = by_name.get(str(store.get('name', '')).strip().lower())
+        weights.append(max(0.0, value) if value is not None else 1.0)
+
+    if sum(weights) <= 0 or all(w == 1.0 for w in weights):
+        # Nothing resolved, or everything resolved to "no change" — both are
+        # the unarmed regime, and the caller must keep the plain random.choice.
+        return None
+    return weights
+
+
+def per_store_volume_factor(
+    scenario: ScenarioContext,
+    store_locations: Optional[List[Dict]],
+) -> float:
+    """How much a per-store scenario multiplies the CHAIN's tick volume.
+
+    The mean of the weight vector, and it is the mean rather than a sum for a
+    reason: a peak at two of three stores must ADD demand, not take it from the
+    third. The tick's count is scaled by this factor and each store then draws
+    its normalised share, so a store's expected volume is
+    `count / N * its_own_multiplier` — the named stores gain exactly their
+    multiplier, an unnamed store is held at baseline, and the chain total rises
+    by the average boost. (Without the factor a 1.4/1.2/1.0 peak would leave the
+    unlisted store at 0.72x of its usual volume, reading as a regression at the
+    store that simply was not in the region.)
+
+    Returns 1.0 for the unarmed regime.
+    """
+    weights = store_volume_weights(scenario, store_locations)
+    if not weights:
+        return 1.0
+    return sum(weights) / len(weights)
 
 
 def _apply_single_scenario(
@@ -259,6 +347,9 @@ def _apply_single_scenario(
         ctx.shrinkage_modifier = max(ctx.shrinkage_modifier, cfg.scenarios.supply_disruption_shrinkage_modifier)
 
     elif scenario_name == 'regional_peak':
+        # Identifiers, not resolved weights: which store an identifier names is
+        # a property of the data dir, so `store_volume_weights` resolves this
+        # against the store list the caller passes to `get_scenario_context`.
         ctx.per_store_multipliers = {**ctx.per_store_multipliers, **cfg.scenarios.regional_peak_stores}
 
     elif scenario_name == 'deep_discount':
@@ -284,6 +375,7 @@ def get_scenario_context(
     simulation_dt: datetime,
     cfg: Config,
     weather_effect: Optional[Dict[str, float]] = None,
+    store_locations: Optional[List[Dict]] = None,
 ) -> ScenarioContext:
     """
     Build a ScenarioContext for this tick from a list of active scenario names.
@@ -297,6 +389,13 @@ def get_scenario_context(
     second source of it in the scenario layer, and the row that scales a tick
     must be the row an analyst joins on. main.py reads it once per tick and
     passes it down, exactly as it passes `volume_multiplier_override`.
+
+    `store_locations` is the same rule for the same reason: a per-store scenario
+    (`regional_peak`) holds identifiers, and only the caller's store list can say
+    which store one names. Passing it here keeps `volume_multiplier` one number
+    for the whole chain — the models get the per-store SPLIT from
+    `store_volume_weights`, which they cannot apply to a count they have already
+    been handed.
     """
     ctx = ScenarioContext()
 
@@ -317,6 +416,14 @@ def get_scenario_context(
     # and a compound regime multiplied it once per active name. This is the same
     # shape `support/generator/scenarios/scenario_engine.py` has always used.
     ctx.volume_multiplier *= volume_multiplier_override
+
+    # A per-store regime's effect on the CHAIN total (t_0d4f0365). The models
+    # apply the per-store split themselves via `store_volume_weights`; this is
+    # the other half of the pair, and both halves are needed or the peak would
+    # either steal traffic from the unnamed stores or change nothing at all.
+    # Applied here, beside the manual lever, because it scales the tick's count
+    # exactly once for the same reason that lever does.
+    ctx.volume_multiplier *= per_store_volume_factor(ctx, store_locations)
 
     # Build scenario tag from all non-normal scenarios
     non_normal = [s for s in active if s != 'normal']

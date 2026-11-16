@@ -912,6 +912,10 @@ def run_tick(conn, cfg, state, sim_dt, locations, employees, departments,
         # when the series is off or the day has no rows, in which case the
         # context is left exactly as it was pre-t_2ab1fb0a).
         weather_effect=_weather_for_tick(conn, cfg, sim_dt.date(), weather_cache),
+        # A per-store regime names stores by id or name; only this list can
+        # resolve them, and the chain total it implies belongs in the context
+        # (t_0d4f0365).
+        store_locations=locations['stores'],
     )
     # Write merged tag back for API display
     with conn.cursor() as cur:
@@ -1234,6 +1238,10 @@ def run_backfill(conn, cfg, state, locations, employees, departments,
                 # a backfilled hour sees the same weather a realtime hour on
                 # that date would — the whole reason the series is pure.
                 weather_effect=_weather_for_tick(conn, cfg, cur_date, weather_cache),
+                # Same reason as the realtime path: a per-store regime is only
+                # resolvable against the store list, and its chain factor has to
+                # land in the context the hour's counts are computed from.
+                store_locations=locations['stores'],
             )
             # One tick per simulated hour here, so the whole hour's demand is
             # written at once — the same law realtime applies 120 times an hour,

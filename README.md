@@ -80,6 +80,12 @@ Available scenarios: `rush_hour`, `weekend`, `holiday_week`, `double_coupons`,
 `regional_peak`, `deep_discount`, `redemption_rush` (heavy loyalty
 points-spend, for A/B runs)
 
+`regional_peak` is the one scenario that needs configuration to mean anything —
+it names the stores a demand peak applies to, and every store it does not name
+keeps its baseline volume (`scenarios.regional_peak.stores` in `config.yaml`,
+keyed by store `name` or `location_id`; the shipped default peaks `Mega Lo Mart
+#2` at 1.4x and `#3` at 1.2x).
+
 ---
 
 ## Development

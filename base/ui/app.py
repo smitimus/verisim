@@ -1525,9 +1525,8 @@ GROCERY_SCENARIOS = {
     },
     # Cross-domain scenarios (verisim#12) and the points-spend A/B regime
     # (t_74280120). These are the names the scenario engine special-cases beyond
-    # the four above; `regional_peak` is deliberately absent — its effect
-    # (`per_store_multipliers`) has no consumer in the generator yet, so a card
-    # here would be a button that changes nothing.
+    # the four above; every one of them moves generated rows, which is the only
+    # reason a card belongs here.
     # `grocery/generator/tests/test_scenario_api_parity.py` fails when this
     # catalogue and VALID_SCENARIOS drift apart.
     "inflation_pressure": {
@@ -1544,6 +1543,14 @@ GROCERY_SCENARIOS = {
         "label": "Supplier Disruption",
         "icon": "🚚",
         "description": "Short replenishment orders and a longer delivery cutoff, with shrinkage ×1.3.",
+    },
+    # `regional_peak` used to be absent here for an honest reason: its effect
+    # (`ctx.per_store_multipliers`) had no consumer in the generator, so a card
+    # would have been a button that changed nothing (t_0d4f0365 wired it).
+    "regional_peak": {
+        "label": "Regional Peak",
+        "icon": "📍",
+        "description": "A demand peak at named stores only — 1.4× at Mega Lo Mart #2 and 1.2× at #3 by default, every other store at baseline, chain total up ~20%. Configure the stores in scenarios.regional_peak.stores (store name or location_id).",
     },
     "deep_discount": {
         "label": "Deep Discount",

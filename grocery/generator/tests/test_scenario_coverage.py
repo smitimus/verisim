@@ -114,9 +114,22 @@ def test_deep_discount():
 
 
 def test_regional_peak():
+    """A per-store peak names stores, and those names must survive the merge.
+
+    `per_store_multipliers` used to be an unread dict, so "is it a dict" was the
+    whole assertion and the scenario could not fail (t_0d4f0365). What matters
+    now is that the configured identifiers arrive intact — resolution against a
+    real store list is `store_volume_weights`, covered in
+    `test_regional_peak_store_volume.py`.
+    """
     ctx = _ctx_for('regional_peak')
     assert 'regional_peak' in ctx.scenario_tag
     assert isinstance(ctx.per_store_multipliers, dict)
+    assert ctx.per_store_multipliers, (
+        "the shipped config must name stores, or arming regional_peak changes "
+        "nothing (the defect this scenario was wired for)"
+    )
+    assert all(m > 1.0 for m in ctx.per_store_multipliers.values())
 
 
 def test_redemption_rush():
