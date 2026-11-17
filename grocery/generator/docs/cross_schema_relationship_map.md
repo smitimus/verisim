@@ -621,6 +621,74 @@ the day (realtime rows at hours 0–9, an outage, rows again at 14+) is not
 noticed, because the resume point is the newest row. It leaves an under-volume
 day, never a doubled one.
 
+### A window-clear names a BUSINESS clock, never an ingest clock (t_b59a6a6a)
+
+`base/api/main.py::_clear_date_range` is the `{"mode":"backfill","force":true}`
+path — the supported re-ingest for a bad window, and the repair answer both the
+demand-ledger card (t_7e719944) and the loyalty-chain card (t_4df9f782) point
+downstream at. It **500'd and cleared nothing** on any data dir holding a load
+that a *backfill* had written while carrying an in-window fulfillment:
+
+```
+psycopg2.errors.ForeignKeyViolation: update or delete on table "orders"
+violates foreign key constraint "load_items_fulfillment_id_fkey" on table "load_items"
+```
+
+Two clocks, and the clear was reading the wrong one for two relations:
+
+| relation | window it used | what that column is |
+|---|---|---|
+| `transport.loads` | `created_at` | **the insert clock** — `dispatch_loads` never sets it, so the DDL's `DEFAULT NOW()` stamps the wall clock of the backfill |
+| `ordering.store_orders` | `created_at` | **the insert clock** — `check_and_create_orders` never sets it either |
+| `fulfillment.orders` | `created_at` | a business instant: the writer passes `approved_dt` |
+
+A row written by a backfill is therefore *never inside its own business
+window*: on a 3-day seed (2026-11-14..16) every one of the day's loads had
+`departed_at` on 2026-11-14 and `created_at` on the wall-clock date. Clearing
+2026-11-14 deleted the `fulfillment.orders` (and their items) and left every
+`transport.load_items` behind, so the **second** clear of the same day — after
+a replay, which is the normal re-ingest — died on the FK, rolled back, and
+answered HTTP 500. On the deployed test dir all 7,944 loads were in that shape;
+a single clear cannot show it (a fresh seed has no loads before the first
+clear). The same reasoning made the store-order window a no-op: a replayed day
+kept its old orders *and* gained a second set, with the fulfillments gone.
+
+What the clear does now:
+
+* each window names the relation's business clock — `transport.loads.departed_at`,
+  `ordering.store_orders.order_dt` (and `fulfillment.orders.created_at`, which
+  its writer sets);
+* `transport.load_items` leaves three ways — by its **load** (departed inside
+  the window), by its **fulfillment** (rule 2: a truck that left at 00:05
+  carrying an order approved at 23:50 the day before is outside the window and
+  still has to go), or by its **store order**;
+* a load whose lines have all gone is deleted rather than left empty, and its
+  receipt goes with it — which is why `transport.load_items` is posed **before**
+  `inv.receipts` in the statement list (`receipts.load_id` has an FK into the
+  load, and which loads this clear empties is only knowable once the lines are
+  gone). A load that was *already* item-less before the clear would be removed
+  by the same branch; that state cannot be produced by the writer (dispatch
+  writes the load and its lines in one transaction), and it measured 0 on the
+  test slot's 7,944 loads;
+* `fulfillment.orders` is deleted by reference to the fulfillment window, so an
+  order raised on day D and picked on D+1 takes its fulfillment with it instead
+  of leaving an FK violation.
+
+**Rule for anyone adding a window to the clear:** name the instant the row is
+*about*. `schema.sql`'s `DEFAULT NOW()` is the ingest clock; it is only usable
+when the writer overrides it. `grocery/api/tests/test_clear_range_order.py`
+audits this — `WINDOW_CLOCKS` declares each relation's business clock,
+`WRITER_SET_NOW_DEFAULTS` is the (verified, writer-checked) escape hatch, and a
+teeth test plants the pre-fix source and requires the audit to fail. The old
+static FK audit could not see any of it: the delete order and the closure were
+both right; only the clock was wrong.
+
+One consequence to state downstream: a narrow forced replay of day D also
+deletes the fulfillments/loads/receipts **of the following day** that belong to
+day D's orders, because their parent is regenerated. That is rule 2, and it is
+the same trade the receipt/short-ship deletes have always made — those rows
+come back when their own day is generated.
+
 ### Fulfillment lifecycle and its two clocks (t_5a408514)
 
 `fulfillment.orders` carries a real state machine, advanced by the passes above:

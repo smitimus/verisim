@@ -653,6 +653,23 @@ def _clear_date_range(industry: str, start: date, end: date) -> None:
        replayed window re-creates these rows as it re-creates their parents; a
        dependent on the far side of the boundary comes back when its own day is
        generated.
+    3. EVERY WINDOW NAMES A BUSINESS CLOCK — the instant the row is ABOUT,
+       never the instant it was INSERTED (t_b59a6a6a). `transport.loads` and
+       `ordering.store_orders` were both windowed on `created_at`, which their
+       writers never set: it took the DDL's `DEFAULT NOW()`, i.e. the wall
+       clock of whatever backfill inserted them. A row written by a backfill is
+       then never inside its own business window, so the clear leaves it
+       behind. For `transport.loads` that was not quiet: the load's
+       `transport.load_items` survived while `fulfillment.orders` (whose
+       `created_at` its writer DOES set, to `approved_dt`) was deleted by the
+       window, so the NEXT forced backfill of the same day raised
+       `load_items_fulfillment_id_fkey` and rolled the whole clear back —
+       measured on a 3-day seed: clear 2026-11-14, replay it, clear it again →
+       HTTP 500, nothing cleared. Rule 2 does not cover that one: the child
+       (`load_items`) is inside the window and its parent (`fulfillment`) is
+       inside it too; it was the PARENT's window that was wrong.
+       `grocery/api/tests/test_clear_range_order.py` now audits every window
+       column against `schema.sql`'s `DEFAULT NOW()` columns.
 
     Relations this industry's data dir does not have are skipped, never guessed
     (`_relation_exists`).
@@ -671,12 +688,28 @@ def _clear_date_range(industry: str, start: date, end: date) -> None:
     # The windows every reference-qualified delete joins against. Kept as SQL,
     # not as a materialised id list: the tables are large (375k fulfillment
     # items on test/107) and the clear is one transaction.
+    #
+    # Each of these names the relation's BUSINESS clock (rule 3):
+    #   fulfillment.orders.created_at  — writer passes `approved_dt`
+    #   transport.loads.departed_at    — the sim instant the truck left
+    #   ordering.store_orders.order_dt — the sim instant the store raised it
+    # NOT `transport.loads.created_at` / `ordering.store_orders.created_at`:
+    # neither writer sets those, so they are the insert wall clock.
+    store_order_window = ("SELECT order_id FROM ordering.store_orders"
+                          " WHERE order_dt BETWEEN %(s)s AND %(e)s")
+    # The store-order branch is the closure (rule 2): an order raised on day D
+    # can be picked on D+1, and deleting the order under a surviving
+    # fulfillment is an FK violation — so the fulfillment goes with its order.
+    # It is also the only handle on a data dir written before the fulfillment
+    # writer passed `approved_dt` as `created_at` (there `created_at` is the
+    # insert clock and matches no window).
     fulfillment_window = ("SELECT fulfillment_id FROM fulfillment.orders"
-                          " WHERE created_at BETWEEN %(s)s AND %(e)s")
+                          " WHERE created_at BETWEEN %(s)s AND %(e)s"
+                          "    OR store_order_id IN (" + store_order_window + ")")
     item_window = ("SELECT item_id FROM fulfillment.items"
                    " WHERE fulfillment_id IN (" + fulfillment_window + ")")
     load_window = ("SELECT load_id FROM transport.loads"
-                   " WHERE created_at BETWEEN %(s)s AND %(e)s")
+                   " WHERE departed_at BETWEEN %(s)s AND %(e)s")
     txn_window = ("SELECT transaction_id FROM pos.transactions"
                   " WHERE transaction_dt BETWEEN %(s)s AND %(e)s")
     order_window = ("SELECT order_id FROM online.orders"
@@ -692,18 +725,47 @@ def _clear_date_range(industry: str, start: date, end: date) -> None:
             # A receipt on the far side of the boundary still has to go with
             # the load it was booked against; on a data dir with no `transport`
             # schema (gas-station) the date test is all there is.
-            if _relation_exists(cur, "transport.loads"):
+            #
+            # `doomed_load` is the set of loads this clear removes, and it can
+            # only be computed because `transport.load_items` is deleted FIRST
+            # (below): a load goes when it departed inside the window, or when
+            # every line it carried named a parent the window regenerates —
+            # a truck that left at 00:05 carrying an order approved at 23:50
+            # the day before is out of the window and still has to go, or it
+            # sits on the books empty (rule 2). Its receipt goes with it, or
+            # `inv.receipts.load_id` blocks the load's delete.
+            has_loads = _relation_exists(cur, "transport.loads")
+            has_load_items = _relation_exists(cur, "transport.load_items")
+            if has_loads and has_load_items:
+                empty_load = ("SELECT l.load_id FROM transport.loads l"
+                              " WHERE NOT EXISTS (SELECT 1 FROM transport.load_items li"
+                              "                    WHERE li.load_id = l.load_id)")
+                doomed_load = ("SELECT l.load_id FROM transport.loads l"
+                               " WHERE l.departed_at BETWEEN %(s)s AND %(e)s"
+                               "    OR l.load_id IN (" + empty_load + ")")
+                receipt_window = ("SELECT receipt_id FROM inv.receipts"
+                                  " WHERE received_dt BETWEEN %(s)s AND %(e)s"
+                                  "    OR load_id IN (" + doomed_load + ")")
+                receipt_requires = ("transport.loads", "transport.load_items")
+                load_delete = "DELETE FROM transport.loads WHERE load_id IN (" + doomed_load + ")"
+            elif has_loads:
                 receipt_window = ("SELECT receipt_id FROM inv.receipts"
                                   " WHERE received_dt BETWEEN %(s)s AND %(e)s"
                                   "    OR load_id IN (" + load_window + ")")
                 receipt_requires = ("transport.loads",)
+                load_delete = ("DELETE FROM transport.loads"
+                               " WHERE departed_at BETWEEN %(s)s AND %(e)s")
             else:
                 receipt_window = ("SELECT receipt_id FROM inv.receipts"
                                   " WHERE received_dt BETWEEN %(s)s AND %(e)s")
                 receipt_requires = ()
+                # Never executed on this data dir (the relation probe above
+                # skips it); it keeps the statement list literal and auditable.
+                load_delete = ("DELETE FROM transport.loads"
+                               " WHERE departed_at BETWEEN %(s)s AND %(e)s")
 
             # (relation, relations the statement also names, the statement).
-            # ORDER IS THE CONTRACT — see rules 1 and 2 in the docstring.
+            # ORDER IS THE CONTRACT — see rules 1-3 in the docstring.
             statements = [
                 # --- stockouts -------------------------------------------------
                 # A child of BOTH parents below, so it goes first.
@@ -773,6 +835,21 @@ def _clear_date_range(industry: str, start: date, end: date) -> None:
                 ("timeclock.events", (),
                  "DELETE FROM timeclock.events"
                  " WHERE event_dt BETWEEN %(s)s AND %(e)s"),
+                # --- loads: lines posed BEFORE the receipts --------------------
+                # `inv.receipts.load_id` has an FK into `transport.loads`, and
+                # the receipt delete below joins the loads this clear empties —
+                # which is knowable only after the lines are gone, so the lines
+                # go first (t_b59a6a6a). Three ways a line leaves: its load
+                # departed inside the window, its fulfillment is being
+                # regenerated (rule 2 — a truck that left at 00:05 carrying an
+                # order approved at 23:50 the day before), or its store order
+                # is being regenerated.
+                ("transport.load_items",
+                 ("transport.loads", "fulfillment.orders", "ordering.store_orders"),
+                 "DELETE FROM transport.load_items"
+                 " WHERE load_id IN (" + load_window + ")"
+                 "    OR fulfillment_id IN (" + fulfillment_window + ")"
+                 "    OR store_order_id IN (" + store_order_window + ")"),
                 # --- receipts → loads ------------------------------------------
                 ("inv.receipt_items", receipt_requires,
                  "DELETE FROM inv.receipt_items"
@@ -792,13 +869,8 @@ def _clear_date_range(industry: str, start: date, end: date) -> None:
                 ("inv.dsd_deliveries", (),
                  "DELETE FROM inv.dsd_deliveries"
                  " WHERE delivery_date BETWEEN %(sd)s AND %(ed)s"),
-                # --- transport: load_items → loads (after the receipts) --------
-                ("transport.load_items", ("transport.loads",),
-                 "DELETE FROM transport.load_items"
-                 " WHERE load_id IN (" + load_window + ")"),
-                ("transport.loads", (),
-                 "DELETE FROM transport.loads"
-                 " WHERE created_at BETWEEN %(s)s AND %(e)s"),
+                # --- transport: loads (after their lines AND their receipts) --
+                ("transport.loads", (), load_delete),
                 # --- vendor layer: credit memos → short-ship events ------------
                 ("inv.supplier_credit_memos", ("inv.short_ship_events",),
                  "DELETE FROM inv.supplier_credit_memos"
@@ -819,16 +891,21 @@ def _clear_date_range(industry: str, start: date, end: date) -> None:
                  " WHERE fulfillment_id IN (" + fulfillment_window + ")"),
                 ("fulfillment.orders", (),
                  "DELETE FROM fulfillment.orders"
-                 " WHERE created_at BETWEEN %(s)s AND %(e)s"),
+                 " WHERE fulfillment_id IN (" + fulfillment_window + ")"),
                 # --- ordering: store_order_items → store_orders ----------------
+                # Keyed on `order_dt`, the business clock (rule 3): the writer
+                # never sets `created_at`, so a backfilled order was invisible
+                # to this clear and a replayed day accumulated a second order
+                # per store on top of its own (t_b59a6a6a). The fulfillment
+                # that picked the order goes with it — see `fulfillment_window`.
                 ("ordering.store_order_items", ("ordering.store_orders",),
                  "DELETE FROM ordering.store_order_items"
                  " WHERE order_id IN ("
                  "   SELECT order_id FROM ordering.store_orders"
-                 "   WHERE created_at BETWEEN %(s)s AND %(e)s)"),
+                 "   WHERE order_dt BETWEEN %(s)s AND %(e)s)"),
                 ("ordering.store_orders", (),
                  "DELETE FROM ordering.store_orders"
-                 " WHERE created_at BETWEEN %(s)s AND %(e)s"),
+                 " WHERE order_dt BETWEEN %(s)s AND %(e)s"),
                 # --- HR schedules ----------------------------------------------
                 ("hr.schedules", (),
                  "DELETE FROM hr.schedules"
