@@ -202,6 +202,50 @@ def main(root: pathlib.Path | None = None) -> int:
         else:
             print(f"{name}: OK — the job reclaims its own image and builder at the end")
 
+    # ── every industry that ships an image has a workflow that builds it ─────
+    # `support/standalone/Dockerfile` existed for months beside two siblings that
+    # each had a workflow, and NOTHING built it: no smoke test, no contract suite,
+    # no publish. That is how a support route could 500 on a real data dir and
+    # still reach main green (t_72ed75f4). The rule is derived from the checkout
+    # rather than from a hard-coded list, so a fourth industry inherits it the day
+    # its Dockerfile lands.
+    checkout = root if root is not None else CHECKOUT
+    dockerfiles = sorted(checkout.glob("*/standalone/Dockerfile"))
+    texts = {p.name: p.read_text(encoding="utf-8") for p in files}
+
+    for dockerfile in dockerfiles:
+        rel = dockerfile.relative_to(checkout).as_posix()
+        builders = sorted(n for n, text in texts.items() if rel in text)
+        if not builders:
+            print(f"{rel}: FAIL — no workflow builds this image. Every industry with "
+                  f"a standalone Dockerfile needs a workflow that builds it, smoke-"
+                  f"tests the container and runs its API contract suite: without one "
+                  f"a broken image reaches main green (t_72ed75f4).")
+            rc = 1
+        else:
+            print(f"{rel}: OK — built by {builders}")
+
+    # The other direction: a buildx step whose `file:` nobody ships fails at
+    # `docker build`, deep inside an image job, which reads as a code fault. The
+    # step is identified by `docker/build-push-action` rather than by the value's
+    # extension — a `file:` on a build-push step IS a Dockerfile by definition, and
+    # keying on the suffix is how a typo'd name slips through.
+    for path in files:
+        doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        for job_name, job in (doc.get("jobs") or {}).items():
+            for step in job.get("steps") or []:
+                if not isinstance(step, dict):
+                    continue
+                if "build-push-action" not in str(step.get("uses") or ""):
+                    continue
+                ref = str((step.get("with") or {}).get("file") or "")
+                if not ref:
+                    continue
+                if not (checkout / ref).exists():
+                    print(f"{path.name}: FAIL — job {job_name!r} builds {ref!r}, which "
+                          f"does not exist in the checkout")
+                    rc = 1
+
     return rc
 
 

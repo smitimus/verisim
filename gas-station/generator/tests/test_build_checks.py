@@ -321,6 +321,78 @@ def test_workflows_gate_publish_on_both_test_jobs():
     assert check.main() == 0
 
 
+# ── an industry image with no workflow that builds it (t_72ed75f4) ──────────
+
+def test_every_industry_image_has_a_workflow_that_builds_it():
+    """support/standalone/Dockerfile existed with no workflow at all.
+
+    That is the gap t_72ed75f4 closed: nothing built the support image, smoke-tested
+    it or ran a contract suite against it, so a support route that 500s — or a strip
+    script that dropped the wrong section — reached main green. The rule is derived
+    from the checkout (`*/standalone/Dockerfile`), not from a list, so a fourth
+    industry inherits it. This asserts the real tree names every image's own file.
+    """
+    check = _load("check_workflows")
+    assert check.main() == 0
+
+    workflow_text = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted((REPO / ".github" / "workflows").glob("*.y*ml"))
+    )
+    for industry in INDUSTRIES:
+        rel = f"{industry}/standalone/Dockerfile"
+        assert (REPO / rel).exists(), f"{rel} is missing from the checkout"
+        assert rel in workflow_text, (
+            f"{rel} is not built by any workflow — an image no CI job builds is "
+            f"never smoke-tested and its API routes are never exercised "
+            f"(t_72ed75f4)")
+
+
+def test_workflow_checker_catches_an_image_no_workflow_builds(tmp_path, capsys):
+    """RED: delete the support workflow and the checker must name the image.
+
+    Pulling the third workflow is exactly the state this card found, so the gate has
+    to fail on it — otherwise it would have reported the gap as fine.
+    """
+    check = _load("check_workflows")
+    tree = _mini_tree(tmp_path, "repo_no_support_workflow")
+
+    assert check.main(tree) == 0, "the unmutated copy must pass"
+    capsys.readouterr()
+
+    (tree / ".github" / "workflows" / "verisim-support.yml").unlink()
+    assert check.main(tree) == 1, (
+        "support/standalone/Dockerfile with no workflow building it must fail the "
+        "check (t_72ed75f4)")
+    out = capsys.readouterr().out
+    assert "support/standalone/Dockerfile" in out, out
+    assert "no workflow builds this image" in out, out
+
+
+def test_workflow_checker_catches_a_workflow_naming_an_absent_dockerfile(tmp_path, capsys):
+    """RED: a `file:` that does not exist fails at `docker build`, inside a job.
+
+    That reads as a code fault on a run that never reached the tests, so it is
+    checked statically here instead.
+    """
+    check = _load("check_workflows")
+    tree = _mini_tree(tmp_path, "repo_absent_dockerfile")
+
+    assert check.main(tree) == 0, "the unmutated copy must pass"
+    capsys.readouterr()
+
+    workflow = tree / ".github" / "workflows" / "verisim-support.yml"
+    original = workflow.read_text()
+    mutated = original.replace("file: support/standalone/Dockerfile",
+                              "file: support/standalone/NoSuchfile", 1)
+    assert mutated != original, "the mutation must actually be planted"
+    workflow.write_text(mutated)
+
+    assert check.main(tree) == 1, "a workflow naming an absent Dockerfile must fail"
+    out = capsys.readouterr().out
+    assert "does not exist in the checkout" in out, out
+
+
 # ── the standalone-image job's PR gate and API address (t_19eb986e) ─────────
 
 _CLEAN_WORKFLOW = """\

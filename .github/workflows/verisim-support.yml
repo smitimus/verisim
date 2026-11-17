@@ -1,0 +1,342 @@
+name: Verisim Support CI/CD
+
+# Runner reality check before editing: `.github/CI-RUNNER.md` (the act runner's
+# disk budget and the job-inside-a-container address problem, t_19eb986e).
+
+# Why a third workflow instead of a job in verisim-grocery.yml (t_72ed75f4).
+#
+# support/ is a first-class industry: `base/api/main.py` serves `/support/...`,
+# `support/standalone/Dockerfile` builds an image, and `build-and-push.sh support`
+# publishes it — but NOTHING exercised its routes. There was no support API suite
+# (grocery and gas-station each had one) and no workflow, so no job built the
+# standalone image, smoke-tested it, or ran a contract suite against it.
+#
+# The consequence was measured while closing t_5f448f49: the support half of the
+# "a scenario lever must run or refuse" contract was pinned only by a source-parity
+# test in the grocery suite plus a hand run. A support route that 500s (a shared
+# `/{industry}/...` projection naming a column support's schema does not declare,
+# t_04e1e8be's class) or a strip script that deleted the wrong section would have
+# reached `main` green.
+#
+# The shape is gas-station's, deliberately: a separate file so the three products'
+# publishes cannot block each other, and the same publish guards restated
+# (t_c733ea2a / t_44f5663e) — a missing credential FAILS this job, and a pull
+# request is the only event that skips publishing.
+#
+# DISK: bench/108 is ONE 40 G volume for the act runner, the monitoring pane and
+# every image job of this push (t_66c9f612). This file adds a THIRD ~1 GB build to
+# the window, so it reclaims before its buildx like the other two and removes its
+# own image and builder afterwards; without that the third build is what runs out
+# of room at the buildx export and the failure reads as broken code.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+env:
+  IMAGE_NAME: smiti/verisim-support
+
+jobs:
+  test:
+    name: Generator unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # fastapi/uvicorn/pydantic are here for the same reason as in the
+      # gas-station workflow: tools/check_strip_scripts (exercised by the
+      # build-check suite) imports each stripped API to prove the output is
+      # loadable, and reports the route set as unverified when those are missing.
+      - name: Install test deps
+        run: |
+          pip install pytest pytest-cov httpx \
+            "psycopg2-binary==2.9.10" "faker==24.0.0" "pyyaml==6.0.1" \
+            "fastapi==0.115.6" "uvicorn[standard]==0.34.0" "pydantic==2.10.4"
+
+      - name: Run support generator tests (blocking)
+        run: python -m pytest support/generator/tests/ -v
+
+      # The workflow is only syntax-checked when the runner executes it, so a
+      # misnamed job or a value-gated credential guard shows up as a red run
+      # rather than a review comment. tools/check_workflows.py also asserts that
+      # every industry shipping a standalone Dockerfile has a workflow that builds
+      # it — the gap this file closes — so this step is the file's own gate.
+      - name: Workflow self-check (blocking)
+        run: python tools/check_workflows.py
+
+  integration:
+    name: Build standalone image + smoke + API contract tests
+    runs-on: ubuntu-latest
+    # PUSHES ONLY — main and v* tags. Same decision as the other two workflows
+    # (t_19eb986e): this job builds a ~1 GB image plus multi-GB buildx builder
+    # state on the single 40 G act-runner volume the blocking unit-test job shares
+    # with a monitoring stack, and a card branch pushes several times per PR.
+    # Every merge runs it again on main and `publish` needs both jobs, so a broken
+    # support image still cannot be released.
+    if: github.event_name != 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install test deps
+        run: pip install pytest httpx
+
+      # DISK FIRST, BUILD SECOND (t_66c9f612). Three image jobs now run in one
+      # push window; the reclaim removes only what the next build rebuilds —
+      # superseded `smiti/verisim-*` tags, orphaned buildx builder state, and the
+      # ~900 MB postgres data volumes a killed smoke test leaves behind — and
+      # fails up front, naming the runner, if the volume still cannot hold a build.
+      - name: Reclaim runner disk
+        run: bash .github/scripts/reclaim-runner-disk.sh before
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Build only (no Docker Hub login) — a push can validate the image without
+      # repo secrets. `load: true` rather than `outputs: type=docker,dest=…`: the
+      # tar is a second full copy of a ~1 GB image inside this job container's
+      # writable layer on the runner's root (t_19eb986e).
+      - name: Build image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: support/standalone/Dockerfile
+          platforms: linux/amd64
+          tags: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          load: true
+
+      # This is the step no CI had ever run for support. The generator unit tests
+      # do not start postgres, do not apply support/generator/schema.sql and do not
+      # run supervisord — which is where every one of this product's plausible
+      # failures lives (a stripped API that does not import, a schema the
+      # entrypoint's grant list misses, a route over a table support does not have).
+      #
+      # It has to be reachable from INSIDE the job: on the self-hosted act runner
+      # the job runs in a container with the host's docker socket, so a `-p`
+      # publish lands on the runner host, where the job cannot reach it (measured
+      # "connection refused" every time, t_19eb986e). The block below shares this
+      # container's network namespace with the smoke container when the job is
+      # itself a container, and keeps the publish path on a hosted runner.
+      - name: Smoke test
+        run: |
+          set -u
+          IMAGE="${{ env.IMAGE_NAME }}:${{ github.sha }}"
+          API_PORT_DEFAULT=8012
+          API_PORT_IN_CONTAINER=8000
+
+          SELF_ID=""
+          for cand in "$(cat /etc/hostname 2>/dev/null || true)" \
+                      "${HOSTNAME:-}" \
+                      "$(grep -o -m1 'containers/[0-9a-f]\{64\}' /proc/self/mountinfo 2>/dev/null | cut -d/ -f2)"; do
+            [ -n "${cand}" ] || continue
+            if docker inspect "${cand}" >/dev/null 2>&1; then
+              SELF_ID="${cand}"
+              break
+            fi
+          done
+
+          if [ -n "${SELF_ID}" ]; then
+            echo "This job runs inside container ${SELF_ID}; the smoke container shares its network namespace."
+            NET_ARGS="--network container:${SELF_ID}"
+            CANDIDATE_URLS="http://127.0.0.1:${API_PORT_IN_CONTAINER}"
+          else
+            GW="$(ip route show default 2>/dev/null | awk '{print $3; exit}')"
+            echo "This job runs directly on the runner host; publishing the API on ${API_PORT_DEFAULT}."
+            NET_ARGS="-p ${API_PORT_DEFAULT}:${API_PORT_IN_CONTAINER}"
+            CANDIDATE_URLS="http://127.0.0.1:${API_PORT_DEFAULT}"
+            if [ -n "${GW}" ]; then
+              CANDIDATE_URLS="${CANDIDATE_URLS} http://${GW}:${API_PORT_DEFAULT}"
+            fi
+            CANDIDATE_URLS="${CANDIDATE_URLS} http://host.docker.internal:${API_PORT_DEFAULT}"
+          fi
+
+          # --rm plus an anonymous data volume: no half-initialised PG data dir
+          # survives between runs, and nothing is left on the runner's root.
+          docker run -d --name verisim-support-test --rm \
+            ${NET_ARGS} \
+            -v /var/lib/postgresql/data \
+            "${IMAGE}"
+
+          for i in $(seq 1 36); do
+            sleep 5
+            for url in ${CANDIDATE_URLS}; do
+              HEALTH=$(curl -s -o /dev/null -w "%{http_code}" "${url}/health" 2>/dev/null || true)
+              echo "[${i}] GET ${url}/health -> ${HEALTH:-000}"
+              if [ "${HEALTH}" = "200" ]; then
+                echo "VERISIM_SUPPORT_API_BASE_URL=${url}" >> "$GITHUB_ENV"
+                echo "Smoke test: PASS (${url})"
+                exit 0
+              fi
+            done
+          done
+          echo "Smoke test: FAIL — no candidate answered 200 in 180s."
+          echo "Candidates tried: ${CANDIDATE_URLS}"
+          docker ps -a --filter name=verisim-support-test
+          docker logs verisim-support-test 2>&1 | tail -40
+          exit 1
+
+      # /health answers as soon as uvicorn is up, long before the first-boot
+      # 30-day backfill has finished. The contract tests below compare row counts
+      # between two calls, so running them mid-backfill makes a moving row count
+      # look like pagination loss. The address is the smoke step's
+      # VERISIM_SUPPORT_API_BASE_URL, which is the only thing that knows where the
+      # container is reachable (t_19eb986e).
+      #
+      # support's first-boot backfill is 720 simulated hours (30 days, one tick
+      # per hour); the budget is the same 15 minutes as gas-station's and the
+      # message names the runner-vs-commit distinction so a timeout is not read as
+      # a broken generator.
+      - name: Wait for the initial 30-day backfill to finish
+        run: |
+          API="${VERISIM_SUPPORT_API_BASE_URL:?the smoke test step must resolve this}"
+          for i in $(seq 1 180); do
+            MODE=$(curl -s "${API}/support/status" \
+              | sed -n 's/.*"mode":"\([a-z]*\)".*/\1/p' | head -1)
+            echo "[$i] ${API} mode=${MODE:-unknown}"
+            if [ "$MODE" = "realtime" ] || [ "$MODE" = "stopped" ]; then
+              echo "Generator is out of backfill (mode=$MODE) — contract tests can run."
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error title=Backfill never finished::The support generator was still in backfill mode after 15 minutes, so the contract tests could not run against a settled dataset."
+          curl -s "${API}/support/stats/backfill-progress" || true
+          docker logs verisim-support-test 2>&1 | tail -40
+          exit 1
+
+      - name: API contract tests (blocking)
+        run: python -m pytest support/api/tests/ -v
+
+      - name: Tear down test container
+        if: always()
+        # -v matters: the smoke container's postgres data dir is an ANONYMOUS
+        # volume, and a plain `rm -f` leaves it behind — measured at 900 MB each on
+        # bench/108 (t_66c9f612).
+        run: docker rm -fv verisim-support-test 2>/dev/null || true
+
+      # Leave the runner as found: the image this job loaded and the builder buildx
+      # created for it are both gone at the end, so the next image build in the
+      # same push window starts from the disk a first one did (t_66c9f612).
+      - name: Reclaim runner disk after the job
+        if: always()
+        run: bash .github/scripts/reclaim-runner-disk.sh after "${{ env.IMAGE_NAME }}:${{ github.sha }}"
+
+  publish:
+    name: Push support image to Docker Hub
+    runs-on: ubuntu-latest
+    needs: [test, integration]
+    # Same contract as the other two publishes: the skip is the EVENT's (a fork
+    # cannot read the secrets), never the credential's. Between 2026-08-31 and
+    # 2026-09-21 the grocery job reported success while publishing nothing, so
+    # `latest` sat frozen and the deploy shipped the stale tag. Do not
+    # reintroduce an `env.DOCKER_USERNAME != ''` gate here.
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))
+    env:
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+      DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # THE PUBLISH GATE (t_4b05829c, Chris 2026-10-04) — the SAME gate the other
+      # two workflows use, reading the SAME tracked VERSION file. Docker Hub is a
+      # release channel, not a commit feed. It runs FIRST: a held publish must not
+      # fail the run over a credential it will never use, or every ordinary merge
+      # would go red.
+      - name: Publish gate — is this a release?
+        id: gate
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash .github/scripts/publish-gate.sh \
+            "${{ github.event.before }}" "${{ github.sha }}" \
+            "${GITHUB_REF}" "${GITHUB_EVENT_NAME}"
+
+      # Self-test in CI, including the case that must FAIL.
+      - name: Publish gate self-test
+        if: github.event_name != 'pull_request'
+        run: bash .github/scripts/publish-gate-tests.sh
+
+      - name: Require Docker Hub credentials
+        if: github.event_name != 'pull_request' && steps.gate.outputs.publish == 'true'
+        run: |
+          missing=""
+          if [ -z "${DOCKER_USERNAME}" ]; then missing="DOCKER_USERNAME"; fi
+          if [ -z "${DOCKER_PASSWORD}" ]; then
+            missing="${missing:+${missing} and }DOCKER_PASSWORD"
+          fi
+          if [ -n "${missing}" ]; then
+            echo "::error title=Missing Docker Hub credential::Cannot publish ${IMAGE_NAME} for ${GITHUB_REF_NAME}: the repository secret(s) ${missing} are not set. Add them under smitimus/verisim -> Settings -> Secrets and variables -> Actions (DOCKER_USERNAME = the Docker Hub account, DOCKER_PASSWORD = a Docker Hub access token with read/write on ${IMAGE_NAME}). Publishing on version releases is required, so this run fails instead of skipping."
+            exit 1
+          fi
+          echo "Docker Hub credentials are present (DOCKER_USERNAME=${DOCKER_USERNAME})."
+
+      # Same disk rule as integration (t_66c9f612): a publish builds a ~1 GB image
+      # too, and it runs in the same push window as the other workflows' jobs.
+      - name: Reclaim runner disk
+        if: github.event_name != 'pull_request' && steps.gate.outputs.publish == 'true'
+        run: bash .github/scripts/reclaim-runner-disk.sh before
+
+      - name: Set up Docker Buildx
+        if: github.event_name != 'pull_request' && steps.gate.outputs.publish == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        if: github.event_name != 'pull_request' && steps.gate.outputs.publish == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ env.DOCKER_USERNAME }}
+          password: ${{ env.DOCKER_PASSWORD }}
+
+      # Same contract as the other two, from the same script — one convention, one
+      # implementation (t_4b05829c). A main push used to publish `:${GITHUB_SHA}`
+      # and no version at all; `check_publish_tags.py` fails the build if any
+      # workflow inlines its own tag computation.
+      - name: Compute tags
+        id: meta
+        if: github.event_name != 'pull_request' && steps.gate.outputs.publish == 'true'
+        run: |
+          bash .github/scripts/compute-push-tags.sh >> "$GITHUB_OUTPUT"
+          {
+            echo "::notice title=Published version::${IMAGE_NAME} will be tagged :${VERSION}"
+            echo "tags:"
+            echo "${tags}"
+          }
+
+      - name: Push to Docker Hub
+        if: github.event_name != 'pull_request' && steps.gate.outputs.publish == 'true'
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: support/standalone/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+
+      - name: Publishing held — not a release
+        if: github.event_name != 'pull_request' && steps.gate.outputs.publish != 'true'
+        run: |
+          echo "::notice title=Docker Hub publishing held::${GATE_REASON}. Gitea is the source of truth and this commit landed there automatically; the public GitHub mirror is published separately by the operator, and Docker Hub follows only a versioned release."
+        env:
+          GATE_REASON: ${{ steps.gate.outputs.reason }}
+
+      - name: Publishing skipped — pull request
+        if: github.event_name == 'pull_request'
+        run: |
+          echo "::notice title=Docker Hub publishing skipped (pull request)::Publishing runs on pushes to main and on v* tags. A pull request cannot see the repository secrets, so it builds and tests only - nothing is published and nothing needs to be."
