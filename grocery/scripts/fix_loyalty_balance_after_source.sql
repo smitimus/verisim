@@ -86,11 +86,25 @@ WHERE lpt.pt_id = fixed.pt_id
 -- from the chain's end so a replayed window cannot leave it disagreeing with
 -- the ledger by the whole of the deleted window (HARD-43: 0 offenders on a
 -- healthy dir, 300 of 300 after a narrow forced replay with the old writer).
+--
+-- THE POPULATION IS EVERY MEMBER, not every member that HAS a ledger row.
+-- `_clear_date_range` deletes a window's ledger rows and the replay re-draws
+-- them; a member whose rows all fell inside that window and were never
+-- re-drawn keeps its member row and nothing else. A total derived by grouping
+-- the TRANSACTIONS simply does not contain those members, so the UPDATE never
+-- matches them and their stale state value survives every re-run — measured on
+-- a real dir (2026-11-16): 213 of 5,417 row-less members holding 94,747 points
+-- of phantom liability, which step 3 below then reported as its own HARD-43
+-- offenders while re-running the script could never clear them. Drive from
+-- `pos.loyalty_members` with a LEFT JOIN and `COALESCE(..., 0)`, exactly as
+-- `_LOYALTY_MEMBER_SQL` in `grocery/generator/models/pos.py` does, so a member
+-- with no ledger row is re-derived to 0.
 WITH totals AS (
-    SELECT member_id,
-           SUM(points_earned - points_redeemed)::INT AS total
-    FROM pos.loyalty_point_transactions
-    GROUP BY member_id
+    SELECT m.member_id,
+           COALESCE(SUM(l.points_earned - l.points_redeemed)::INT, 0) AS total
+    FROM pos.loyalty_members m
+    LEFT JOIN pos.loyalty_point_transactions l ON l.member_id = m.member_id
+    GROUP BY m.member_id
 )
 UPDATE pos.loyalty_members m
 SET points_balance = totals.total, updated_at = NOW()

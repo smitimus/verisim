@@ -31,6 +31,7 @@ The live equivalents are HARD-42 (chain) and HARD-43 (member balance) in
 """
 from datetime import datetime
 
+import os
 import random
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -254,3 +255,97 @@ def test_raise_tier_never_lowers_and_always_follows_the_thresholds():
     assert pos._tier_for(0) == 'bronze'
     assert pos._tier_for(499) == 'bronze'
     assert pos._tier_for(500) == 'silver'
+
+
+# ---------------------------------------------------------------------------
+# 5. The member population, and the repair script that must agree with it
+#
+# `points_balance` is derived from the ledger, so a member with NO ledger row
+# is derived to 0 — not "left alone". The one-off repair
+# `grocery/scripts/fix_loyalty_balance_after_source.sql` derives the same
+# column on dirs written by the old generator, and it got this population
+# wrong (t_455b61bd): its step 2 grouped the TRANSACTIONS, so a member whose
+# rows had all been deleted by a forced backfill was never in the UPDATE at
+# all. On a real dir that was 213 of 5,417 row-less members holding 94,747
+# points — and the script's own HARD-43 check then reported them, unfixable by
+# re-running it. The settle is the reference behaviour; these two tests keep
+# the script's population from drifting away from it again.
+# ---------------------------------------------------------------------------
+
+SCRIPT_PATH = os.path.join(
+    os.path.dirname(__file__), '..', '..', 'scripts',
+    'fix_loyalty_balance_after_source.sql')
+
+# What "drives from the members" means, structurally: every member is a row in
+# the update's source, and a member with no ledger row contributes 0.
+MEMBER_POPULATION = (
+    'FROM pos.loyalty_members',
+    'LEFT JOIN pos.loyalty_point_transactions',
+    'COALESCE(',
+)
+
+# The pre-fix step 2, verbatim (5849c64). Kept as the teeth of the check below:
+# a predicate that cannot tell these two statements apart pins nothing.
+OLD_STEP2 = """
+WITH totals AS (
+    SELECT member_id,
+           SUM(points_earned - points_redeemed)::INT AS total
+    FROM pos.loyalty_point_transactions
+    GROUP BY member_id
+)
+UPDATE pos.loyalty_members m
+SET points_balance = totals.total, updated_at = NOW()
+FROM totals
+WHERE m.member_id = totals.member_id
+  AND m.points_balance <> totals.total;
+"""
+
+
+def _statements(sql):
+    """The script's statements, with `--` comments stripped first.
+
+    A comment line may contain a `;` (this script's does), so splitting the raw
+    text would hand the driver a fragment.
+    """
+    stripped = '\n'.join(line.split('--', 1)[0] for line in sql.splitlines())
+    return [s.strip() for s in stripped.split(';') if s.strip()]
+
+
+def _derives_every_member(sql):
+    one_line = ' '.join(sql.split())
+    return all(marker in one_line for marker in MEMBER_POPULATION)
+
+
+def test_a_member_whose_rows_all_went_is_derived_to_zero():
+    """The settle's population is every member, including the row-less ones."""
+    ledger = _two_day_ledger()
+    ledger.members['m1']['points_balance'] = 75       # the ledger's own total
+    ledger.add_member('m3', 250)                     # every row deleted by a clear
+    assert ledger.balance_mismatches() == [('m3', 250, 0)], (
+        "the fixture no longer reproduces HARD-43's row-less population")
+
+    stats = _settle(ledger, DAY1)
+
+    assert stats['members_rebalanced'] == 1
+    assert ledger.members['m3']['points_balance'] == 0
+    assert not ledger.balance_mismatches()
+
+
+def test_the_repair_scripts_step2_derives_every_member_like_the_settle():
+    """The script's member step must be the settle's member step."""
+    script = open(SCRIPT_PATH, encoding='utf-8').read()
+    member_updates = [s for s in _statements(script)
+                      if s.startswith('WITH totals AS')]
+    assert len(member_updates) == 1, member_updates
+
+    assert _derives_every_member(member_updates[0]), (
+        'step 2 of the repair script does not drive from pos.loyalty_members '
+        'with a LEFT JOIN and COALESCE(..., 0), so a member with no ledger row '
+        'is never re-derived')
+    # ... and the settle, which the script is a one-off copy of, still does.
+    assert _derives_every_member(pos._LOYALTY_MEMBER_SQL)
+
+
+def test_the_old_step2_population_fails_that_check():
+    """Teeth: the statement this card is about must not pass the check above."""
+    assert not _derives_every_member(OLD_STEP2)

@@ -561,6 +561,21 @@ neither needs a regeneration of the whole history:
   HARD-40 / 3,916 → 0 HARD-42 / 300 → 0 HARD-43 on the dir the old code left
   behind.
 
+  Its member step (step 2) drives from `pos.loyalty_members` with a `LEFT JOIN`
+  and `COALESCE(..., 0)`, exactly like `_LOYALTY_MEMBER_SQL` — **the population
+  is every member, not every member with a ledger row.** A member whose ledger
+  rows all fell in a cleared window and were never re-drawn keeps a member row
+  and nothing else, and is derived to 0. The first version of the script
+  grouped the ledger instead, so those members were never in the UPDATE and the
+  script's own HARD-43 check reported them forever (213 of 5,417 row-less
+  members holding 94,747 points on dev/106, 2026-11-16; re-running never cleared
+  them). Measured after the fix on that dir, inside a rolled-back transaction
+  that restored the phantom balances on all 5,370 row-less members: pre-fix
+  script → HARD-43 5,370, fixed script one run → 0, second run → `UPDATE 0` /
+  `UPDATE 0`. Pinned by `grocery/generator/tests/test_loyalty_repair_script.py`
+  (runs the shipped file against a Postgres sandbox) and, DB-free, by
+  `test_loyalty_chain.py` §5.
+
 An incremental ingest that watermarks on `created_at` picks the repaired rows
 up, but a repair or a narrow replay changes rows whose *business* date is
 OUTSIDE the window that was asked for (the redemption clamp rewrites the
