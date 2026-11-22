@@ -40,13 +40,21 @@ dependency change to three Dockerfiles and three requirements files), and the ac
 criterion on this card is CSV. Adding a heavy native dep for an unused format is worse than
 leaving it out and naming it here.
 """
+from __future__ import annotations
+
 import csv
 import io
 import json
 from typing import Any, Dict, Iterable, List, Optional
 
-from fastapi import Request
-from fastapi.responses import JSONResponse, Response
+# `fastapi` is imported INSIDE the two functions that need it, not here. This module is
+# also imported by the offline unit tests, and the CI job that runs the API contract suite
+# installs `httpx`/`pytest` only (it talks to a live container over HTTP) — a module-level
+# `from fastapi import Request` made collection fail there with
+# `ModuleNotFoundError: No module named 'fastapi'` (main-push run 399, job 1063). The pure
+# half — `rows_to_csv`, `_is_data_envelope`, `wants_csv`, `strip_format_param` — must be
+# importable anywhere, so the annotations below are strings and every fastapi name is
+# resolved at call time.
 
 # The envelope every paginated data route returns.
 ENVELOPE_KEYS = ("total", "limit", "offset")
@@ -136,6 +144,8 @@ def _envelope_headers(payload: Any) -> Dict[str, str]:
 
 def build_csv_response(payload: Any, request: Request) -> Response:
     """Convert a data envelope into a `text/csv` response."""
+    from fastapi.responses import Response
+
     rows = payload if isinstance(payload, list) else payload["data"]
     body = rows_to_csv(rows)
     return Response(
@@ -217,6 +227,8 @@ def register_csv_export(app, on_unsupported=None) -> None:
     tabular form; the default returns a 422 naming the route so a client asking for CSV
     from `/grocery/status` learns why instead of receiving JSON it cannot parse.
     """
+    from fastapi import Request  # noqa: F401  (the closure's annotation, as a string)
+    from fastapi.responses import JSONResponse, Response
 
     @app.middleware("http")
     async def csv_export(request: Request, call_next):

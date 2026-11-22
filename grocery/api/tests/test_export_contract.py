@@ -49,18 +49,28 @@ def test_data_routes_export_csv(api_base_url, path):
         f"{path} returned {resp.headers.get('content-type')} for format=csv"
 
     rows = list(csv.reader(io.StringIO(resp.text)))
-    assert rows, f"{path} returned an empty CSV body"
-    header = rows[0]
     body = page["data"]
 
-    if body:
-        # Every column the JSON payload carried must be in the CSV header.
-        for column in body[0]:
-            assert column in header, \
-                f"{path}: JSON payload has '{column}' but the CSV header does not"
-        # And the CSV must have exactly as many data rows as the JSON page.
-        assert len(rows) - 1 == len(body), \
-            f"{path}: CSV has {len(rows) - 1} data rows, JSON page has {len(body)}"
+    if not body:
+        # Zero rows is an EMPTY BODY by contract, not a header-only file (the column names
+        # would otherwise depend on a previous page). A short seed legitimately has an empty
+        # route — `/pos/return-items` on a 3-day data dir, since a return is written 2-21
+        # days after its sale — so this is a case to assert, not to fail on.
+        assert rows == [], f"{path} returned {rows[:1]} for a zero-row page"
+        assert resp.headers.get("X-Total") == "0"
+        assert resp.headers.get("X-Rows-Exported") == "0"
+        return
+
+    assert rows, f"{path} returned an empty CSV body"
+    header = rows[0]
+
+    # Every column the JSON payload carried must be in the CSV header.
+    for column in body[0]:
+        assert column in header, \
+            f"{path}: JSON payload has '{column}' but the CSV header does not"
+    # And the CSV must have exactly as many data rows as the JSON page.
+    assert len(rows) - 1 == len(body), \
+        f"{path}: CSV has {len(rows) - 1} data rows, JSON page has {len(body)}"
 
     # The pagination envelope moves into headers, and must agree with the JSON route.
     assert resp.headers.get("X-Total") == str(page["total"]), \
