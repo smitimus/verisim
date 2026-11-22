@@ -25,6 +25,13 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+# Sibling modules in the same directory. Imported as modules, not by symbol, so a
+# build-time route strip that renames a route cannot leave a dangling name behind — and
+# because the build copies only this one file into /app/api (see grocery/standalone/
+# Dockerfile), the sibling modules must be vendored next to it. See the Dockerfiles.
+import csv_export as csv_export_module
+import generator_reset as generator_reset_module
+
 log = logging.getLogger("api")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s — %(message)s")
 
@@ -338,6 +345,12 @@ app = FastAPI(
     version="2.0.0",
     lifespan=lifespan,
 )
+
+# `?format=csv` on any data route. Installed as middleware rather than as a parameter on
+# ~40 route signatures: it sees the response envelope instead of the route body, so it does
+# not collide with route-path work and it covers routes added later for free. See
+# base/api/csv_export.py for the contract (pagination moves into X-Total/X-Limit/X-Offset).
+csv_export_module.register_csv_export(app)
 
 
 # ---------------------------------------------------------------------------
@@ -980,6 +993,55 @@ def generator_stop(industry: str):
         WHERE state_id = 1
     """, None, industry)
     return query("SELECT * FROM control.generator_state WHERE state_id = 1", None, industry)[0]
+
+
+@app.post("/{industry}/generator/reset", tags=["Generator Control"])
+def generator_reset(
+    industry: str,
+    confirm: Optional[str] = Query(
+        None,
+        description=(
+            f"Must be exactly '{generator_reset_module.CONFIRM_TOKEN}'. A reset destroys "
+            "every generated row, so a bare POST cannot do it."
+        ),
+    ),
+    backfill_days: int = Query(30, ge=1, le=3650),
+    mode: str = Query("backfill", pattern="^(backfill|realtime)$"),
+):
+    """
+    Destroy all generated data and have the generator rebuild it — the automation-over-
+    manual-work lever this card is about.
+
+    Replaces the destructive data-dir `mv` runbook in AGENTS.md for the case it was
+    actually needed for (throw the mock data away and get N days back), and it is callable
+    from data-lab's e2e full-cycle, which a shell runbook on the host is not. See
+    `base/api/generator_reset.py` for why this clears *data* rather than dropping schemas:
+    the generator holds its seeded UUIDs in memory, so dropping the schemas under a live
+    generator would make its next tick write dangling foreign keys.
+
+    Generated data goes; reference/seed data stays (locations, employees, products,
+    departments, customers, coupons, deals, trucks). Tables this data dir does not have are
+    skipped and reported, because a `schema.sql` change only reaches a fresh bootstrap.
+
+    Refuses to run while a backfill is in flight. On success the generator is left running
+    in the requested mode with `backfill_days` of history to regenerate.
+    """
+    pool_for(industry)  # validate the industry before anything else
+    if confirm != generator_reset_module.CONFIRM_TOKEN:
+        raise HTTPException(
+            400,
+            "Refusing to reset: this endpoint deletes every generated row. Re-send with "
+            f"?confirm={generator_reset_module.CONFIRM_TOKEN} to proceed.",
+        )
+    try:
+        report = generator_reset_module.run_reset(
+            query, pool_for(industry), industry,
+            backfill_days=backfill_days, mode=mode,
+        )
+    except (RuntimeError, ValueError) as exc:
+        raise HTTPException(409, str(exc))
+    log.info("%s", report["log"])
+    return report
 
 
 @app.post("/{industry}/generator/pause", tags=["Generator Control"])
@@ -2914,6 +2976,115 @@ def stats_generation(
         ORDER BY recorded_at DESC, stat_id DESC LIMIT %s OFFSET %s
     """, params + [page_size, offset], industry)
     return {"data": rows, "total": total, "limit": page_size, "offset": offset}
+
+
+@app.get("/{industry}/stats/range", tags=["Stats"])
+def stats_range(
+    industry: str,
+    recorded_after: Optional[datetime] = None,
+    recorded_before: Optional[datetime] = None,
+    interval: str = Query("hour", pattern="^(minute|hour|day)$"),
+    include_ticks: bool = False,
+):
+    """
+    Tick statistics over a time RANGE, bucketed by `interval` — the tick history the card
+    was missing.
+
+    `/stats/generation` answers "what did the last N ticks do", which is a *recency* window:
+    `last_n_ticks` is bounded at 1000 and it always ends now. That cannot answer the
+    questions a dashboard or a postmortem actually asks — how many transactions did the
+    generator produce on Tuesday, what did tick latency look like across the 30-day backfill,
+    did volume collapse after a config change at 14:00. So this takes a window and
+    aggregates, instead of returning raw rows.
+
+    **The window is `recorded_after`/`recorded_before`, and it means `recorded_at`.** Both
+    routes on this relation spell the two clocks the same way (t_ac80c514): `start_dt`/
+    `end_dt` always bound `simulation_dt`, the *business* hour a tick simulated, and
+    `recorded_after`/`recorded_before` (or `created_after`/`created_before` on
+    `/stats/generation`) always bound `recorded_at`, the wall clock the tick finished.
+    Two adjacent routes may not spell one clock two ways, and a bare `start`/`end` here
+    would have read as business time to anyone who had used the other route.
+
+    This route buckets on `recorded_at` because that is the axis an operator reads a
+    timeline on: `simulation_dt` runs *ahead* of wall clock in realtime (a 30 s tick
+    simulates 15 min), so bucketing on it drops realtime ticks into future buckets.
+
+    Defaults to the last 24 hours when no window is given, so the route is useful with no
+    parameters at all.
+
+    `include_ticks=true` additionally returns the raw per-tick rows in the window,
+    capped, for when the aggregates are not the resolution needed. Without it the response
+    is one row per bucket, so a 30-day `minute` request cannot return unbounded rows.
+    """
+    pool_for(industry)
+    now = datetime.now()
+    start = recorded_after or (now - timedelta(hours=24))
+    end = recorded_before or now
+    if end < start:
+        raise HTTPException(
+            400,
+            f"recorded_before ({end}) is before recorded_after ({start})",
+        )
+
+    trunc = {"minute": "minute", "hour": "hour", "day": "day"}[interval]
+    metrics = {
+        "support": [
+            "tickets_generated", "calls_generated",
+            "chat_sessions_generated", "surveys_generated",
+        ],
+        "grocery": [
+            "pos_transactions_generated", "timeclock_events_generated",
+            "orders_generated",
+        ],
+    }.get(industry, [
+        "pos_transactions_generated", "fuel_transactions_generated",
+        "inventory_receipts_generated",
+    ])
+
+    sums = ",\n                   ".join(
+        f"COALESCE(SUM({column}), 0) AS {column.replace('_generated', '')}"
+        for column in metrics
+    )
+    buckets = query(f"""
+        SELECT DATE_TRUNC('{trunc}', recorded_at) AS bucket,
+               COUNT(*)                           AS ticks,
+               {sums},
+               ROUND(AVG(wall_clock_ms)::numeric, 2) AS avg_wall_clock_ms,
+               MAX(wall_clock_ms)                 AS max_wall_clock_ms
+        FROM control.generation_stats
+        WHERE recorded_at >= %s AND recorded_at <= %s
+        GROUP BY 1 ORDER BY 1
+    """, [start, end], industry)
+
+    totals = query(f"""
+        SELECT COUNT(*) AS ticks,
+               {sums},
+               ROUND(AVG(wall_clock_ms)::numeric, 2) AS avg_wall_clock_ms,
+               MIN(recorded_at) AS first_tick,
+               MAX(recorded_at) AS last_tick
+        FROM control.generation_stats
+        WHERE recorded_at >= %s AND recorded_at <= %s
+    """, [start, end], industry)[0]
+
+    payload: Dict[str, Any] = {
+        "industry": industry,
+        "recorded_after": start.isoformat(),
+        "recorded_before": end.isoformat(),
+        "interval": interval,
+        "buckets": buckets,
+        "totals": totals,
+    }
+
+    if include_ticks:
+        select = ", ".join(metrics)
+        payload["ticks"] = query(f"""
+            SELECT stat_id, recorded_at, simulation_dt, {select},
+                   scenario_tag, wall_clock_ms
+            FROM control.generation_stats
+            WHERE recorded_at >= %s AND recorded_at <= %s
+            ORDER BY recorded_at LIMIT %s
+        """, [start, end, 5000], industry)
+    return payload
 
 
 @app.get("/{industry}/stats/today", tags=["Stats"])

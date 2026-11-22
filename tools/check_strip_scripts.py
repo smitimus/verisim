@@ -11,6 +11,7 @@ Run:  python tools/check_strip_scripts.py [checkout]
 """
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -146,6 +147,42 @@ def main() -> int:
 
             stripped = out.read_text()
             kept = route_paths(stripped)
+
+            # 0. Vendor base/api's SIBLING modules next to the stripped file, exactly as
+            #    each image's Dockerfile does (`mv /tmp/csv_export.py /tmp/generator_reset.py
+            #    /app/api/`). `main.py` imports them at module scope, so without this the
+            #    import check below reports `No module named 'csv_export'` on a runner that
+            #    has fastapi — a real failure, but of the checker rather than the strip
+            #    script (caught in CI, gas-station job, PR #40). Keeping the copy here means
+            #    the check mirrors what the image is built from.
+            siblings = sorted(p.name for p in API_SRC.parent.glob("*.py")
+                              if p.name != "main.py")
+            for name in siblings:
+                shutil.copy2(API_SRC.parent / name, pathlib.Path(td) / name)
+
+            # 0b. Every local sibling this file imports must be COPYed into that
+            #     industry's image. A module that exists in the repo but is not vendored
+            #     builds a green image whose API dies at import (`api exited 3`).
+            imported_siblings = sorted(
+                name for name in re.findall(r"(?m)^\s*(?:import|from)\s+(\w+)", stripped)
+                if f"{name}.py" in siblings)
+            unvendored = False
+            for dockerfile in (CHECKOUT / industry / "api" / "Dockerfile",
+                               CHECKOUT / industry / "standalone" / "Dockerfile"):
+                if not dockerfile.exists():
+                    print(f"{industry}: FAIL — {dockerfile.relative_to(CHECKOUT)} is missing")
+                    rc = 1
+                    unvendored = True
+                    continue
+                text = dockerfile.read_text()
+                missing_modules = [n for n in imported_siblings if f"{n}.py" not in text]
+                if missing_modules:
+                    print(f"{industry}: FAIL — {dockerfile.relative_to(CHECKOUT)} does not "
+                          f"copy {missing_modules}, which the stripped API imports")
+                    rc = 1
+                    unvendored = True
+            if unvendored:
+                continue
 
             # 1. It must at least *parse*. This is the check that needs no
             #    dependencies, so it runs everywhere — including the generator

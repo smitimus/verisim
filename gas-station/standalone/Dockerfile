@@ -84,8 +84,14 @@ RUN chmod +x /entrypoint.sh
 # ── API: strip grocery + support routes at build time ─────────────────────────
 COPY gas-station/standalone/strip_grocery.py /tmp/strip_grocery.py
 COPY base/api/main.py /tmp/api_src.py
+# base/api/main.py imports csv_export and generator_reset as siblings in its own directory,
+# so the build has to place them beside the stripped main.py or uvicorn fails to import the
+# app at startup (`ModuleNotFoundError: csv_export` -> api exited 3).
+COPY base/api/csv_export.py /tmp/csv_export.py
+COPY base/api/generator_reset.py /tmp/generator_reset.py
 RUN mkdir -p /app/api \
  && python /tmp/strip_grocery.py /tmp/api_src.py /app/api/main.py \
+ && mv /tmp/csv_export.py /tmp/generator_reset.py /app/api/ \
  && rm /tmp/strip_grocery.py /tmp/api_src.py
 
 # ── Postgres directories ──────────────────────────────────────────────────────

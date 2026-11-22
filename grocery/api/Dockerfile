@@ -13,6 +13,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Strip gas-station routes at build time (same pattern as standalone Dockerfile)
 COPY grocery/standalone/strip_gas_station.py /tmp/strip_gas_station.py
 COPY base/api/main.py /tmp/api_src.py
+# Sibling modules main.py imports; must land next to the stripped main.py in the WORKDIR.
+COPY base/api/csv_export.py csv_export.py
+COPY base/api/generator_reset.py generator_reset.py
 RUN python /tmp/strip_gas_station.py /tmp/api_src.py main.py \
  && rm /tmp/strip_gas_station.py /tmp/api_src.py
 

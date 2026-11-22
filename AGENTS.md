@@ -118,6 +118,12 @@ cd /opt/data-lab && CONF=$PWD/_conf TZ=America/New_York IP=192.168.1.7 \
   docker compose -f verisim-grocery/compose.yaml up -d
 ```
 
+**This runbook is only for a PG_VERSION mismatch.** Postgres 16 will not start under an 18
+binary, so there is no API to call — the API cannot connect in the first place. If the data dir
+is fine and you simply want fresh mock data, use `POST /{industry}/generator/reset` or
+`scripts/refresh_database.py` instead (see the API section): no data-dir `mv`, no container
+rebuild, and it works over HTTP so a pipeline can call it.
+
 After this, ALWAYS re-run the data-lab ingest + dbt (they hold the old raw copy): trigger `grocery_ingest_api` via the Airflow API, then `grocery_dbt` — or just let the scheduled `grocery_complete_pipeline` run.
 
 If the old data must be preserved (it's mock data — usually not), pull a PG16-era image tag (`smiti/verisim-grocery:1.2.2`, 2026-07-03) and dump/restore — pg_upgrade is not set up for the standalone layout.
@@ -285,6 +291,7 @@ The Verisim grocery standalone image serves a FastAPI API at port 8010 with Swag
 | GET | `/grocery/generator/status` | Current generator state (mode, running, tick stats) |
 | POST | `/grocery/generator/start` | Start/resume generator, accepts `{"mode":"backfill","force":true}` |
 | POST | `/grocery/generator/stop` | Pause generator at next tick boundary |
+| POST | `/grocery/generator/reset` | **Destructive.** Wipe generated data and regenerate N days |
 
 ### Data Access (all with offset pagination)
 | Method | Path | Description |
@@ -299,6 +306,63 @@ The Verisim grocery standalone image serves a FastAPI API at port 8010 with Swag
 | GET | `/grocery/supply-chain/orders` | Store orders |
 | GET | `/grocery/supply-chain/fulfillments` | Warehouse fulfillments |
 | GET | `/grocery/supply-chain/shipments` | Truck shipments |
+
+### CSV export — `?format=csv` on any data route
+
+Append `?format=csv` to **any** data route to get `text/csv` instead of JSON:
+
+```bash
+curl 'http://localhost:8010/grocery/pos/transactions?limit=1000&format=csv' -o txns.csv
+curl 'http://localhost:8010/grocery/pos/transactions?limit=1000&offset=1000&format=csv' \
+  -D - -o txns2.csv | grep -i x-total
+```
+
+It is a **middleware** (`base/api/csv_export.py`), not a per-route parameter: it inspects the
+response envelope, so every current and future data route is covered without a route edit.
+
+The contract, which is worth stating precisely because a CSV client has fewer affordances
+than a JSON one:
+
+| | |
+|---|---|
+| Pagination | `total`/`limit`/`offset` move to the **`X-Total`/`X-Limit`/`X-Offset` headers** — the body is only the rows, so a client pages with `?offset=` exactly as in JSON and reads `X-Total` to know when to stop. `X-Rows-Exported` is this page's row count. |
+| Zero rows | An **empty body**, not a bare header. Column names are derived from the rows, so there is nothing to name; `X-Total: 0` says so. (A synthesised header would make the schema depend on a previous page.) |
+| Columns | The union of the keys across the page's rows, in first-seen order. |
+| Values | `None` → empty, `bool` → `true`/`false`, timestamps and `Decimal` → their `str()` **unchanged**, so the CSV parses the same way the JSON does. |
+| Non-tabular routes | `/status`, `/stats/distributions` and friends have no row shape → **422** naming the route, not JSON under a CSV request. |
+| `format=json` / absent | JSON, unchanged. No existing client is affected. |
+
+Parquet is deliberately **not** implemented: it needs pyarrow/pandas in the API image and no
+consumer asked for it.
+
+### `POST /{industry}/generator/reset` — destructive re-seed
+
+Replaces the manual data-dir `mv` for "throw the mock data away and get N days back", and is
+callable from automation (data-lab's e2e full-cycle), which a shell runbook on the host is not.
+
+```bash
+# preflight + wipe + rebuild 30 days, waiting for the backfill to finish
+python scripts/refresh_database.py --base-url http://localhost:8010
+
+# what would happen, changing nothing
+python scripts/refresh_database.py --base-url http://localhost:8010 --dry-run
+
+# the raw call (the script is a thin wrapper over this)
+curl -XPOST 'http://localhost:8010/grocery/generator/reset?confirm=WIPE_AND_RESEED&backfill_days=30'
+```
+
+- **Guarded by `confirm=WIPE_AND_RESEED`**, not `confirm=true`: a mis-routed call, a browser
+  prefetch or a retry loop must not be able to destroy a database. Anything else is a 400.
+- **It clears generated DATA, not schemas.** The generator holds its seeded UUIDs in memory
+  from `seed_all()`, so dropping the schemas under a live generator makes its next tick write
+  dangling foreign keys. Reference data survives — locations, employees, products,
+  departments, customers, coupons, deals, trucks, ads. The `mv` runbook below still owns the
+  one thing no endpoint can fix: a PG_VERSION mismatch.
+- **Refuses (409) while a backfill is in flight**, which would otherwise strand the in-flight day.
+- Stops the generator in the **same transaction** as the deletes, so a failure leaves the data
+  intact and the generator running as it was.
+- **Skips and reports tables the data dir does not have** — a `schema.sql` change only
+  reaches a fresh bootstrap, so an older data dir has no `inv.stockout_events` / `weather.daily`.
 
 **Pagination contract — `ORDER BY` must end on the primary key.** Every paginated route
 slices with `LIMIT %s OFFSET %s`, so ordering by a column that has ties is a silent data
@@ -480,6 +544,29 @@ Used by the Streamlit UI tabs (`_dashboard`, `_distributions`):
 | GET | `/grocery/distributions/hourly` | Transaction distribution by hour |
 | GET | `/grocery/distributions/daily` | Transaction distribution by day |
 | GET | `/grocery/distributions/department` | Department-level sales mix |
+
+### Tick statistics over a time range
+
+`/{industry}/stats/generation` is a **recency** window: `last_n_ticks`, capped at 1000, always
+ending now. It cannot answer a question about a past period — what Tuesday produced, what tick
+latency looked like across the 30-day backfill, whether volume collapsed after a config change.
+
+`/{industry}/stats/range` takes the window instead:
+
+```bash
+curl 'http://localhost:8010/grocery/stats/range?start=2026-09-20T00:00:00&end=2026-10-03T00:00:00&interval=hour'
+```
+
+- `interval` is `minute` | `hour` | `day` (default `hour`); anything else is a 422.
+- Defaults to the **last 24 hours**, so it is useful with no parameters at all.
+- Buckets on **`recorded_at`**, the wall-clock time the tick finished — NOT `simulation_dt`,
+  which runs *ahead* of wall clock in realtime (a 30 s tick simulates 15 min), so bucketing on
+  it drops realtime ticks into future buckets.
+- Returns `buckets` (one row per interval, ascending, with tick count and latency) plus
+  `totals`. `sum(buckets.ticks) == totals.ticks` is asserted by the contract test.
+- `include_ticks=true` adds the raw per-tick rows in the window, capped at 5000 — without it a
+  30-day `minute` request would return unbounded rows.
+- `end < start` is a 400.
 
 ## PostgreSQL Access (Dev Stack)
 

@@ -8,7 +8,7 @@ Produced by running `support/standalone/strip_support.py` over `base/api/main.py
 `@app.<verb>(...)` decorators — i.e. the surface the **image** serves, not the
 source file (which also carries every other industry's routes).
 
-**56 routes.** Every path is served relative to the API root, port 8010.
+**58 routes.** Every path is served relative to the API root, port 8010.
 `/{industry}/...` routes are shared by every industry; the rest are this one's own.
 
 ## Platform
@@ -30,6 +30,7 @@ source file (which also carries every other industry's routes).
 |--------|------|-------------|
 | POST | `/{industry}/generator/start` | reads `control.generator_state` |
 | POST | `/{industry}/generator/stop` | reads `control.generator_state` |
+| POST | `/{industry}/generator/reset` | Destroy all generated data and have the generator rebuild it — the automation-over- manual-work lever this card is about. |
 | POST | `/{industry}/generator/pause` | reads `control.generator_state` |
 | POST | `/{industry}/generator/resume` | reads `control.generator_state` |
 | PATCH | `/{industry}/generator/config` | Update the volume multiplier and tick interval, plus the scenario tag where the tick reads it (gas-station); grocery/support arm scenarios via POST .../scenarios. |
@@ -75,6 +76,7 @@ source file (which also carries every other industry's routes).
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/{industry}/stats/generation` | The per-tick generation ledger — paged, and windowed on both clocks (t_ac80c514). |
+| GET | `/{industry}/stats/range` | Tick statistics over a time RANGE, bucketed by `interval` — the tick history the card was missing. |
 | GET | `/{industry}/stats/today` | reads `control.generation_stats` |
 | GET | `/{industry}/stats/backfill-progress` | reads `control.generator_state` |
 | GET | `/{industry}/stats/recent` | reads `control.generation_stats`, `support.tickets`, `support.queues`, `pos.transactions`, `hr.locations` |
