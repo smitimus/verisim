@@ -69,7 +69,11 @@ UI_OMITS: dict = {}
 # The parameter each engine passes the scenario name in. A comparison against
 # one of these identifiers is a scenario-name switch; `ctx.scenario_tag ==
 # 'normal'` (an attribute, not a name) is deliberately not collected.
-SCENARIO_PARAMS = {"scenario_name", "active_scenario", "name", "scenario"}
+#
+# `base` is gas-station's: its branch chain resolves the regime once
+# (`base = _base_scenario(active_scenario)`) and then compares it, so the switch
+# is `base == 'weekend'` rather than `active_scenario == 'weekend'` (t_3cb838fe).
+SCENARIO_PARAMS = {"scenario_name", "active_scenario", "name", "scenario", "base"}
 
 # Names the engine never special-cases because they are applied outside the
 # per-name switch — they must still be reachable through the API.
@@ -278,6 +282,37 @@ def _module_set(source: pathlib.Path, name: str) -> set:
     raise AssertionError(f"no module-level {name} in {source}")
 
 
+def _calls_get_active_scenario_names(path: pathlib.Path) -> bool:
+    """True if the engine DEFINES or CALLS it — a docstring mention is neither.
+
+    Parsed, not grepped. Two reasons. gas-station's engine explains in prose that
+    grocery and support feed the column from `get_active_scenario_names()`; a
+    substring scan read that sentence as a read of the tables, so gas-station
+    landed in the table-driven set — the exact complement of the industries
+    `PATCH {"active_scenario": …}` must accept (t_3cb838fe). And the reader is
+    normally DEFINED in the engine (`grocery/support scenario_engine.py`) and
+    called from `main.py`, while gas-station has neither shape — so both a
+    `def` and a call count, and nothing else does.
+    """
+    tree = ast.parse(path.read_text())
+    for node in ast.walk(tree):
+        if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == "get_active_scenario_names"):
+            return True
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name):
+            called = func.id
+        elif isinstance(func, ast.Attribute):
+            called = func.attr
+        else:
+            continue
+        if called == "get_active_scenario_names":
+            return True
+    return False
+
+
 def _engines_reading_the_scenario_tables(repo: pathlib.Path = REPO) -> set:
     """Industries whose engine derives the tag from `control.active_scenarios`.
 
@@ -288,11 +323,14 @@ def _engines_reading_the_scenario_tables(repo: pathlib.Path = REPO) -> set:
     `PATCH .../generator/config {"active_scenario": …}` live for one industry and a
     lie for the others, so the expectation is derived from the engine source here
     rather than restated as a second hand-written list.
+
+    The call is located by parsing, not by substring: a comment naming the
+    function is not a read of the tables.
     """
     return {
         industry
         for industry, relative in ENGINES.items()
-        if "get_active_scenario_names(" in (repo / relative).read_text()
+        if _calls_get_active_scenario_names(repo / relative)
     }
 
 
@@ -330,6 +368,45 @@ def test_the_table_driven_industries_are_the_ones_the_card_named():
     """
     assert _engines_reading_the_scenario_tables() == {"grocery", "support"}
     assert _module_set(REPO / API_SOURCE, STATE_COLUMN_SET) == {"gas-station"}
+
+
+def test_the_table_reader_detector_answers_for_the_code_not_the_prose(tmp_path):
+    """A docstring that names the function is not a read of the tables.
+
+    This is not hypothetical: gas-station's `manual_scenario` docstring explains
+    that grocery and support feed the column from `get_active_scenario_names()`,
+    and a substring scan counted that sentence as a read — putting gas-station in
+    the table-driven set and failing the two tests above for a PR that only
+    touched its engine (t_3cb838fe). All three real shapes are pinned here: the
+    engine that DEFINES the reader (grocery/support), the engine that only calls
+    it, and the engine that merely mentions it.
+    """
+    docstring_only = tmp_path / "docstring_only.py"
+    docstring_only.write_text(
+        'def f(active_scenario):\n'
+        '    """Grocery reads this from get_active_scenario_names() instead."""\n'
+        '    return active_scenario\n'
+    )
+    defines = tmp_path / "defines.py"
+    defines.write_text(
+        'def get_active_scenario_names(conn, sim_dt):\n'
+        '    return []\n'
+    )
+    calls = tmp_path / "calls.py"
+    calls.write_text(
+        'def f(conn, sim_dt):\n'
+        '    return get_active_scenario_names(conn, sim_dt)\n'
+    )
+    qualified_call = tmp_path / "qualified_call.py"
+    qualified_call.write_text(
+        'def f(engine, conn, sim_dt):\n'
+        '    return engine.get_active_scenario_names(conn, sim_dt)\n'
+    )
+
+    assert _calls_get_active_scenario_names(docstring_only) is False
+    assert _calls_get_active_scenario_names(defines) is True
+    assert _calls_get_active_scenario_names(calls) is True
+    assert _calls_get_active_scenario_names(qualified_call) is True
 
 
 # ---------------------------------------------------------------------------

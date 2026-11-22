@@ -3,6 +3,7 @@ Verisim — Multi-Industry Data Generator Control Panel
 5 tabs: Dashboard, Generator Control, Scenarios, Table Explorer, Documentation
 """
 import os
+import sys
 import time
 from datetime import datetime, date, timedelta
 
@@ -10,6 +11,17 @@ import pandas as pd
 import plotly.express as px
 import requests
 import streamlit as st
+
+# Same directory, and deliberately NOT a package import: the UI runs from
+# /app/ui with this file as the entrypoint, so `app.py` is the script and a
+# sibling module has to be loadable by path (see below). Kept beside `app.py`
+# so the Scenarios tab and the generator test agree on what a composite
+# `active_scenario` means (t_3cb838fe).
+import os.path as _os_path
+
+if _os_path.dirname(_os_path.abspath(__file__)) not in sys.path:
+    sys.path.insert(0, _os_path.dirname(_os_path.abspath(__file__)))
+import scenario_badges
 
 API = os.environ.get("API_BASE_URL", "http://localhost:8000")
 
@@ -1886,8 +1898,13 @@ with tab3:
             active_scenarios_list = api_get(f"{pfx}/generator/scenarios") or []
             active_scenario_names = {s["scenario_name"] for s in active_scenarios_list}
         else:
+            # gas-station keeps its scenario in ONE column, and the generator
+            # overwrites it each tick with a COMPOSITE '+'-joined tag, so it has
+            # to be split before it can be compared against a single scenario
+            # key. See base/ui/scenario_badges.py (t_3cb838fe).
             status_data3 = api_get(f"{pfx}/status")
-            active_scenario_names = {(status_data3 or {}).get("state", {}).get("active_scenario", "normal")}
+            active_scenario_names = scenario_badges.active_scenario_names(
+                (status_data3 or {}).get("state", {}).get("active_scenario"))
 
         cols = st.columns(3)
         for i, (key, info) in enumerate(SCENARIOS.items()):

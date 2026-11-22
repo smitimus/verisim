@@ -118,6 +118,32 @@ def wait_for_db(cfg, max_retries=30, delay=5):
 # Control state helpers
 # ---------------------------------------------------------------------------
 
+def _safe_rollback(conn, context: str) -> bool:
+    """Clear an aborted transaction, and never raise while doing it.
+
+    psycopg2 has no autocommit-by-default: a failed statement leaves the
+    connection in a state where every later command fails with
+    `InFailedSqlTransaction` until a ROLLBACK. So any handler that swallows an
+    error and retries MUST roll back first, or the retry is theatre.
+
+    It is called from the main loop's failure path, where the connection is by
+    definition in a bad state — so a rollback that itself raises would escape the
+    `except` block and kill the process, converting a recoverable error into the
+    outage this exists to prevent. Hence the blanket guard: log and report
+    failure, do not propagate. The loop reconnects on its own schedule.
+
+    `context` is the caller's label so the log says which path rolled back.
+    """
+    try:
+        conn.rollback()
+        return True
+    except Exception as exc:                          # noqa: BLE001
+        log.warning("Rollback after %s failed (%s: %s) — the connection is "
+                    "being reconnected by the main loop", context,
+                    type(exc).__name__, exc)
+        return False
+
+
 def read_state(conn):
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute("SELECT * FROM control.generator_state WHERE state_id = 1")
@@ -584,6 +610,7 @@ def main():
 
         except psycopg2.OperationalError as e:
             log.error("DB connection lost: %s — reconnecting...", e)
+            _safe_rollback(conn, "OperationalError")
             time.sleep(10)
             try:
                 conn = get_connection(cfg)
@@ -591,6 +618,42 @@ def main():
                 pass
         except Exception as e:
             log.exception("Unexpected error in main loop: %s", e)
+            # Roll back or the loop is dead for the life of the container
+            # (t_3cb838fe, the sibling of grocery's t_f963eeb1). This is not a
+            # defensive nicety — it is the whole bug. A
+            # `StringDataRightTruncation` from a 59-char scenario_tag against a
+            # `VARCHAR(50)` column was logged once and then never seen again:
+            # psycopg2 leaves a connection aborted after a failed statement, so
+            # every later command on it fails with `InFailedSqlTransaction`
+            # until someone issues a ROLLBACK. The measured symptom was a
+            # container that looked healthy (the healthcheck probes Postgres,
+            # never the generator) at 0.14% CPU, still `mode=backfill` with one
+            # hour done after five minutes, writing nothing — and restarting it
+            # only rebuilt the same over-long value.
+            #
+            # The rollback must not itself be able to kill the loop: it runs on
+            # the failure path, so a connection that is already unusable is the
+            # expected case, not an exception.
+            _safe_rollback(conn, "main-loop exception")
+
+            # Re-read the caches immediately, or the rollback above only buys one
+            # more failing tick. The in-memory member/pump/grade sets are a
+            # snapshot taken at boot and refreshed every REFRESH_EVERY ticks —
+            # and `tick_count` is only incremented AFTER a successful tick, so
+            # while a bad row is causing failures the counter never reaches the
+            # next refresh and the stale row is never dropped. A failure here
+            # must not mask the original error or end the loop, so it is
+            # best-effort: the caches stay as they were and the next tick retries
+            # with the previous snapshot.
+            try:
+                pumps = fuel.fetch_active_pumps(conn)
+                grades = fuel.fetch_fuel_grades(conn)
+                members = pos.fetch_loyalty_members(conn)
+                employees = hr.fetch_active_employees(conn)
+            except Exception as refresh_exc:              # noqa: BLE001
+                log.warning("Cache refresh after error failed (%s: %s) — "
+                            "retrying the next tick with the previous snapshot",
+                            type(refresh_exc).__name__, refresh_exc)
             time.sleep(10)
 
 

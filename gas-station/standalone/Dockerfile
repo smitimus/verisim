@@ -61,6 +61,9 @@ ENV PATH="/app/venv/bin:$PATH"
 
 # ── UI ────────────────────────────────────────────────────────────────────────
 COPY base/ui/app.py /app/ui/app.py
+# scenario_badges.py is imported by app.py at runtime; without this copy the UI
+# dies at import in every image (t_3cb838fe).
+COPY base/ui/scenario_badges.py /app/ui/scenario_badges.py
 
 # ── Generator (schema.sql ships with it — self-bootstrapping) ─────────────────
 COPY gas-station/generator/ /app/generator/
