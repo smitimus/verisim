@@ -215,14 +215,15 @@ def generate_training(conn, cfg: Config, sim_dt, ctx, courses, agents,
         if start_ids:
             execute_values(cur, """
                 UPDATE training.assignments AS a
-                SET status = 'in_progress', started_dt = v.st
+                SET status = 'in_progress', started_dt = v.st, updated_at = NOW()
                 FROM (VALUES %s) AS v(id, st)
                 WHERE a.assignment_id = v.id::uuid AND a.status = 'assigned'
             """, [(i, sim_dt) for i in start_ids])
         if done_rows:
             execute_values(cur, """
                 UPDATE training.assignments AS a
-                SET status = v.st, completed_dt = v.cd, score_pct = v.sc, attempts = v.at
+                SET status = v.st, completed_dt = v.cd, score_pct = v.sc,
+                    attempts = v.at, updated_at = NOW()
                 FROM (VALUES %s) AS v(id, sc, at, st, cd)
                 WHERE a.assignment_id = v.id::uuid
             """, [(r[0], r[1], r[2], r[3], sim_dt) for r in done_rows])
@@ -231,7 +232,7 @@ def generate_training(conn, cfg: Config, sim_dt, ctx, courses, agents,
         # 4) Overdue sweep
         cur.execute("""
             UPDATE training.assignments
-            SET status = 'overdue'
+            SET status = 'overdue', updated_at = NOW()
             WHERE status IN ('assigned','in_progress')
               AND assigned_dt <= %s
               AND due_dt < %s

@@ -518,3 +518,164 @@ def test_the_first_boot_backfill_wrote_every_channel(quiesced):
         f"these routes hold no rows after the first-boot backfill: {empty} — "
         f"counts were {counts}"
     )
+
+
+# ── t_d2f7dae5: the declared subsets, the clocks, and the columns ────────────
+#
+# Each of these pins a contract data-lab consumes. They are HTTP-level because the
+# static form (`support/generator/tests/test_support_contract_clocks.py`, which
+# parses the source with `ast` because CI has no fastapi) cannot see whether the
+# SQL a route emits is valid against THIS schema — the 42703 class t_04e1e8be is
+# exactly that.
+
+CLOCK_ROUTES = (
+    "/support/tickets",
+    "/support/voice/calls",
+    "/support/chat/sessions",
+    "/support/chat/messages",
+    "/support/surveys",
+    "/support/training/assignments",
+)
+
+# Every one of these is a clock no row can be newer than at read time, and every
+# row must be newer than 2000-01-01: an "everything" and a "nothing" window prove
+# the parameter is wired to the column rather than parsed and dropped.
+FUTURE = "2099-01-01T00:00:00"
+EPOCH = "2000-01-01T00:00:00"
+
+
+def test_surveys_default_is_still_the_respondents(client):
+    """`is_complete` defaults to true, and asking for it explicitly is a no-op."""
+    default = _get(client, "/support/surveys", limit=1)
+    explicit = _get(client, "/support/surveys", is_complete="true", limit=1)
+    assert explicit["total"] == default["total"], (
+        "is_complete=true returned a different population from the default — an "
+        "existing caller's sNPS would change without it asking"
+    )
+    rows = _get(client, "/support/surveys", limit=50)["data"]
+    assert all(r["is_complete"] for r in rows), (
+        "the default route returned an unanswered survey: every row the sNPS "
+        "population is computed from must carry a score"
+    )
+    assert all(r["nps_score"] is not None for r in rows)
+
+
+def test_surveys_can_lift_the_is_complete_filter(client):
+    """`is_complete=false` reaches the surveys sent and never answered.
+
+    They are the denominator of a response rate, and they carry no score — an
+    sNPS over respondents alone is biased up exactly when service is worst. On a
+    container built from the fixed generator roughly 70% of surveys are
+    non-respondents, so this is not a vacuous assertion there; on an older image
+    the route must still answer (empty is a valid answer for that data dir).
+    """
+    body = _get(client, "/support/surveys", is_complete="false", limit=50)
+    assert "data" in body and "total" in body, f"unexpected envelope: {sorted(body)}"
+    rows = body["data"]
+    assert all(r["is_complete"] is False for r in rows), (
+        "is_complete=false returned a responded survey"
+    )
+    assert all(r["nps_score"] is None for r in rows), (
+        "an unanswered survey carries an NPS score"
+    )
+    assert all(r["responded_dt"] is None for r in rows)
+    # and the flag is visible in the payload, so a consumer can tell the halves apart
+    assert "is_complete" in _get(client, "/support/surveys", limit=1)["data"][0]
+
+
+@pytest.mark.parametrize("path", CLOCK_ROUTES)
+def test_every_interaction_route_takes_an_insert_clock(client, path):
+    """`created_after`/`created_before` bound `created_at` on all six tables."""
+    everything = _get(client, path, limit=1, created_after=EPOCH)
+    nothing = _get(client, path, limit=1, created_after=FUTURE)
+    assert nothing["total"] == 0, (
+        f"{path}?created_after=2099 returned {nothing['total']} rows — the "
+        f"parameter is accepted and ignored"
+    )
+    assert everything["total"] >= 1, f"{path} holds no rows to window"
+    bounded = _get(client, path, limit=1, created_before=FUTURE)
+    assert bounded["total"] == everything["total"]
+    rows = _get(client, path, limit=5)["data"]
+    assert rows and all(r.get("created_at") for r in rows), (
+        f"{path} does not project the insert clock it filters on — an incremental "
+        f"consumer cannot hold a watermark it never sees"
+    )
+
+
+@pytest.mark.parametrize("path", ("/support/tickets", "/support/surveys",
+                                  "/support/training/assignments"))
+def test_the_mutated_in_place_routes_take_a_state_clock(client, path):
+    """`updated_after`/`updated_before` — the only way a state change is visible.
+
+    A ticket is resolved, a survey is answered and an assignment is completed IN
+    PLACE. An insert-clock window returns the current state of every row and
+    reports nothing about the change, so these routes must also window the state
+    clock.
+    """
+    nothing = _get(client, path, limit=1, updated_after=FUTURE)
+    assert nothing["total"] == 0, (
+        f"{path}?updated_after=2099 returned {nothing['total']} rows — the state "
+        f"clock is accepted and ignored"
+    )
+    rows = _get(client, path, limit=5)["data"]
+    assert rows and all(r.get("updated_at") for r in rows), (
+        f"{path} does not project updated_at"
+    )
+
+
+def test_tickets_project_the_category_and_the_description(client):
+    """Both columns exist on every ticket and only the detail route projected them."""
+    row = _get(client, "/support/tickets", limit=1)["data"][0]
+    for column in ("category_id", "description", "created_at", "updated_at"):
+        assert column in row, f"/support/tickets has no {column}: {sorted(row)}"
+        assert row[column] is not None, f"/support/tickets returned a NULL {column}"
+
+
+def test_hr_employees_projects_the_two_support_only_columns(client):
+    """`skill_groups` and `aht_factor` are support-only, and both are measured.
+
+    The projection is guarded by `_has_column`, so on grocery and gas-station the
+    keys are OMITTED rather than published as NULLs (t_04e1e8be). This asserts the
+    support side of that split on a real support data dir.
+    """
+    rows = _get(client, "/support/hr/employees", limit=20)["data"]
+    assert rows, "/support/hr/employees returned no employees"
+    assert "skill_groups" in rows[0], f"skill_groups missing: {sorted(rows[0])}"
+    assert "aht_factor" in rows[0], f"aht_factor missing: {sorted(rows[0])}"
+    assert any(r["skill_groups"] for r in rows), (
+        "skill_groups is a column of NULLs on this data dir"
+    )
+    assert len({float(r["aht_factor"]) for r in rows}) > 1, (
+        "aht_factor is a constant on this data dir"
+    )
+
+
+def test_a_retired_course_is_selectable(client):
+    """`is_active` is projected, and `is_active=false` is a real query.
+
+    The route filtered on the column without returning it, so a retired course was
+    indistinguishable from a course that had never existed. No generator path
+    writes `is_active = FALSE` today, so the false side is expected to be empty —
+    what must hold is that it is a 200 with that flag selectable, not a 422.
+    """
+    live = _get(client, "/support/training/courses")
+    assert live and "is_active" in live[0], f"is_active missing: {sorted(live[0])}"
+    assert all(c["is_active"] for c in live)
+    retired = _get(client, "/support/training/courses", is_active="false")
+    assert isinstance(retired, list)
+    assert all(c["is_active"] is False for c in retired)
+
+
+def test_the_scorecard_states_its_own_denominator(client):
+    """A score with no denominator is the statistic the card exists to prevent."""
+    card = _get(client, "/support/surveys/scorecard", days=30)
+    for key in ("surveys_sent", "responses", "response_rate_pct", "snps"):
+        assert key in card, f"scorecard has no {key}: {sorted(card)}"
+    assert card["surveys_sent"] >= card["responses"], (
+        f"surveys_sent ({card['surveys_sent']}) is below responses "
+        f"({card['responses']}) — the denominator excludes the respondents"
+    )
+    if card["surveys_sent"]:
+        expected = round(100.0 * card["responses"] / card["surveys_sent"], 1)
+        assert card["response_rate_pct"] == pytest.approx(expected, abs=0.15)
+

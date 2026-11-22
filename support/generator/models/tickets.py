@@ -331,6 +331,19 @@ def _advance_lifecycle(conn, cfg, sim_dt, ctx, queues):
             actions.append((tid, 'sla_breached', None, qcode, agent_id, sim_dt))
 
         if updates:
+            # `resolved_dt` must be the SIMULATED instant, not the wall clock.
+            # It used to be `NOW()`, which on a backfill is the replay time — so
+            # every ticket a 14-day backfill resolved was stamped with the day
+            # the backfill ran instead of the day the ticket closed. Measured on
+            # the CT106 support source (2026-11-22): tickets created in
+            # 2026-09 averaged 412.2 h to resolution and 8,719 of 10,138 sat over
+            # 7 days, while the realtime-written months read 57.5 h and 45.8 h —
+            # and the survey selector, which asks for tickets resolved 1–2 days
+            # before the simulated instant, could therefore never find a
+            # backfilled ticket, which is why the ticket channel had ZERO surveys
+            # during the 14-day measurement window (t_d2f7dae5 items 3 and 5).
+            # sim_dt travels inside the tuple because `execute_values` owns the
+            # one `%s` in the statement.
             execute_values(cur, """
                 UPDATE support.tickets AS t
                 SET assigned_agent_id = v.agent::uuid,
@@ -338,13 +351,13 @@ def _advance_lifecycle(conn, cfg, sim_dt, ctx, queues):
                     queue_id = v.qid::uuid,
                     touch_count = v.touches,
                     resolved_dt = CASE WHEN v.status = 'resolved' AND t.resolved_dt IS NULL
-                                       THEN NOW() ELSE t.resolved_dt END,
+                                       THEN v.changed_dt ELSE t.resolved_dt END,
                     first_response_dt = COALESCE(t.first_response_dt, t.created_dt +
                         (random() * interval '2 hours')),
                     updated_at = NOW()
-                FROM (VALUES %s) AS v(agent, status, qid, touches, id)
+                FROM (VALUES %s) AS v(agent, status, qid, touches, id, changed_dt)
                 WHERE t.ticket_id = v.id::uuid
-            """, updates)
+            """, [u + (sim_dt,) for u in updates])
         if comments:
             execute_values(cur, """
                 INSERT INTO support.ticket_comments

@@ -2241,11 +2241,17 @@ def _support_distributions(dist, _bar):
          labels={"bucket": "Bucket", "survey_count": "Responses"})
     score = api_get("/support/surveys/scorecard", {"days": 30})
     if score:
-        s1, s2, s3, s4 = st.columns(4)
+        s1, s2, s3, s4, s5 = st.columns(5)
         s1.metric("sNPS (30d)", f"{score.get('snps') or 0:.1f}")
         s2.metric("Promoters", f"{score.get('promoter_pct') or 0:.1f}%")
         s3.metric("Detractors", f"{score.get('detractor_pct') or 0:.1f}%")
         s4.metric("Avg CSAT", f"{score.get('avg_csat') or 0:.2f}")
+        # The denominator, beside the score it divides: an sNPS over respondents
+        # alone reads best exactly when service is worst, because non-response
+        # correlates with a bad experience (t_d2f7dae5).
+        s5.metric("Response rate",
+                  f"{score.get('response_rate_pct') or 0:.1f}%",
+                  help="responses / surveys sent in the same 30-day window")
 
     st.divider()
     st.markdown("#### Training")

@@ -240,7 +240,14 @@ CREATE TABLE survey.surveys (
     reason_tag         VARCHAR(60),   -- picklist reason for the score
     verbatim           TEXT,          -- free-text comment
     is_complete        BOOLEAN      NOT NULL DEFAULT FALSE,
-    created_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+    created_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    -- The STATE clock. A survey is inserted unanswered and answered in place
+    -- (`models/survey.py` sets responded_dt/nps_score/csat_score/is_complete in
+    -- one UPDATE), so created_at alone cannot report a response to an
+    -- incremental reader: it would load every survey unanswered and never see a
+    -- score. GET /support/surveys exposes this as updated_after/updated_before
+    -- (t_d2f7dae5); keep the bump in the same statement as the state change.
+    updated_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );
 
 -- ---------------------------------------------------------------------------
@@ -278,7 +285,14 @@ CREATE TABLE training.assignments (
     trigger_reason VARCHAR(60)  NOT NULL DEFAULT 'scheduled'
                        CHECK (trigger_reason IN ('scheduled', 'onboarding', 'qa_finding',
                                                  'new_feature', 'recall_event', 'manager_request')),
-    created_at     TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+    created_at     TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    -- The STATE clock, same reason as survey.surveys.updated_at: the status
+    -- ladder (`models/training.py`) moves an assignment to in_progress, scores
+    -- it, completes it or marks it overdue IN PLACE, and `overdue`/`expired`
+    -- carry no business timestamp of their own — so created_at alone cannot
+    -- report the change to an incremental reader. GET /support/training/
+    -- assignments exposes this as updated_after/updated_before (t_d2f7dae5).
+    updated_at     TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );
 
 -- ---------------------------------------------------------------------------

@@ -85,13 +85,30 @@ def generate_surveys(conn, cfg: Config, sim_dt, ctx):
             """, insert_rows)
             sent += len(insert_rows)
 
-        # 2) Respond to surveys that have been out for >= 6h. Response
-        #    probability is per-channel; responses land 2-72h after send.
+        # 2) Respond to surveys that have been out for >= 6h. Responses land
+        #    2-72h after send.
+        #
+        #    The decision belongs to the ROW, not to the tick. It used to be
+        #    `AND random() < rate` evaluated on every tick, so an unanswered
+        #    survey was re-drawn ~2880 times a day and effectively always
+        #    answered: measured on the CT106 support source (2026-11-22)
+        #    100,406 of 100,407 surveys were complete, i.e. `response_rate_*`
+        #    (0.22-0.45 in config.yaml) delivered ~100% and a response rate
+        #    computed from the source could never be anything else. A hash of
+        #    the survey's own id gives each row ONE uniform draw in [0,1)
+        #    (measured mean 0.5007-0.5017 across the three channels, and
+        #    21.6% / 30.1% / 44.8% of rows under the 0.22 / 0.30 / 0.45
+        #    thresholds), so the configured rate is the rate — and a row that
+        #    draws "no" is a permanent non-respondent, which is what the
+        #    `is_complete = false` half of GET /support/surveys exists to show.
+        #    No column and no schema change: the draw is derived from the id, so
+        #    it is stable across ticks, passes and restarts (same trick as
+        #    `random.Random(f"tag:{id}")` in the grocery fulfilment plan).
         rate_sql = """
             CASE channel
-                WHEN 'voice'  THEN %s
-                WHEN 'chat'   THEN %s
-                ELSE %s
+                WHEN 'voice'  THEN %s::numeric
+                WHEN 'chat'   THEN %s::numeric
+                ELSE %s::numeric
             END
         """
         cur.execute(f"""
@@ -99,12 +116,13 @@ def generate_surveys(conn, cfg: Config, sim_dt, ctx):
             FROM survey.surveys
             WHERE is_complete = FALSE
               AND sent_dt <= %s - interval '6 hours'
-              AND random() < {rate_sql}
+              AND ('x' || substr(md5(survey_id::text), 1, 8))::bit(32)::bigint
+                  / 4294967296.0 < {rate_sql}
             LIMIT 400
         """, (sim_dt,
-              cfg.surveys.response_rate_voice * 0.55,
-              cfg.surveys.response_rate_chat * 0.70,
-              cfg.surveys.response_rate_ticket * 0.60))
+              cfg.surveys.response_rate_voice,
+              cfg.surveys.response_rate_chat,
+              cfg.surveys.response_rate_ticket))
         due = cur.fetchall()
         updates = []
         for sid, sent_dt in due:
@@ -120,7 +138,8 @@ def generate_surveys(conn, cfg: Config, sim_dt, ctx):
             execute_values(cur, """
                 UPDATE survey.surveys AS s
                 SET responded_dt = v.rd, nps_score = v.nps, csat_score = v.csat,
-                    reason_tag = v.reason, verbatim = v.vb, is_complete = TRUE
+                    reason_tag = v.reason, verbatim = v.vb, is_complete = TRUE,
+                    updated_at = NOW()
                 FROM (VALUES %s) AS v(id, rd, nps, csat, reason, vb)
                 WHERE s.survey_id = v.id::uuid
             """, updates)

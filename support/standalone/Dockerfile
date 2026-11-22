@@ -65,6 +65,14 @@ COPY base/ui/scenario_badges.py /app/ui/scenario_badges.py
 # ── Generator ─────────────────────────────────────────────────────────────────
 COPY support/generator/ /app/generator/
 
+# ── Schema migrations ────────────────────────────────────────────────────────
+# entrypoint.sh applies these as `postgres` on EVERY boot, in name order. They
+# are the only path a new column has to an EXISTING data dir — `schema.sql` is
+# applied on a first run only — so the COPY is what makes a schema change reach
+# a running volume instead of just a fresh one (t_d2f7dae5; same shape as
+# grocery's, t_66647bbd).
+COPY support/standalone/migrations/ /app/migrations/
+
 # ── Default config (overridable by volume mount at /config/config.yaml) ──────
 COPY support/config.yaml /app/config.yaml
 

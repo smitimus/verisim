@@ -1146,6 +1146,19 @@ def hr_employees(
     limit: int = Query(500, le=2000),
     offset: int = 0,
 ):
+    """The employee roster (`hr.employees`), plus support's two extra columns.
+
+    ``skill_groups`` (comma-separated queue codes) and ``aht_factor`` (an
+    individual handle-time multiplier) exist ONLY in
+    ``support/generator/schema.sql`` — nothing else declares them — and this is a
+    SHARED ``/{industry}/...`` route served from one SQL string, so naming them
+    unconditionally is a parse-time ``42703`` on grocery and gas-station. They are
+    therefore probed per data dir with ``_has_column`` and OMITTED where the schema
+    cannot have them, rather than published as a column of NULLs (t_04e1e8be, and
+    the reason is the same one t_d2f7dae5 is about: a support scorecard cannot ask
+    "was this agent qualified for this queue?" or compare handle time to a
+    per-agent target while neither column is projected).
+    """
     pool_for(industry)
     filters, params = ["TRUE"], []
     if location_id:
@@ -1159,9 +1172,14 @@ def hr_employees(
         params.append(status)
     where = " AND ".join(filters)
     total = query(f"SELECT COUNT(*) AS n FROM hr.employees WHERE {where}", params, industry)[0]["n"]
+    columns = ["employee_id", "location_id", "first_name", "last_name", "email",
+               "hire_date", "termination_date", "department", "job_title",
+               "hourly_rate", "status"]
+    for optional in ("skill_groups", "aht_factor"):
+        if _has_column(industry, "hr", "employees", optional):
+            columns.append(optional)
     rows = query(f"""
-        SELECT employee_id, location_id, first_name, last_name, email,
-               hire_date, termination_date, department, job_title, hourly_rate, status
+        SELECT {", ".join(columns)}
         FROM hr.employees WHERE {where}
         ORDER BY last_name, first_name, employee_id LIMIT %s OFFSET %s
     """, params + [limit, offset], industry)
@@ -4037,6 +4055,10 @@ def support_customers(
 def support_tickets(
     start_dt: Optional[datetime] = None,
     end_dt: Optional[datetime] = None,
+    created_after: Optional[datetime] = None,
+    created_before: Optional[datetime] = None,
+    updated_after: Optional[datetime] = None,
+    updated_before: Optional[datetime] = None,
     queue_id: Optional[str] = None,
     status: Optional[str] = None,
     priority: Optional[str] = None,
@@ -4045,11 +4067,44 @@ def support_tickets(
     limit: int = Query(200, le=2000),
     offset: int = 0,
 ):
+    """Tickets, with **three** independent time windows.
+
+    ``start_dt``/``end_dt`` bound the *business* time (``created_dt``) — when the
+    customer raised the ticket.
+
+    ``created_after``/``created_before`` bound the *insert* clock (``created_at``)
+    — when the row was written. Use them for an incremental load:
+    ``created_dt`` is backdated by the generator (a backfill writes a whole day's
+    tickets at one instant, and a gap-fill writes days older than the ones already
+    stored), so a ``MAX(created_dt)`` watermark sits above every row a later batch
+    backdates below it — measured on the CT106 support source on 2026-11-22, the
+    whole table's ``created_at`` began at one instant (2026-10-04 03:36:51, the
+    14-day backfill) while ``created_dt`` ran back to 2026-09-20.
+
+    ``updated_after``/``updated_before`` bound the *state* clock (``updated_at``)
+    — which version of the row the reader sees. A ticket is mutated in place long
+    after it is inserted (``models/tickets.py`` assigns an agent, stamps
+    ``first_response_dt``, resolves, auto-closes, reopens) and every one of those
+    statements bumps ``updated_at``. An insert-clock window alone still returns
+    the CURRENT state of a row, so a reader that ends both windows at the same
+    instant ``B`` (``created_before=B`` and ``updated_before=B``) reads a
+    consistent snapshot, and ``updated_after=<watermark>`` is how a state change
+    (new → resolved → closed, reopen_count) reaches an incremental consumer at
+    all. Same shape as ``/{industry}/online/orders`` (t_51bbc12e, t_6d2ebc52).
+    """
     filters, params = ["TRUE"], []
     if start_dt:
         filters.append("t.created_dt >= %s"); params.append(start_dt)
     if end_dt:
         filters.append("t.created_dt <= %s"); params.append(end_dt)
+    if created_after:
+        filters.append("t.created_at >= %s"); params.append(created_after)
+    if created_before:
+        filters.append("t.created_at <= %s"); params.append(created_before)
+    if updated_after:
+        filters.append("t.updated_at >= %s"); params.append(updated_after)
+    if updated_before:
+        filters.append("t.updated_at <= %s"); params.append(updated_before)
     if queue_id:
         filters.append("t.queue_id = %s::uuid"); params.append(queue_id)
     if status:
@@ -4065,9 +4120,11 @@ def support_tickets(
                   params, "support")[0]["n"]
     rows = query(f"""
         SELECT t.ticket_id, t.ticket_number, t.customer_id, t.queue_id, q.code AS queue_code,
-               t.assigned_agent_id, t.subject, t.channel, t.priority, t.status,
+               t.category_id, t.assigned_agent_id, t.subject, t.description,
+               t.channel, t.priority, t.status,
                t.sentiment, t.created_dt, t.first_response_dt, t.resolved_dt, t.closed_dt,
-               t.reopen_count, t.touch_count, t.scenario_tag
+               t.reopen_count, t.touch_count, t.scenario_tag,
+               t.created_at, t.updated_at
         FROM support.tickets t
         JOIN support.queues q ON q.queue_id = t.queue_id
         WHERE {where}
@@ -4168,6 +4225,8 @@ def support_ticket_actions(
 def support_calls(
     start_dt: Optional[datetime] = None,
     end_dt: Optional[datetime] = None,
+    created_after: Optional[datetime] = None,
+    created_before: Optional[datetime] = None,
     queue_id: Optional[str] = None,
     agent_id: Optional[str] = None,
     abandoned: Optional[bool] = None,
@@ -4175,11 +4234,30 @@ def support_calls(
     limit: int = Query(200, le=2000),
     offset: int = 0,
 ):
+    """Voice ACD calls, with **two** independent time windows.
+
+    ``start_dt``/``end_dt`` bound the *business* time (``offered_dt``) — when the
+    call rang.
+
+    ``created_after``/``created_before`` bound the *insert* clock (``created_at``)
+    — when the row was written. ``offered_dt`` is backdated by the generator, so a
+    ``MAX(offered_dt)`` watermark cannot reach the rows a later backfill writes
+    below it: measured on the CT106 support source on 2026-11-04, 47.1% of calls
+    sat below the table's own newest ``offered_dt``. ``voice.calls`` is written by
+    ONE INSERT per call (``models/voice.py``; the row is complete when it lands —
+    no later statement touches it), so ``created_after=<MAX(created_at) of the last
+    load>`` is a complete delta. Projection carries both ``offered_dt`` and
+    ``created_at`` so a consumer can hold the insert watermark itself.
+    """
     filters, params = ["TRUE"], []
     if start_dt:
         filters.append("c.offered_dt >= %s"); params.append(start_dt)
     if end_dt:
         filters.append("c.offered_dt <= %s"); params.append(end_dt)
+    if created_after:
+        filters.append("c.created_at >= %s"); params.append(created_after)
+    if created_before:
+        filters.append("c.created_at <= %s"); params.append(created_before)
     if queue_id:
         filters.append("c.queue_id = %s::uuid"); params.append(queue_id)
     if agent_id:
@@ -4197,7 +4275,7 @@ def support_calls(
                c.offered_dt, c.queued_dt, c.ring_dt, c.connect_dt, c.end_dt,
                c.wait_seconds, c.talk_seconds, c.hold_seconds, c.hold_count,
                c.after_call_work_seconds, c.abandoned, c.disposition,
-               c.has_ticket, c.recording_url, c.scenario_tag
+               c.has_ticket, c.recording_url, c.scenario_tag, c.created_at
         FROM voice.calls c JOIN support.queues q ON q.queue_id = c.queue_id
         WHERE {where}
         ORDER BY c.offered_dt DESC, c.call_id DESC LIMIT %s OFFSET %s
@@ -4235,17 +4313,38 @@ def support_voice_summary(start_dt: Optional[datetime] = None,
 def support_chat_sessions(
     start_dt: Optional[datetime] = None,
     end_dt: Optional[datetime] = None,
+    created_after: Optional[datetime] = None,
+    created_before: Optional[datetime] = None,
     queue_id: Optional[str] = None,
     agent_id: Optional[str] = None,
     status: Optional[str] = None,
     limit: int = Query(200, le=2000),
     offset: int = 0,
 ):
+    """Chat sessions, with **two** independent time windows.
+
+    ``start_dt``/``end_dt`` bound the *business* time (``started_dt``) — when the
+    visitor joined.
+
+    ``created_after``/``created_before`` bound the *insert* clock (``created_at``)
+    — when the row was written. ``started_dt`` is backdated by the generator, so a
+    ``MAX(started_dt)`` watermark cannot reach the rows a later backfill writes
+    below it: measured on the CT106 support source on 2026-11-04, 100% of sessions
+    sat below the table's own newest ``started_dt``. A session is written by ONE
+    INSERT, complete (``models/chat.py`` builds the whole conversation, then
+    inserts the session and its messages together), so no later statement moves
+    the row and ``created_after=<MAX(created_at) of the last load>`` is a complete
+    delta.
+    """
     filters, params = ["TRUE"], []
     if start_dt:
         filters.append("s.started_dt >= %s"); params.append(start_dt)
     if end_dt:
         filters.append("s.started_dt <= %s"); params.append(end_dt)
+    if created_after:
+        filters.append("s.created_at >= %s"); params.append(created_after)
+    if created_before:
+        filters.append("s.created_at <= %s"); params.append(created_before)
     if queue_id:
         filters.append("s.queue_id = %s::uuid"); params.append(queue_id)
     if agent_id:
@@ -4259,7 +4358,7 @@ def support_chat_sessions(
         SELECT s.session_id, s.queue_id, q.code AS queue_code, s.customer_id,
                s.agent_id, s.started_dt, s.first_response_dt, s.ended_dt,
                s.status, s.platform, s.transferred_to_ticket, s.message_count,
-               s.wait_seconds, s.duration_seconds, s.scenario_tag
+               s.wait_seconds, s.duration_seconds, s.scenario_tag, s.created_at
         FROM chat.sessions s JOIN support.queues q ON q.queue_id = s.queue_id
         WHERE {where}
         ORDER BY s.started_dt DESC, s.session_id DESC LIMIT %s OFFSET %s
@@ -4271,19 +4370,36 @@ def support_chat_sessions(
 def support_chat_messages(
     session_id: Optional[str] = None,
     sender_type: Optional[str] = None,
+    created_after: Optional[datetime] = None,
+    created_before: Optional[datetime] = None,
     limit: int = Query(1000, le=5000),
     offset: int = 0,
 ):
+    """Chat messages, with an insert-clock window.
+
+    ``sent_dt`` is business time (backdated by the generator), and this route has
+    no business window of its own — a consumer selects messages by ``session_id``
+    or by the *insert* clock. ``created_after``/``created_before`` bound
+    ``created_at``: measured on the CT106 support source on 2026-11-04, 100% of
+    messages sat below the table's own newest ``sent_dt``, so a ``MAX(sent_dt)``
+    watermark can never reach a backfilled row. A message is INSERTed once, with
+    its session (``models/chat.py``), so the insert clock is a complete delta.
+    """
     filters, params = ["TRUE"], []
     if session_id:
         filters.append("session_id = %s::uuid"); params.append(session_id)
     if sender_type:
         filters.append("sender_type = %s"); params.append(sender_type)
+    if created_after:
+        filters.append("created_at >= %s"); params.append(created_after)
+    if created_before:
+        filters.append("created_at <= %s"); params.append(created_before)
     where = " AND ".join(filters)
     total = query(f"SELECT COUNT(*) AS n FROM chat.messages WHERE {where}",
                   params, "support")[0]["n"]
     rows = query(f"""
-        SELECT message_id, session_id, sender_type, sender_id, body, sent_dt
+        SELECT message_id, session_id, sender_type, sender_id, body, sent_dt,
+               created_at
         FROM chat.messages WHERE {where}
         ORDER BY sent_dt, message_id LIMIT %s OFFSET %s
     """, params + [limit, offset], "support")
@@ -4299,12 +4415,51 @@ def support_surveys(
     channel: Optional[str] = None,
     agent_id: Optional[str] = None,
     bucket: Optional[str] = Query(None, pattern="^(promoter|passive|detractor)$"),
+    is_complete: bool = Query(
+        True,
+        description="true (default) = responded surveys only, the historical "
+                    "behaviour; false = the surveys SENT and never answered"),
     start_dt: Optional[datetime] = None,
     end_dt: Optional[datetime] = None,
+    created_after: Optional[datetime] = None,
+    created_before: Optional[datetime] = None,
+    updated_after: Optional[datetime] = None,
+    updated_before: Optional[datetime] = None,
     limit: int = Query(200, le=2000),
     offset: int = 0,
 ):
-    filters, params = ["is_complete = TRUE"], []
+    """sNPS surveys, answering only RESPONDED surveys unless told otherwise.
+
+    ``is_complete`` defaults to ``true`` — this route's behaviour since it was
+    written, so an existing caller that wants the sNPS *population* keeps it.
+    Pass ``is_complete=false`` for the surveys SENT and never answered: they are
+    the denominator of a response rate, and an sNPS computed over respondents
+    alone is biased UP exactly when service is worst, because non-response
+    correlates with a bad experience. Both halves are visible now; a caller that
+    wants the whole table makes the two calls (``true`` and ``false``) and gets an
+    exact ``sent`` count to divide by (t_d2f7dae5). Rows with
+    ``is_complete = false`` carry ``nps_score IS NULL`` by construction — the
+    ``bucket`` filter selects on a score, so it never returns them.
+
+    ``start_dt``/``end_dt`` bound the *business* time (``sent_dt``) — when the
+    survey went out.
+
+    ``created_after``/``created_before`` bound the *insert* clock (``created_at``).
+    ``sent_dt`` is backdated by the generator, so a ``MAX(sent_dt)`` watermark
+    cannot reach the rows a later backfill writes below it: measured on the CT106
+    support source on 2026-11-04, 100% of surveys sat below the table's own newest
+    ``sent_dt``.
+
+    ``updated_after``/``updated_before`` bound the *state* clock (``updated_at``).
+    A survey is inserted unanswered and RESPONDED IN PLACE on a later tick
+    (``models/survey.py`` sets ``responded_dt``/``nps_score``/``is_complete`` in
+    one UPDATE), so an insert-clock window alone would load every survey as
+    unanswered and never see a score. ``updated_after=<watermark>`` is the only
+    way that transition reaches an incremental consumer — the same reason
+    ``/{industry}/online/orders`` carries one (t_51bbc12e).
+    """
+    filters = ["is_complete = %s"]
+    params: list = [is_complete]
     if channel:
         filters.append("channel = %s"); params.append(channel)
     if agent_id:
@@ -4319,12 +4474,21 @@ def support_surveys(
         filters.append("sent_dt >= %s"); params.append(start_dt)
     if end_dt:
         filters.append("sent_dt <= %s"); params.append(end_dt)
+    if created_after:
+        filters.append("created_at >= %s"); params.append(created_after)
+    if created_before:
+        filters.append("created_at <= %s"); params.append(created_before)
+    if updated_after:
+        filters.append("updated_at >= %s"); params.append(updated_after)
+    if updated_before:
+        filters.append("updated_at <= %s"); params.append(updated_before)
     where = " AND ".join(filters)
     total = query(f"SELECT COUNT(*) AS n FROM survey.surveys WHERE {where}",
                   params, "support")[0]["n"]
     rows = query(f"""
         SELECT survey_id, channel, interaction_id, customer_id, agent_id,
-               sent_dt, responded_dt, nps_score, csat_score, reason_tag, verbatim
+               sent_dt, responded_dt, nps_score, csat_score, reason_tag, verbatim,
+               is_complete, created_at, updated_at
         FROM survey.surveys WHERE {where}
         ORDER BY sent_dt DESC, survey_id DESC LIMIT %s OFFSET %s
     """, params + [limit, offset], "support")
@@ -4334,18 +4498,33 @@ def support_surveys(
 @app.get("/support/surveys/scorecard", tags=["Support — Surveys"])
 def support_survey_scorecard(days: int = Query(30, ge=1, le=365),
                              agent_id: Optional[str] = None):
-    filters = ["is_complete = TRUE", "sent_dt >= CURRENT_TIMESTAMP - INTERVAL '1 day' * %s"]
+    """sNPS rollup over a window, with its own denominator.
+
+    ``snps`` is unchanged: promoters minus detractors over RESPONSES. What is new
+    is that the route states the denominator instead of leaving it implicit —
+    ``surveys_sent`` counts every survey in the window (responded or not) and
+    ``response_rate_pct`` is ``responses / surveys_sent``. Reporting an sNPS
+    without it is the statistic most likely to look best exactly when service is
+    worst, because non-response correlates with a bad experience (t_d2f7dae5).
+    """
+    filters = ["sent_dt >= CURRENT_TIMESTAMP - INTERVAL '1 day' * %s"]
     params: list = [days]
     if agent_id:
         filters.append("agent_id = %s::uuid"); params.append(agent_id)
     where = " AND ".join(filters)
     return query(f"""
-        SELECT COUNT(*) AS responses,
-               ROUND(100.0 * COUNT(*) FILTER (WHERE nps_score >= 9) / NULLIF(COUNT(*),0), 1) AS promoter_pct,
-               ROUND(100.0 * COUNT(*) FILTER (WHERE nps_score <= 6) / NULLIF(COUNT(*),0), 1) AS detractor_pct,
-               ROUND(100.0 * (COUNT(*) FILTER (WHERE nps_score >= 9) -
-                              COUNT(*) FILTER (WHERE nps_score <= 6)) / NULLIF(COUNT(*),0), 1) AS snps,
-               ROUND(AVG(csat_score)::numeric, 2) AS avg_csat
+        SELECT COUNT(*) AS surveys_sent,
+               COUNT(*) FILTER (WHERE is_complete) AS responses,
+               ROUND(100.0 * COUNT(*) FILTER (WHERE is_complete)
+                     / NULLIF(COUNT(*),0), 1) AS response_rate_pct,
+               ROUND(100.0 * COUNT(*) FILTER (WHERE is_complete AND nps_score >= 9)
+                     / NULLIF(COUNT(*) FILTER (WHERE is_complete),0), 1) AS promoter_pct,
+               ROUND(100.0 * COUNT(*) FILTER (WHERE is_complete AND nps_score <= 6)
+                     / NULLIF(COUNT(*) FILTER (WHERE is_complete),0), 1) AS detractor_pct,
+               ROUND(100.0 * (COUNT(*) FILTER (WHERE is_complete AND nps_score >= 9) -
+                              COUNT(*) FILTER (WHERE is_complete AND nps_score <= 6))
+                     / NULLIF(COUNT(*) FILTER (WHERE is_complete),0), 1) AS snps,
+               ROUND(AVG(csat_score) FILTER (WHERE is_complete)::numeric, 2) AS avg_csat
         FROM survey.surveys WHERE {where}
     """, params, "support")[0]
 
@@ -4355,13 +4534,29 @@ def support_survey_scorecard(days: int = Query(30, ge=1, le=365),
 # ---------------------------------------------------------------------------
 
 @app.get("/support/training/courses", tags=["Support — Training"])
-def support_courses(category: Optional[str] = None):
-    filters, params = ["is_active = TRUE"], []
+def support_courses(category: Optional[str] = None,
+                    is_active: Optional[bool] = Query(
+                        None,
+                        description="omit (default) = live courses only, the "
+                                    "historical behaviour; false = RETIRED courses; "
+                                    "true = live courses")):
+    """Training courses — live ones only unless ``is_active`` says otherwise.
+
+    The route filtered on ``is_active`` without projecting it, so a retired course
+    was not merely unlisted, it was indistinguishable from a course that had never
+    existed (t_d2f7dae5). The flag is now in the payload and selectable:
+    ``is_active=false`` returns the retired ones, ``is_active=true`` (or omitting
+    it) returns the live ones. A caller that wants every course with its flag
+    makes the two calls — the default stays "live only" so an existing consumer
+    sees the same rows it always did.
+    """
+    filters = ["is_active = %s"]
+    params: list = [True if is_active is None else is_active]
     if category:
         filters.append("category = %s"); params.append(category)
     return query(f"""
         SELECT course_id, code, name, category, duration_minutes, pass_score,
-               is_mandatory, target_departments
+               is_mandatory, target_departments, is_active, created_at
         FROM training.courses WHERE {" AND ".join(filters)} ORDER BY code
     """, params, "support")
 
@@ -4372,9 +4567,30 @@ def support_assignments(
     course_id: Optional[str] = None,
     status: Optional[str] = None,
     trigger_reason: Optional[str] = None,
+    created_after: Optional[datetime] = None,
+    created_before: Optional[datetime] = None,
+    updated_after: Optional[datetime] = None,
+    updated_before: Optional[datetime] = None,
     limit: int = Query(200, le=2000),
     offset: int = 0,
 ):
+    """Training assignments, with an insert clock and a state clock.
+
+    ``assigned_dt`` is business time and is backdated by the generator: measured
+    on the CT106 support source on 2026-11-04, 97.4% of assignments sat below the
+    table's own newest ``assigned_dt``, so a ``MAX(assigned_dt)`` watermark can
+    never reach a backfilled row. ``created_after``/``created_before`` bound
+    ``created_at``, the insert clock.
+
+    ``updated_after``/``updated_before`` bound ``updated_at``. An assignment is
+    written once and then DRIVEN THROUGH ITS STATUS LADDER in place
+    (``models/training.py`` moves it to in_progress, scores it, completes or
+    expires it), so an insert-clock window alone returns the row as it stands
+    rather than as it was, and a state change that happens after the insert never
+    reaches an incremental consumer. When an assignment misses its ``due_dt`` the
+    ladder writes ``status='expired'`` with no business timestamp of its own, so
+    ``updated_at`` is the only clock that can report it.
+    """
     filters, params = ["TRUE"], []
     if agent_id:
         filters.append("a.agent_id = %s::uuid"); params.append(agent_id)
@@ -4384,13 +4600,22 @@ def support_assignments(
         filters.append("a.status = %s"); params.append(status)
     if trigger_reason:
         filters.append("a.trigger_reason = %s"); params.append(trigger_reason)
+    if created_after:
+        filters.append("a.created_at >= %s"); params.append(created_after)
+    if created_before:
+        filters.append("a.created_at <= %s"); params.append(created_before)
+    if updated_after:
+        filters.append("a.updated_at >= %s"); params.append(updated_after)
+    if updated_before:
+        filters.append("a.updated_at <= %s"); params.append(updated_before)
     where = " AND ".join(filters)
     total = query(f"SELECT COUNT(*) AS n FROM training.assignments a WHERE {where}",
                   params, "support")[0]["n"]
     rows = query(f"""
         SELECT a.assignment_id, a.agent_id, a.course_id, c.code AS course_code,
                c.name AS course_name, a.assigned_dt, a.due_dt, a.started_dt,
-               a.completed_dt, a.status, a.score_pct, a.attempts, a.trigger_reason
+               a.completed_dt, a.status, a.score_pct, a.attempts, a.trigger_reason,
+               a.created_at, a.updated_at
         FROM training.assignments a
         JOIN training.courses c ON c.course_id = a.course_id
         WHERE {where}

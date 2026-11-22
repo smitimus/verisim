@@ -40,7 +40,7 @@ source file (which also carries every other industry's routes).
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/{industry}/hr/locations` | reads `hr.locations` |
-| GET | `/{industry}/hr/employees` | reads `hr.employees` |
+| GET | `/{industry}/hr/employees` | The employee roster (`hr.employees`), plus support's two extra columns. |
 
 ## POS
 
@@ -99,7 +99,7 @@ source file (which also carries every other industry's routes).
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/support/tickets` | reads `support.tickets`, `support.queues` |
+| GET | `/support/tickets` | Tickets, with **three** independent time windows. |
 | GET | `/support/tickets/{ticket_id}` | reads `support.tickets`, `support.queues`, `support.customers`, `support.ticket_comments`, `support.ticket_actions` |
 | GET | `/support/ticket-comments` | reads `support.ticket_comments` |
 | GET | `/support/ticket-actions` | reads `support.ticket_actions` |
@@ -108,29 +108,29 @@ source file (which also carries every other industry's routes).
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/support/voice/calls` | reads `voice.calls`, `support.queues` |
+| GET | `/support/voice/calls` | Voice ACD calls, with **two** independent time windows. |
 | GET | `/support/voice/summary` | reads `voice.calls` |
 
 ## Support — Chat
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/support/chat/sessions` | reads `chat.sessions`, `support.queues` |
-| GET | `/support/chat/messages` | reads `chat.messages` |
+| GET | `/support/chat/sessions` | Chat sessions, with **two** independent time windows. |
+| GET | `/support/chat/messages` | Chat messages, with an insert-clock window. |
 
 ## Support — Surveys
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/support/surveys` | reads `survey.surveys` |
-| GET | `/support/surveys/scorecard` | reads `survey.surveys` |
+| GET | `/support/surveys` | sNPS surveys, answering only RESPONDED surveys unless told otherwise. |
+| GET | `/support/surveys/scorecard` | sNPS rollup over a window, with its own denominator. |
 
 ## Support — Training
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/support/training/courses` | reads `training.courses` |
-| GET | `/support/training/assignments` | reads `training.assignments`, `training.courses` |
+| GET | `/support/training/courses` | Training courses — live ones only unless ``is_active`` says otherwise. |
+| GET | `/support/training/assignments` | Training assignments, with an insert clock and a state clock. |
 
 ## Support — Agents
 

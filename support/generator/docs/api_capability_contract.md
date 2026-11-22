@@ -18,6 +18,11 @@ this card establishes live here instead.
 | the ledger is read with **support's own** `control.generation_stats` columns | `test_generator_control_routes_read_supports_own_ledger` |
 | the paginated routes page without losing or duplicating a row | `test_tickets_pagination_loses_no_rows`, `test_voice_calls_pagination_loses_no_rows` |
 | a scenario lever must run or refuse (`PATCH …/generator/config {"active_scenario": …}` → 400 naming `POST …/generator/scenarios`) | `test_patch_active_scenario_is_refused_and_names_the_scenario_route`, plus the volume/tick lever cases beside it |
+| the six interaction routes window an **insert clock** and project it | `test_every_interaction_route_takes_an_insert_clock` (live) and `test_the_six_interaction_routes_take_an_insert_clock` (source, `ast`) |
+| the three mutated-in-place routes window a **state clock** | `test_the_mutated_in_place_routes_take_a_state_clock`, `test_the_mutated_in_place_routes_take_a_state_clock` (source) |
+| `/support/surveys` keeps its respondent default and can lift it | `test_surveys_default_is_still_the_respondents`, `test_surveys_can_lift_the_is_complete_filter` |
+| the scorecard states its own denominator | `test_the_scorecard_states_its_own_denominator` |
+| an existing data dir gets a **new column** | `support/standalone/migrations/*.sql`, applied on every boot by `entrypoint.sh`; `test_migration_exists_and_is_idempotent`, `test_entrypoint_applies_migrations_on_every_boot`, `test_dockerfile_ships_the_migrations` |
 | the image builds, boots, backfills and serves | `.github/workflows/verisim-support.yml` — build, smoke, wait for backfill, run the suite blocking |
 
 Run the suite locally against any support container:
@@ -64,6 +69,51 @@ branch per industry and a copy-pasted projection is exactly the t_04e1e8be defec
   (`STATE_COLUMN_SCENARIO_INDUSTRIES` in `base/api/main.py`, t_5f448f49), while
   `volume_multiplier` and `tick_interval_seconds` remain live.
 
+## The clocks, and the subsets the routes serve (t_d2f7dae5)
+
+A consumer that wants a **delta** instead of a full reload needs two clocks per
+table, and until t_d2f7dae5 support's routes published neither.
+
+* **Insert clock — `created_at`.** Business time on every support table is
+  backdated by the generator: a backfill writes a whole day's interactions at one
+  instant, and a gap-fill writes days older than the ones already stored. So a
+  `MAX(<business column>)` watermark can never reach the rows a later batch writes
+  below it (measured on the CT106 source: 100% of chat sessions and messages, 100%
+  of surveys and 47.1% of calls sat below their table's newest business
+  timestamp). `created_at` is `DEFAULT NOW()`, written by the same statement as
+  the row, so `created_after=<MAX(created_at) of the last load>` is a complete
+  delta. The six interaction routes take `created_after`/`created_before` **and
+  project `created_at`** — a window a consumer cannot read the watermark from is
+  not usable.
+* **State clock — `updated_at`.** A ticket is resolved and closed, a survey is
+  answered and an assignment is completed **in place**. An insert-clock window
+  returns the row as it stands NOW, so a state change that happens after the load
+  never arrives: every survey would be loaded unanswered and no assignment would
+  ever be seen completed or overdue. `support.tickets` and `hr.employees` already
+  carried `updated_at`; `survey.surveys` and `training.assignments` did not, so
+  they gained it — as a **schema change**, which reaches an existing data dir only
+  through `support/standalone/migrations/`. Every writer that changes state bumps
+  it in the same statement.
+
+Both clocks appear on `/support/tickets`, `/support/surveys` and
+`/support/training/assignments`; the append-only tables (calls, sessions,
+messages) need only the insert clock, and their writers insert each row once and
+never touch it again.
+
+`/support/surveys` also serves a **declared subset by default**: `is_complete`
+defaults to `true`, the sNPS respondent population, and `is_complete=false` is the
+surveys sent and never answered — the denominator of a response rate. An sNPS over
+respondents alone is biased up exactly when service is worst, because non-response
+correlates with a bad experience, so `/support/surveys/scorecard` now reports
+`surveys_sent`, `responses` and `response_rate_pct` beside `snps`.
+
+`/{industry}/hr/employees` projects support's `skill_groups` and `aht_factor`, and
+**omits the keys** on an industry whose schema lacks them (`_has_column`,
+t_04e1e8be). `/support/training/courses` projects `is_active`, so a retired course
+is selectable (`is_active=false`) instead of invisible. No generator path writes
+`is_active = FALSE` today, so the retired side is empty — the flag is visible, the
+population is not yet varied.
+
 ## Adding a route
 
 1. add it to `base/api/main.py` (support's own section, or a shared `/{industry}/…`
@@ -74,3 +124,8 @@ branch per industry and a copy-pasted projection is exactly the t_04e1e8be defec
    case there is a route whose 500 nobody sees;
 4. if the table is new, that is a schema change: the data-lab ticket comes in the
    same breath.
+5. if the change is a **column** on an existing table, it also needs
+   `support/standalone/migrations/NNN_*.sql` — `schema.sql` reaches a first run
+   only, so without a migration file every running data dir keeps the old shape
+   while the route that reads the new column answers 500. Idempotent, applied as
+   `postgres`, `ON_ERROR_STOP=1`, and paired with the data-lab ticket as well.

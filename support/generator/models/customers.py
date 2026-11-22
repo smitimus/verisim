@@ -98,26 +98,81 @@ def weighted_queue(cfg: Config):
     return random.choices(codes, weights=weights, k=1)[0]
 
 
+def _seed_email(first: str, last: str, taken: set) -> str:
+    """One seed customer's address — ALWAYS with an ``@domain``.
+
+    The pre-t_d2f7dae5 form started at ``f"{first}.{last}"`` and only appended
+    ``@example.com`` on a COLLISION, so every non-colliding customer got a bare
+    name with no domain at all (measured on the CT106 support source: 2,456 of
+    40,454 addresses had no ``@``, e.g. ``sherry.harrison``, in a column declared
+    ``VARCHAR(255) NOT NULL UNIQUE``). A consumer cannot repair that — there is no
+    domain to invent it from — so the fix belongs here: the domain is part of the
+    address from the start, and a numeric suffix, not a different domain, is what
+    disambiguates two people with the same name.
+    """
+    base = f"{first.lower()}.{last.lower()}"
+    email = f"{base}@example.com"
+    suffix = 0
+    while email in taken:
+        suffix += 1
+        email = f"{base}{suffix}@example.com"
+    taken.add(email)
+    return email
+
+
+def repair_emailless_customers(conn) -> int:
+    """Give pre-fix seed rows their missing ``@domain``, in place. Idempotent.
+
+    ``schema.sql`` only reaches a first run, so a data dir seeded by the buggy
+    ``_seed_email`` keeps its 2,456 domain-less addresses until it is thrown away
+    — and throwing away a support data dir costs a whole backfill. This runs from
+    ``seed_all`` on every boot and rewrites only rows that have no ``@``. The
+    ``NOT EXISTS`` guard skips a row whose
+    repaired address is already taken, so the UNIQUE constraint can never be the
+    thing that fails a boot; those rows are counted and logged instead of being
+    silently skipped.
+    """
+    with conn.cursor() as cur:
+        cur.execute("""
+            UPDATE support.customers c
+            SET email = c.email || '@example.com'
+            WHERE position('@' IN c.email) = 0
+              AND NOT EXISTS (
+                  SELECT 1 FROM support.customers d
+                  WHERE d.email = c.email || '@example.com'
+              )
+        """)
+        repaired = cur.rowcount
+        cur.execute("SELECT COUNT(*) FROM support.customers WHERE position('@' IN email) = 0")
+        remaining = cur.fetchone()[0]
+        conn.commit()
+    if repaired:
+        log.info("Repaired %d customer address(es) missing an @domain", repaired)
+    if remaining:
+        log.warning("%d customer address(es) still have no @domain — the repaired "
+                    "address is already taken by another row", remaining)
+    return repaired
+
+
 def seed_customers(conn, cfg: Config):
     """Seed the customer base. Returns count."""
     with conn.cursor() as cur:
         cur.execute("SELECT COUNT(*) FROM support.customers")
         if cur.fetchone()[0] > 0:
             cur.execute("SELECT COUNT(*) FROM support.customers")
-            return cur.fetchone()[0]
+            count = cur.fetchone()[0]
+            conn.commit()
+            # Heal a data dir seeded before emails carried their domain, while we
+            # are here — the seed path is the only writer of this column.
+            repair_emailless_customers(conn)
+            return count
 
         log.info("Seeding %d customers...", cfg.customers.initial_customer_count)
         records = []
         seen = set()
         for _ in range(cfg.customers.initial_customer_count):
             first, last = fake.first_name(), fake.last_name()
-            base = f"{first.lower()}.{last.lower()}"
-            email = base
-            suffix_n = 0
-            while email in seen:
-                suffix_n += 1
-                email = f"{base}{suffix_n}@example.com"
-            seen.add(email)
+            email = _seed_email(first, last, seen)
             signup = fake.date_between(start_date=date(2019, 1, 1), end_date=date.today())
             tier = random.choices(
                 ['standard', 'plus', 'premium', 'vip'], weights=[0.62, 0.22, 0.12, 0.04])[0]

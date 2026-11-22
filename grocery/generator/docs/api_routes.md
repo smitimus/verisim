@@ -40,7 +40,7 @@ source file (which also carries every other industry's routes).
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/{industry}/hr/locations` | reads `hr.locations` |
-| GET | `/{industry}/hr/employees` | reads `hr.employees` |
+| GET | `/{industry}/hr/employees` | The employee roster (`hr.employees`), plus support's two extra columns. |
 
 ## POS
 

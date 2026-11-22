@@ -76,6 +76,11 @@ customers:
   repeat_contact_rate: 0.45
 
 surveys:
+  # The fraction of SENT surveys that get a response — a property of the row, not
+  # of the tick: models/survey.py draws once per survey (a hash of its id), so an
+  # unanswered survey stays unanswered and `is_complete = false` is a population a
+  # response rate can be computed from. Before t_d2f7dae5 the draw was re-rolled
+  # every tick, which answered ~100% of surveys and made these three keys inert.
   response_rate_voice: 0.30
   response_rate_chat: 0.45
   response_rate_ticket: 0.22
