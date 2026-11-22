@@ -199,6 +199,17 @@ def test_the_receipts_payload_carries_exactly_the_contracted_keys(
     data dir without the column skips the exact-key assertion rather than failing on
     a key the schema cannot have (t_04e1e8be). The source-level test above pins that
     the key is still projected where it exists.
+
+    The page itself may legitimately be EMPTY, and that is not a failure. `inv.receipts`
+    is written when a warehouse load is DELIVERED, so a short seed can hold none at all:
+    on two independent 2-day containers (image `verisim-grocery:main-83822e2`,
+    t_e1a82c0c) the route answered `{"data": [], "total": 0}` for hours, and this test was
+    the single failure of an otherwise green live suite (277 passed, 6 skipped, 1 failed).
+    CI never sees it because the integration job waits out the 30-day backfill, which does
+    produce receipts. The count is seed-dependent — a 2-day reseed on a third container
+    left 2 rows — so what must hold on EVERY data dir is the envelope and `total`; the
+    KEY SET needs a row to read and is asserted only where one exists, exactly as the
+    `load_id` branch below already skips.
     """
     client = quiesced_generator
     body = client.get(RECEIPTS_REQUEST_PATH, params={"limit": 1}).json()
@@ -207,9 +218,14 @@ def test_the_receipts_payload_carries_exactly_the_contracted_keys(
         "envelope; the payload shape is part of what data-lab's raw table is built "
         "from (t_2ab8e903)")
     rows = body["data"]
-    assert rows and body["total"] >= len(rows), (
-        "the receipts route returned no rows, or a `total` smaller than the page it "
-        "just served")
+    assert body["total"] >= len(rows), (
+        "the receipts route returned a `total` smaller than the page it just served")
+    if not rows:
+        pytest.skip(
+            "this data dir's `inv.receipts` is legitimately empty — the relation is "
+            "written when a warehouse load is delivered, and a short seed can hold none "
+            "at all (two independent 2-day containers answered `total: 0` for hours), so "
+            "there is no row to read the key set from (t_0ed922c7)")
     keys = set(rows[0])
     if "load_id" not in keys:
         pytest.skip("this data dir's `inv.receipts` has no `load_id`, so the shared "
