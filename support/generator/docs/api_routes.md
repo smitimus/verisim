@@ -8,7 +8,10 @@ Produced by running `support/standalone/strip_support.py` over `base/api/main.py
 `@app.<verb>(...)` decorators — i.e. the surface the **image** serves, not the
 source file (which also carries every other industry's routes).
 
-**58 routes.** Every path is served relative to the API root, port 8010.
+**58 routes.** Paths are relative to the API root. The image's uvicorn
+listens on **8000 inside the container**; `compose.yaml` publishes that as
+`${VERISIM_API_PORT:-8010}:8000`, which is why the examples elsewhere use 8010.
+Inside a container — or under a bare `docker run` without `-p 8010:8000` — it is 8000.
 `/{industry}/...` routes are shared by every industry; the rest are this one's own.
 
 ## Platform
