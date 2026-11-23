@@ -151,26 +151,48 @@ else
 fi
 
 # ── Claim 2 (t_ff5a70ec): the push reaches BOTH registries ─────────────────
-# The workflow must reference REGISTRY_IMAGE, but it must NOT name the internal host:
+# The workflow must reference REGISTRY_IMAGE, and it must NOT name the internal host:
 # this repository is a public mirror and Chris's standing rule (2026-10-04) is that the
 # internal Git host never appears in it. The value comes from a repository VARIABLE.
-# So the assertion is "wired to the variable", and there is a second assertion that the
-# host is genuinely absent — a scrub that quietly regressed is the failure worth catching.
+#
+# The absence check is VALUES-driven and names no host. It used to assemble the hostname
+# at runtime out of split string fragments — so that the assertion would not match its own
+# source. The side effect was to publish the hostname into the public mirror in a form that
+# no plain grep and no added-line scanner flags: the rule was satisfied to the letter while
+# being broken in fact, and it also made "grep for the host" useless as a measurement. So
+# the check is now:
+#   1. every registry value in the workflow is a `${{ vars.… }}` reference — a literal is
+#      precisely the disclosure the rule forbids; and
+#   2. when a registry host IS configured for the run, it must not appear in the workflow
+#      or a sibling script. The comparison value comes from $REGISTRY_NAME, so this file
+#      names no host either, and with the Hub-only default there is nothing to look for.
 if grep -q "vars.REGISTRY_IMAGE" "${WF}" && grep -q "REGISTRY_IMAGE" "${WF}"; then
   ok "the workflow reads REGISTRY_IMAGE from a repository variable"
 else
   bad "the workflow reads REGISTRY_IMAGE from a repository variable" "no \${{ vars.REGISTRY_IMAGE }} reference"
 fi
 
-# The needle is assembled at runtime so THIS file does not contain the literal it
-# forbids — a test that matches its own source proves nothing. It was caught doing
-# exactly that: the assertion failed against a tree that had zero occurrences.
-NEEDLE="gitea""\.afastbox""\.com"
-SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if grep -rqE "${NEEDLE}" "${WF}" "${SCRIPTS_DIR}" 2>/dev/null; then
-  bad "no internal host is named anywhere in the publish path" "an internal registry host appears in ${WF} or a sibling script"
+literal_reg=$(grep -nE '^[[:space:]]*(REGISTRY_NAME|REGISTRY_IMAGE):' "${WF}" | grep -v 'vars\.REGISTRY_' || true)
+# A public registry may be named literally; only the estate's own host may not.
+literal_login=$(grep -nE '^[[:space:]]*registry:' "${WF}" \
+  | grep -v 'env\.REGISTRY_NAME' \
+  | grep -vE 'registry:[[:space:]]*(docker\.io|https://index\.docker\.io|ghcr\.io|quay\.io)[[:space:]]*$' || true)
+if [ -z "${literal_reg}" ] && [ -z "${literal_login}" ]; then
+  ok "every registry value is a variable reference, never a literal"
 else
-  ok "no internal host is named anywhere in the publish path"
+  bad "every registry value is a variable reference, never a literal" \
+      "a registry is named inline: ${literal_reg} ${literal_login}"
+fi
+
+if [ -n "${REGISTRY_NAME:-}" ]; then
+  if grep -rqF -- "${REGISTRY_NAME}" "${WF}" "${SCRIPT_DIR}" 2>/dev/null; then
+    bad "the configured registry host is not named in the publish path" \
+        "REGISTRY_NAME appears in ${WF} or a sibling script"
+  else
+    ok "the configured registry host is not named in the publish path"
+  fi
+else
+  ok "no registry host configured for this run (Hub-only default); literal check only"
 fi
 
 if has_step "Log in to our registry"; then
