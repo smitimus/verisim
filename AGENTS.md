@@ -220,8 +220,10 @@ docker stop verisim-grocery-test && sleep 120 && docker start verisim-grocery-te
 ### Test Coverage (CI gating)
 
 `.github/workflows/verisim-grocery.yml` has two blocking jobs before `publish`:
-- `test`: generator pytest (`grocery/generator/tests/`) with `--cov` and a
-  coverage floor (`fail_under` in `pyproject.toml`). Any failure blocks the build.
+- `test`: generator pytest with `--cov` and a coverage floor (`fail_under` in
+  `pyproject.toml`) over `grocery/generator/tests/`, then the gas-station and support
+  generator suites blocking without their own floor, plus the `tools/` build checks
+  (`gas-station/generator/tests/test_build_checks.py`). Any failure blocks the build.
 - `integration`: builds the standalone image, runs the smoke test, **waits for the
   container's first-boot 30-day backfill to finish** (the contract tests compare row
   counts between two calls, so they must not start while the backfill is still
@@ -285,27 +287,56 @@ Config is read at each tick — no restart needed for changes. Mounted into the 
 
 The Verisim grocery standalone image serves a FastAPI API at port 8010 with Swagger docs at `/docs`.
 
-### Generator Control
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/grocery/generator/status` | Current generator state (mode, running, tick stats) |
-| POST | `/grocery/generator/start` | Start/resume generator, accepts `{"mode":"backfill","force":true}` |
-| POST | `/grocery/generator/stop` | Pause generator at next tick boundary |
-| POST | `/grocery/generator/reset` | **Destructive.** Wipe generated data and regenerate N days |
+**The exhaustive route table is generated, not typed: `grocery/generator/docs/api_routes.md`
+holds all 76 routes.** `tools/gen_api_docs.py` writes it by running
+`grocery/standalone/strip_gas_station.py` over `base/api/main.py` — the same call the
+Dockerfile makes — and parsing the surviving `@app.<verb>(...)` decorators. Read it there
+rather than here: a second hand-maintained copy is what drifted for months, and this file
+is long enough that its middle is already truncated out of an agent's context.
 
-### Data Access (all with offset pagination)
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/grocery/employees` | Employee roster |
-| GET | `/grocery/locations` | Store/warehouse locations |
-| GET | `/grocery/products` | Product catalog |
-| GET | `/grocery/transactions` | POS transaction headers |
-| GET | `/grocery/transaction-items` | Line items |
-| GET | `/grocery/timeclock-events` | Timeclock events |
-| GET | `/grocery/inventory/stock-levels` | Current stock counts |
-| GET | `/grocery/supply-chain/orders` | Store orders |
-| GET | `/grocery/supply-chain/fulfillments` | Warehouse fulfillments |
-| GET | `/grocery/supply-chain/shipments` | Truck shipments |
+Every route in the table this replaces is now checked against the served surface, and
+**thirteen of its seventeen rows answer 404.** The failures are not typos:
+`/grocery/transactions` is `/{industry}/pos/transactions`, `/grocery/employees` is
+`/{industry}/hr/employees`, `/grocery/products` is `/{industry}/pos/products`,
+`/grocery/timeclock-events` is `/grocery/timeclock/events`, `/grocery/generator/status`
+is `/{industry}/status`, and `/grocery/supply-chain/{orders,fulfillments,shipments}` do
+not exist at all — **there is no `supply-chain` namespace and never was**
+(`/grocery/ordering/orders`, `/grocery/fulfillment/orders`,
+`/grocery/transport/trucks`). The four that resolve are `POST /grocery/generator/{start,stop,reset}`
+and `GET /grocery/inventory/stock-levels`: a `/{industry}/...` route answers its literal
+`/grocery/...` spelling, which is why those rows looked right while the rest did not.
+
+Regenerate after adding, renaming or re-sectioning a route:
+
+```bash
+python3 tools/gen_api_docs.py --industry all   # grocery, gas-station, support
+python3 tools/gen_api_docs.py --check          # exit 1 when a committed doc is stale
+```
+
+`gas-station/generator/tests/test_build_checks.py` runs that `--check` in CI's blocking
+`test` job, so a route added without regenerating fails the build instead of rotting here.
+
+Two naming rules:
+
+- **An industry-scoped route is declared once, as `/{industry}/...`.** `/grocery/pos/transactions`
+  is the same route with the placeholder filled in; the generated table lists both.
+- **The segment after the industry is the schema the route reads** (`ordering.*` →
+  `/grocery/ordering/...`; `inventory` is the `inv` schema). Routes under a literal
+  `/grocery/` are that industry's own; `/{industry}/` ones are shared by all three.
+
+| Purpose | Routes |
+|---|---|
+| Generator control | `GET /{industry}/status`; `POST /{industry}/generator/{start,stop,reset,pause,resume}`; `PATCH /{industry}/generator/config` |
+| Scenarios (grocery only) | `GET`, `POST`, `DELETE` on `/grocery/generator/scenarios` (+ `/{scenario_name}`) and `/grocery/generator/scenario-schedules` (+ `/{schedule_id}`) |
+| Sales | `GET /{industry}/pos/{transactions,transactions/summary,transaction-items,products,loyalty-members,price-history}`; grocery-only `GET /grocery/pos/{departments,customers,customers/summary,coupons,combo-deals,returns,return-items,loyalty-point-transactions}`, plus `POST`/`PATCH`/`DELETE` on `/grocery/pos/coupons` (`/{coupon_id}`) |
+| Master data | `GET /{industry}/hr/{employees,locations}`; grocery-only `GET /grocery/hr/schedules` |
+| Inventory + vendor layer | `GET /{industry}/inventory/{stock-levels,stockout-events,suppliers,suppliers/{supplier_id},short-ship-events,supplier-credit-memos,dsd-deliveries,dsd-delivery-items,supplier-delivery-schedules,sku-demand-daily,receipts,products,receipt-items}`; grocery-only `GET /grocery/inventory/shrinkage-events` |
+| Supply chain | `GET /grocery/ordering/{orders,order-items,summary}`, `/grocery/fulfillment/{orders,items}`, `/grocery/transport/{trucks,loads,load-items}` |
+| Online channel | `GET /grocery/online/{orders,order-items,order-events,summary}` |
+| Promotions | `GET`/`POST` `/grocery/pricing/{weekly-ads,ad-items}`; `PATCH`/`DELETE /grocery/pricing/weekly-ads/{ad_id}`; `DELETE /grocery/pricing/ad-items/{ad_item_id}` |
+| Timeclock | `GET /grocery/timeclock/{events,summary}` |
+| Analytics | `GET /{industry}/stats/{distributions,recent,today,generation,range,backfill-progress}` |
+| Platform | `GET /health`, `GET /industries` |
 
 ### CSV export — `?format=csv` on any data route
 
@@ -541,9 +572,13 @@ until the plan shows one, and then only in a `schema.sql` that fresh bootstraps 
 Used by the Streamlit UI tabs (`_dashboard`, `_distributions`):
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/grocery/distributions/hourly` | Transaction distribution by hour |
-| GET | `/grocery/distributions/daily` | Transaction distribution by day |
-| GET | `/grocery/distributions/department` | Department-level sales mix |
+| GET | `/{industry}/stats/distributions` | One payload carrying the day, store, hour and department distributions the tab charts; `?days=N` (1–365, default 30) |
+| GET | `/{industry}/stats/recent` | Aggregate over the last `?minutes=N` of ticks (1–1440, default 60) |
+| GET | `/{industry}/stats/today` | Today's running totals |
+
+There is **one** distributions route, not one per granularity — `hourly`, `daily` and
+`department` are keys in its JSON response, not paths. The three-row table this replaces
+documented `/grocery/distributions/{hourly,daily,department}`, which 404.
 
 ### Tick statistics over a time range
 
@@ -626,7 +661,7 @@ stopped being true some time before it was read. What is actually here:
 | Tooling | State |
 |---------|-------|
 | `pyproject.toml` | present: pytest config, coverage floor (`fail_under`), ruff line length |
-| pytest | 350+ generator tests + API contract suites per industry |
+| pytest | 917 test functions across 74 test modules (AST count of `def test_*`): 583 grocery generator, 156 grocery API contract, 80 gas-station generator, 15 gas-station API, 54 support generator, 29 support API |
 | CI | two workflows (grocery, gas-station), each test + integration gated before publish |
 | config validation | every `config.yaml` is validated against a schema and **rejects unknown keys** (t_6081478a) |
 

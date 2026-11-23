@@ -22,7 +22,7 @@ generator/
 │   └── scheduling.py # Labor scheduling, actuals resolution
 ├── scenarios/
 │   └── scenario_engine.py  # Named event presets (rush_hour, weekend, etc.)
-└── tests/           # pytest tests (4 test files)
+└── tests/           # pytest tests (43 test modules, 583 test functions)
 ```
 
 ## Where to Look
