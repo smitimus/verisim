@@ -18,7 +18,7 @@ sys.path.insert(0, _GEN)
 
 from config import Config  # noqa: E402
 from scenarios.scenario_engine import (  # noqa: E402
-    get_scenario_context, ScenarioContext,
+    get_scenario_context, ScenarioContext, _base_scenario,
 )
 
 
@@ -65,6 +65,35 @@ class TestGasScenarioEngine(unittest.TestCase):
         ctx = get_scenario_context('totally_bogus', 1.0, datetime(2026, 3, 10, 14), self.cfg)
         self.assertGreater(ctx.volume_multiplier, 0)
         self.assertEqual(ctx.fuel_price_modifier, 1.0)
+
+    def test_the_manual_half_survives_the_clock_half_at_every_hour(self):
+        """The PATCH's scenario is the tag's BASE; only the clock's own regime joins it.
+
+        This is the deterministic form of the gas-station contract test
+        `test_patch_active_scenario_is_the_live_lever`. That test compared the tag
+        the tick reported with the manual scenario for EQUALITY, so it was green or
+        red depending on the hour the push happened: run 510 (job 1365) ticked at
+        17:3x UTC, hour 17 is a rush hour, and the clock legitimately stacked
+        `rush_hour` on top of the manual `weekend` (t_1f0ebe7d).
+
+        Driving `simulation_dt` instead of the wall clock pins every hour of the
+        day, including the two daily windows (07:00-08:59 and 16:00-18:59 UTC) in
+        which the live test can only ever see a composed tag.
+        """
+        # The hour that made run 510 red. Asserted explicitly so moving it out of
+        # `rush_hour_hours` cannot quietly stop covering the reported defect.
+        self.assertIn(17, self.cfg.scenarios.rush_hour_hours)
+
+        for hour in range(24):
+            ctx = get_scenario_context('weekend', 1.0,
+                                       datetime(2026, 3, 10, hour), self.cfg)
+            clock_half = ['rush_hour'] if hour in self.cfg.scenarios.rush_hour_hours else []
+            expected = '+'.join(['weekend'] + clock_half)
+            self.assertEqual(ctx.scenario_tag, expected, f'hour {hour}')
+            # The manual half is what the lever is: the base regime the tag was
+            # built from survives the clock's composition at every hour.
+            self.assertEqual(_base_scenario(ctx.scenario_tag), 'weekend',
+                             f'hour {hour}')
 
 
 if __name__ == '__main__':

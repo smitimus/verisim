@@ -321,9 +321,41 @@ def test_grade_join_resolves_on_every_transaction(quiesced):
 TICK_TIMEOUT_SECONDS = 180.0
 TICK_SAMPLE_SECONDS = 3.0
 
+# `scenarios.scenario_engine.get_scenario_context` does NOT tag a tick with the
+# manual scenario alone: it rebuilds the tag as the MANUAL half (the part the
+# PATCH sets, and the only half it reads) plus the regimes the CLOCK owns,
+# re-derived from the simulated hour on every tick. gas-station's clock half is
+# `rush_hour`, stacked when the tick's hour is in `cfg.scenarios.rush_hour_hours`
+# — `[7, 8, 16, 17, 18]` (`gas-station/generator/config.py`). The contract
+# container sets no `TZ`, so that clock is UTC.
+#
+# So the tick after a PATCH can legitimately report `weekend` OR
+# `weekend+rush_hour`, decided by when the push happened and nothing else. Run
+# 510 (job 1365) went red at 17:3x UTC on an equality assertion that could not
+# tell the clock's half from a lost lever (t_1f0ebe7d). The exhaustive
+# hour -> tag mapping is pinned deterministically in
+# gas-station/generator/tests/test_gas_scenario_engine.py; the live tick below
+# proves the MANUAL half survived and that nothing else joined it.
+DERIVED_SCENARIOS = ("rush_hour",)
+
 
 def _gas_state(client):
     return client.get("/gas-station/status").json()["state"]
+
+
+def _manual_half(tag):
+    """The part of a composed scenario tag the operator owns.
+
+    `get_scenario_context` strips the clock-derived names from the column before
+    using it as its input, so a column read back mid-rush-hour says
+    `weekend+rush_hour` while the lever's own value is still `weekend`. The PATCH
+    whitelist accepts only the plain names, so restoring the composite value
+    answers 400 and the cleanup silently changes nothing.
+    """
+    for name in str(tag or "").split("+"):
+        if name and name != "normal" and name not in DERIVED_SCENARIOS:
+            return name
+    return "normal"
 
 
 def test_patch_active_scenario_is_the_live_lever(client):
@@ -341,6 +373,14 @@ def test_patch_active_scenario_is_the_live_lever(client):
     `active_scenario` on every tick from the context the tick generated under, so a
     value still present after `last_tick_at` has moved is a regime that ran, not a
     column something wrote once.
+
+    The assertion is on the tag's MANUAL half, not the whole string: the engine
+    legitimately stacks the clock's own `rush_hour` on top of the manual scenario
+    whenever the tick's hour is in `rush_hour_hours`, so equality with `wanted`
+    alone is a test that goes red at 07:00-08:59 and 16:00-18:59 UTC and green
+    everywhere else (t_1f0ebe7d, run 510 job 1365). What the lever means is that
+    the manual half the PATCH wrote is what the next tick BUILT ITS TAG FROM —
+    `compose_tag` stamps it first — and that nothing else joined it.
     """
     state = _gas_state(client)
     if not state.get("is_running") or state.get("mode") != "realtime":
@@ -358,7 +398,8 @@ def test_patch_active_scenario_is_the_live_lever(client):
         client.post("/gas-station/generator/resume")
 
     original = state.get("active_scenario")
-    wanted = "weekend" if original != "weekend" else "promotion"
+    manual_original = _manual_half(original)
+    wanted = "weekend" if manual_original != "weekend" else "promotion"
     tick_before = state.get("last_tick_at")
     try:
         resp = client.patch("/gas-station/generator/config",
@@ -381,15 +422,42 @@ def test_patch_active_scenario_is_the_live_lever(client):
             f"no tick ran within {TICK_TIMEOUT_SECONDS:.0f}s, so the PATCH could not "
             f"be shown to survive one"
         )
-        assert after.get("active_scenario") == wanted, (
-            f"the tick after the PATCH reported active_scenario="
-            f"{after.get('active_scenario')!r}, not {wanted!r} — gas-station's engine "
-            f"must keep reading control.generator_state.active_scenario"
+        tag = after.get("active_scenario") or ""
+        parts = tag.split("+")
+        tick_hour = (after.get("last_tick_at") or "?")[11:13]
+        # `compose_tag` stamps the manual half first, so this IS `_base_scenario`
+        # without importing the generator (the contract suite runs on the runner
+        # and deliberately has no generator deps): the tick read the column and
+        # rebuilt its tag FROM it. A tick that overwrote the column with a derived
+        # tag — the grocery/support shape — reports `normal` or `rush_hour` here.
+        assert parts[0] == wanted, (
+            f"the tick after the PATCH reported active_scenario={tag!r}; its manual "
+            f"half is {parts[0]!r}, not {wanted!r} — gas-station's engine must keep "
+            f"reading control.generator_state.active_scenario"
+        )
+        # Only a clock-derived regime may be stacked on it, and each name at most
+        # once (`add_tag` is a set union). Together those pin the composed tag to
+        # exactly `wanted` or `wanted+rush_hour` — no stale name, no accumulated
+        # repeat (the t_3cb838fe ratchet). `tick_hour` above is the hour
+        # `last_tick_at` reports, quoted in the failure message.
+        assert set(parts) <= {wanted, *DERIVED_SCENARIOS}, (
+            f"the tick after the PATCH (last_tick_at hour {tick_hour} on the "
+            f"container's clock) reported active_scenario={tag!r}; the only name "
+            f"allowed beside the manual {wanted!r} is a clock-derived one "
+            f"{DERIVED_SCENARIOS}, so the tag must be {wanted!r} or "
+            f"{wanted + '+rush_hour'!r}"
+        )
+        assert len(parts) == len(set(parts)), (
+            f"active_scenario={tag!r} repeats a name; the tag is composed with "
+            f"`add_tag`, a set union, and a repeat is the t_3cb838fe ratchet"
         )
     finally:
         if original:
+            # Restore the MANUAL half, not the composed column: a composite value
+            # is not in the PATCH whitelist and would answer 400, leaving the
+            # generator on this test's scenario for the next one.
             client.patch("/gas-station/generator/config",
-                         json={"active_scenario": original})
+                         json={"active_scenario": manual_original})
         if was_paused:
             client.post("/gas-station/generator/pause")
 
