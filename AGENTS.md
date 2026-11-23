@@ -283,9 +283,15 @@ Config is read at each tick — no restart needed for changes. Mounted into the 
   the day back and completes it, so the replay cannot write a punch twice (t_251755f7)
 - Force re-generate: `POST /grocery/generator/start` with `{"mode":"backfill","force":true}`
 
-## REST API Endpoints (FastAPI, port 8010)
+## REST API Endpoints (FastAPI)
 
-The Verisim grocery standalone image serves a FastAPI API at port 8010 with Swagger docs at `/docs`.
+The standalone image's uvicorn serves on **8000 inside the container**
+(`grocery/standalone/supervisord.conf` — `--port 8000`); `grocery/compose.yaml` publishes
+that as `"${VERISIM_API_PORT:-8010}:8000"`, which is why every URL in this file is 8010.
+So 8010 is the *compose* port, not the image's: inside a container, or with a bare
+`docker run` that does not publish `8010:8000`, the API — and Swagger at `/docs` — is on
+8000. A `{"detail":"Not Found"}` body is FastAPI's own JSON shape for a path it does not
+serve; it never means "something else owns the port".
 
 **The exhaustive route table is generated, not typed: `grocery/generator/docs/api_routes.md`
 holds all 76 routes.** `tools/gen_api_docs.py` writes it by running
