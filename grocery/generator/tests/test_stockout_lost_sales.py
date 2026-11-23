@@ -59,15 +59,67 @@ STORE = 'cccccccc-0000-0000-0000-000000000003'
 
 
 def _line(line_id, product_id=SKU_A, quantity=1.0, price=4.00,
-          location_id=STORE, parent_id=None):
+          location_id=STORE, parent_id=None, parent_item_id=None):
     return {
         'line_id': line_id,
         'location_id': location_id,
         'product_id': product_id,
         'parent_id': parent_id or f'parent-{line_id}',
+        # The line-grain key (t_09e8b318). Every real caller mints one per
+        # position before the resolve step, so the helper does too: a line
+        # built without one cannot express the "partially filled" case that
+        # this defect is about.
+        'parent_item_id': parent_item_id or f'item-{line_id}',
         'quantity': quantity,
         'unit_price': price,
     }
+
+
+class _RecordingConn:
+    """Just enough connection surface for `flush_sales`.
+
+    The rows are captured by patching `inventory.execute_values` rather than by
+    letting the real one run against this object. Emulating a psycopg2 cursor is
+    a losing game — `execute_values` reaches for `connection.encoding` and
+    `cursor.mogrify`, so a fake has to grow a `mogrify` that does real escaping,
+    and the moment it stops being faithful it stops testing anything. Patching
+    the boundary the module already calls at is both smaller and honest.
+    """
+
+    def __init__(self):
+        self.stockout_rows = []
+
+    def cursor(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, *a, **k):
+        pass
+
+    def fetchall(self):
+        return []
+
+    def fetchone(self):
+        return (0,)
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        pass
+
+
+def _capture_stockout_rows(conn):
+    """A stand-in for `inventory.execute_values` that records the batch."""
+    def _capture(cur, sql, records, template=None, **kw):
+        if 'stockout_events' in sql and records:
+            conn.stockout_rows.extend(records)
+    return _capture
 
 
 # ---------------------------------------------------------------------------
@@ -574,30 +626,30 @@ def test_a_stockout_row_tuple_has_exactly_as_many_fields_as_slots():
     This is the check that actually would have caught the 11-vs-12 bug: it
     runs the real code path (journal -> record tuple) and measures the result,
     rather than trusting that the two literals were edited together.
+
+    Since t_09e8b318 it drives the REAL `flush_sales` through a fake
+    connection and measures the row it actually produced. The test used to
+    re-type the tuple by hand, which is the same duplication it claims to
+    protect against: when the two line-grain parent columns were added, the
+    copy in the test went stale and the test failed for the right reason by
+    accident, while proving nothing about the code.
     """
     allowance = StockAllowance({(STORE, SKU_A): 2})
     line = _line('l1', quantity=5, price=4.00)
     allowance.take([line], inventory.CHANNEL_POS)
-    entry = allowance.journal[0]
 
-    # Mirrors the tuple built in flush_sales, in the same order.
-    record = (
-        str(entry['product_id']),
-        str(entry['location_id']),
-        entry.get('channel') or inventory.CHANNEL_POS,
-        entry['parent_id'] if entry['channel'] == inventory.CHANNEL_POS else None,
-        entry['parent_id'] if entry['channel'] == inventory.CHANNEL_ONLINE else None,
-        entry['requested'],
-        entry['granted'],
-        round(entry['requested'] - entry['granted'], 3),
-        round(float(entry['unit_price']), 4),
-        round((entry['requested'] - entry['granted']) * float(entry['unit_price']), 2),
-        SIM_DT,
-        None,
-    )
-    assert len(record) == _slots(inventory.STOCKOUT_ROW_TEMPLATE), (
-        f"stockout row has {len(record)} fields but the template has "
-        f"{_slots(inventory.STOCKOUT_ROW_TEMPLATE)} slots")
+    conn = _RecordingConn()
+    with patch('grocery.generator.models.inventory.execute_values',
+               side_effect=_capture_stockout_rows(conn)):
+        written = inventory.flush_sales(conn, allowance, SIM_DT,
+                                        fulfilled_parents=[line['parent_id']])
+
+    assert written == 1, "the short line should be recorded"
+    slots = _slots(inventory.STOCKOUT_ROW_TEMPLATE)
+    for row in conn.stockout_rows:
+        assert len(row) == slots, (
+            f"stockout row has {len(row)} fields but the template has {slots} slots")
+    assert conn.stockout_rows, "flush_sales wrote no stockout row to measure"
 
 
 def test_a_sku_demand_row_has_exactly_as_many_fields_as_slots():
@@ -616,3 +668,162 @@ def test_a_sku_demand_row_has_exactly_as_many_fields_as_slots():
 def test_the_stock_decrement_row_has_exactly_as_many_fields_as_slots():
     row = (STORE, SKU_A, 4.0)
     assert len(row) == _slots(inventory.STOCK_LEVEL_DECREMENT_TEMPLATE)
+
+
+# ---------------------------------------------------------------------------
+# 9. BASKET grain vs LINE grain (t_09e8b318)
+# ---------------------------------------------------------------------------
+# inv.stockout_events carried ONE parent column, set at BASKET grain, while
+# `granted` — the quantity that decides whether a line survives — is at LINE
+# grain. So the parent and the quantity on one row answered different
+# questions, and the combination two dbt tests assert could not occur in the
+# source at all. Measured on CT107: 83,280 of 84,665 parented POS stockouts
+# were `fulfilled_quantity = 0` on a basket holding 1-14 other lines, and the
+# same shape appeared on 22,233 online rows.
+#
+# Three shapes are TRUE at once and the table has to carry all three. These pin
+# each at the row level, because the old single-parent table could not tell
+# them apart:
+#
+#   basket + line parent -> the line was rung up SHORT   (partial line)
+#   basket only          -> the shopper bought the rest   (partial basket)
+#   neither              -> nothing was rung up at all    (walk-away)
+
+
+def _flush(lines, fulfilled_parents, on_hand, channel=inventory.CHANNEL_POS):
+    """Resolve `lines` against `on_hand` and capture the stockout rows."""
+    allowance = StockAllowance(on_hand)
+    allowance.take(lines, channel)
+    conn = _RecordingConn()
+    with patch('grocery.generator.models.inventory.execute_values',
+               side_effect=_capture_stockout_rows(conn)):
+        inventory.flush_sales(conn, allowance, SIM_DT,
+                              fulfilled_parents=fulfilled_parents)
+    return conn.stockout_rows
+
+
+# Indexes into the stockout row tuple, named so the assertions below read as
+# the contract they are and cannot silently re-point when the tuple grows.
+_R_CHANNEL = 2
+_R_POS_TXN = 3
+_R_ONLINE_ORDER = 4
+_R_POS_ITEM = 5
+_R_ONLINE_ITEM = 6
+_R_FULFILLED = 8
+
+
+def test_a_fully_fulfilled_line_names_its_own_transaction_items_row():
+    """The line was rung up SHORT (partially) -> it can name itself.
+
+    Asked 5, shelf had 2: 2 were rung up and 3 were lost, so a
+    transaction_items row exists and carries 2 units.
+    """
+    line = _line('l1', quantity=5, price=4.00,
+                 parent_id='txn-1', parent_item_id='item-1')
+    row = _flush([line], ['txn-1'], {(STORE, SKU_A): 2})[0]
+
+    assert row[_R_POS_ITEM] == 'item-1', "the rung-up line is identifiable"
+    assert row[_R_POS_TXN] == 'txn-1'
+    assert row[_R_FULFILLED] == 2.0, "2 units on the shelf, 2 rung up"
+
+
+def test_a_dropped_line_keeps_its_basket_but_names_no_line():
+    """granted == 0 -> no transaction_items row exists to name.
+
+    This is the shape that broke both dbt tests: the basket went out the door
+    WITHOUT this product, and the row must be able to say so. The basket parent
+    stays because it is true; the line parent is NULL because there is no line.
+
+    A line is dropped only when the shelf holds none of it. `granted` is
+    `min(requested, available)`, so `granted == 0` requires `available == 0` —
+    which is why this asks for 5 against an empty shelf rather than against a
+    shelf holding 2 (that is the partial-line case above).
+    """
+    line = _line('l1', quantity=5, price=4.00,
+                 parent_id='txn-1', parent_item_id='item-1')
+    row = _flush([line], ['txn-1'], {(STORE, SKU_A): 0})[0]
+
+    assert row[_R_POS_TXN] == 'txn-1', "the basket WAS rung up; keep its id"
+    assert row[_R_POS_ITEM] is None, "no line was written, so name no line"
+    assert row[_R_FULFILLED] == 0
+
+
+def test_a_walk_away_carries_neither_parent():
+    """The whole basket was short -> no sale exists, at either grain."""
+    line = _line('l1', quantity=5, price=4.00,
+                 parent_id='txn-1', parent_item_id='item-1')
+    row = _flush([line], [], {(STORE, SKU_A): 0})[0]
+
+    assert row[_R_POS_TXN] is None
+    assert row[_R_POS_ITEM] is None
+    assert row[_R_FULFILLED] == 0
+
+
+def test_the_line_parent_is_set_exactly_when_something_was_fulfilled():
+    """The whole contract in one assertion, over both shapes.
+
+    This is the invariant `assert_stockout_events_parent_matches_sale_line` was
+    reaching for by ASSUMING the basket parent was line-granular. Stated
+    against the line parent it holds by construction rather than by hope.
+
+    Two lines of one product against 5 on the shelf, 5 asked for each. The
+    allowance serves them in order, so the first takes all 5 and is NOT short
+    (nothing is lost on it, so it is not a stockout at all); the second is
+    dropped whole. Adding a third line gives the partial case: 5 asked, 2 left,
+    so it is rung up at 2 and still loses 3.
+    """
+    lines = [
+        _line('l1', quantity=5, parent_id='txn-1', parent_item_id='item-1'),
+        _line('l2', quantity=5, parent_id='txn-1', parent_item_id='item-2'),
+    ]
+    rows = _flush(lines, ['txn-1'], {(STORE, SKU_A): 5})
+    assert rows, "the dropped line is still a lost sale"
+    row = rows[0]
+    assert row[_R_FULFILLED] == 0, "second line: shelf spent, nothing rung up"
+    assert row[_R_POS_ITEM] is None, "an unserved line has no row to name"
+    assert row[_R_POS_TXN] == 'txn-1', "its basket still went out the door"
+
+    # Now the partial shape: 5 on hand, the first line takes 3, leaving 2 for
+    # a second line that asks 5 -> rung up at 2, loses 3, and can name itself.
+    lines = [
+        _line('l1', quantity=3, parent_id='txn-2', parent_item_id='item-a'),
+        _line('l2', quantity=5, parent_id='txn-2', parent_item_id='item-b'),
+    ]
+    rows = _flush(lines, ['txn-2'], {(STORE, SKU_A): 5})
+    served = [r for r in rows if r[_R_FULFILLED] > 0]
+    assert len(served) == 1, "exactly one line was partly rung up"
+    assert served[0][_R_POS_ITEM] == 'item-b', (
+        "and it names the line that was actually written")
+    assert served[0][_R_FULFILLED] == 2.0
+
+
+def test_an_online_line_uses_the_online_parent_columns():
+    """The online channel needs its own pair, not the POS ones."""
+    line = _line('l1', quantity=5, price=4.00,
+                 parent_id='ord-1', parent_item_id='ord-item-1')
+    row = _flush([line], ['ord-1'], {(STORE, SKU_A): 2},
+                 channel=inventory.CHANNEL_ONLINE)[0]
+
+    assert row[_R_ONLINE_ORDER] == 'ord-1'
+    assert row[_R_ONLINE_ITEM] == 'ord-item-1'
+    assert row[_R_POS_TXN] is None, "a POS id on an online row would break the FK"
+    assert row[_R_POS_ITEM] is None
+
+
+def test_a_dropped_online_line_names_no_order_item():
+    """The partial-basket shape exists on BOTH channels (22,233 rows on CT107)."""
+    line = _line('l1', quantity=5, price=4.00,
+                 parent_id='ord-1', parent_item_id='ord-item-1')
+    row = _flush([line], ['ord-1'], {(STORE, SKU_A): 0},
+                 channel=inventory.CHANNEL_ONLINE)[0]
+
+    assert row[_R_ONLINE_ORDER] == 'ord-1'
+    assert row[_R_ONLINE_ITEM] is None
+    assert row[_R_FULFILLED] == 0
+
+
+def test_the_journal_carries_the_line_id_the_stockout_row_needs():
+    """`parent_item_id` must survive `take()`, or the row cannot name its line."""
+    allowance = StockAllowance({(STORE, SKU_A): 10})
+    allowance.take([_line('l1', parent_item_id='item-xyz')], inventory.CHANNEL_POS)
+    assert allowance.journal[0]['parent_item_id'] == 'item-xyz'

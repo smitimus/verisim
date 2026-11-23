@@ -73,7 +73,11 @@ _captured_items = []
 
 
 def _capture_items(cur, sql, records, template=None):
-    if 'transaction_items' in sql and records and len(records[0]) == 8:
+    # Matched on the target table, not on the row width — the `== 8` this
+    # replaced went stale the moment the generator added `item_id` to
+    # transaction_items (t_09e8b318), and a stale capture guard reports itself
+    # as the absence of the data it was watching.
+    if 'transaction_items' in sql and records:
         _captured_items.extend(records)
 
 

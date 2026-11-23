@@ -146,8 +146,17 @@ def _groups(items):
 
 
 def _assert_lines_balance(rec):
-    """One line: line_total = quantity * unit_price - discount, and >= 0."""
-    txn_id, product_id, qty, unit_price, discount, coupon_id, deal_id, line_total = rec
+    """One line: line_total = quantity * unit_price - discount, and >= 0.
+
+    The line tuple ends on `item_id` (t_09e8b318): the generator mints the
+    transaction_items primary key before the resolve step so a stockout can name
+    the exact rung-up line, and the column is appended LAST so every positional
+    index above it — including this test's own `rec[5]`/`rec[6]` promo checks —
+    keeps its meaning.
+    """
+    (txn_id, product_id, qty, unit_price, discount, coupon_id, deal_id,
+     line_total, item_id) = rec
+    assert item_id, f'line {product_id} of {txn_id} carries no item_id'
     expected = round(pos._line_gross_cents(qty, unit_price) / 100.0 - discount, 2)
     assert round(line_total, 2) == expected, (
         f'line {product_id} of {txn_id}: line_total {line_total} != '

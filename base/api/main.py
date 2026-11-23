@@ -2135,14 +2135,39 @@ def inventory_stockout_events(
     pos.transaction_items / online.order_items line), and `lost_quantity` /
     `lost_value` the gap priced at the price of record.
 
+    TWO GRAINS OF PARENT, and they answer different questions (t_09e8b318), so
+    the payload carries both and a consumer must not read one as the other:
+
+    * `pos_transaction_id` / `online_order_id` — the BASKET. Set whenever a
+      sale row was written for it, which includes the shopper who bought
+      everything except the one product that was out of stock. Those rows are
+      the large majority and they are correct: partial baskets, not orphans.
+    * `pos_transaction_item_id` / `online_order_item_id` — the LINE. Set only
+      when THIS line was rung up, i.e. only when `fulfilled_quantity > 0`. A
+      dropped line has no transaction_items row to name, so it is NULL while
+      its basket parent still names the sale.
+
+    Neither parent set at all is a genuine walk-away: the whole basket was out
+    of stock, so no sale exists to point at.
+
     Degrades to an empty result on a data dir generated before t_959cd040: a
     schema.sql change only reaches a fresh bootstrap, and a 500 here would take
-    the whole inventory section down for data-lab.
+    the whole inventory section down for data-lab. The two line-grain columns
+    are OMITTED rather than selected whenever the data dir does not have them
+    (t_09e8b318): they arrive on an existing volume through the image's
+    `migrations/007_stockout_line_grain.sql`, so a data dir that has never
+    booted that image still holds the two-parent shape. data-lab builds its
+    `raw_*` tables from the payload's key set, so an absent key is the honest
+    degrade and an always-NULL column would not be.
     """
     pool_for(industry)
     if not _has_stockout_tables(industry):
         return {"data": [], "total": 0, "limit": limit, "offset": offset,
                 "available": False}
+    line_parents = ""
+    if _has_column(industry, "inv", "stockout_events", "pos_transaction_item_id"):
+        line_parents = ("\n               se.pos_transaction_item_id,"
+                        " se.online_order_item_id,")
     filters, params = ["TRUE"], []
     if location_id:
         filters.append("se.location_id = %s::uuid")
@@ -2164,7 +2189,7 @@ def inventory_stockout_events(
                   f"WHERE {where}", params, industry)[0]["n"]
     rows = query(f"""
         SELECT se.stockout_id, se.channel, se.pos_transaction_id,
-               se.online_order_id, se.product_id, p.name AS product_name,
+               se.online_order_id,{line_parents} se.product_id, p.name AS product_name,
                p.category, se.location_id, l.name AS location_name,
                se.requested_quantity, se.fulfilled_quantity, se.lost_quantity,
                se.unit_price, se.lost_value, se.event_dt, se.scenario_tag

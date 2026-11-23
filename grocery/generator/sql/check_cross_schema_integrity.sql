@@ -213,6 +213,27 @@ SELECT se.stockout_id, se.pos_transaction_id
                 WHERE t.transaction_id = se.pos_transaction_id)
               AND se.event_dt::date < CURRENT_DATE;
 
+-- [HARD-25b] inv.stockout_events.pos_transaction_item_id → pos.transaction_items,
+-- AND the rung-up line must belong to this row's OWN basket (t_09e8b318).
+--
+-- Two distinct failures in one check, because they have opposite fixes: a
+-- dangling id is a lost parent, while a line that exists but belongs to a
+-- DIFFERENT transaction is a mismatched join — the generator handing one
+-- basket's loss to another's line. The DB enforces the first with an FK, and
+-- `stockout_line_parent_matches_basket` can only check that SOME basket is
+-- named, not that it is the RIGHT one; a CHECK cannot join. So this is the only
+-- place the cross-table half is verified.
+--
+-- The two LINE-grain columns arrive on an existing data dir through
+-- `standalone/migrations/007_stockout_line_grain.sql`; on a volume that has never
+-- run that file this block raises `UndefinedColumn`, which is why the pytest
+-- harness registers HARD-25b in TABLE_OR_COLUMN_OPTIONAL (probe on the column).
+SELECT se.stockout_id, se.pos_transaction_item_id
+            FROM inv.stockout_events se
+            JOIN pos.transaction_items ti ON ti.item_id = se.pos_transaction_item_id
+            WHERE ti.transaction_id IS DISTINCT FROM se.pos_transaction_id
+              AND se.event_dt::date < CURRENT_DATE;
+
 -- [HARD-26] inv.stockout_events.online_order_id → online.orders (when channel='online')
 SELECT se.stockout_id, se.online_order_id
             FROM inv.stockout_events se
@@ -221,6 +242,16 @@ SELECT se.stockout_id, se.online_order_id
               AND NOT EXISTS (
                 SELECT 1 FROM online.orders o
                 WHERE o.order_id = se.online_order_id)
+              AND se.event_dt::date < CURRENT_DATE;
+
+-- [HARD-26b] the online mirror of HARD-25b: online_order_item_id → its own order.
+-- Not symmetry for its own sake — online is the LARGER population of the
+-- basket-vs-line shape (22,233 parented rows at `fulfilled_quantity = 0` on
+-- CT107), so a POS-only check would leave the bigger channel unverified.
+SELECT se.stockout_id, se.online_order_item_id
+            FROM inv.stockout_events se
+            JOIN online.order_items oi ON oi.item_id = se.online_order_item_id
+            WHERE oi.order_id IS DISTINCT FROM se.online_order_id
               AND se.event_dt::date < CURRENT_DATE;
 
 -- [HARD-27] inv.sku_demand_daily.product_id → pos.products
@@ -510,6 +541,39 @@ SELECT se.stockout_id, se.pos_transaction_id, se.fulfilled_quantity
                 WHERE ti.transaction_id = se.pos_transaction_id
                   AND ti.product_id = se.product_id
                   AND ti.quantity = se.fulfilled_quantity);
+
+-- [SEMA-12b] a stockout's LINE parent is set exactly when the line was rung up,
+-- and it names a line of exactly fulfilled_quantity (t_09e8b318).
+--
+-- SEMA-12 above is the BASKET-grain arm: it passes if ANY transaction_items row
+-- of the basket matches on (product, quantity), which is the ambiguity this card
+-- removed — `choose_products` draws with replacement, so a basket can hold the
+-- same product twice and that pair is not a key. At line grain the stockout names
+-- ONE line, so "the till rang up less than the feed claims" becomes falsifiable.
+--
+-- Both halves live in one assertion because they fail for one reason: the writer
+-- named the wrong parent, or no parent at all. Reads the columns that arrive
+-- through `migrations/007_stockout_line_grain.sql`, so the pytest harness
+-- registers it in TABLE_OR_COLUMN_OPTIONAL (probe on the column).
+SELECT se.stockout_id, se.channel, se.fulfilled_quantity,
+                   se.pos_transaction_item_id, se.online_order_item_id
+            FROM inv.stockout_events se
+            LEFT JOIN pos.transaction_items ti
+              ON ti.item_id = se.pos_transaction_item_id
+            LEFT JOIN online.order_items oi
+              ON oi.item_id = se.online_order_item_id
+            WHERE se.event_dt::date < CURRENT_DATE
+              AND (
+                (se.fulfilled_quantity > 0) IS DISTINCT FROM
+                    (CASE se.channel
+                         WHEN 'pos'    THEN se.pos_transaction_item_id IS NOT NULL
+                         WHEN 'online' THEN se.online_order_item_id IS NOT NULL
+                     END)
+                OR (se.pos_transaction_item_id IS NOT NULL
+                    AND ti.quantity IS DISTINCT FROM se.fulfilled_quantity)
+                OR (se.online_order_item_id IS NOT NULL
+                    AND oi.quantity IS DISTINCT FROM se.fulfilled_quantity)
+              );
 
 -- [SEMA-13] the daily demand ledger must reconcile (requested = fulfilled + lost) for every row
 SELECT sd.location_id, sd.product_id, sd.demand_date,

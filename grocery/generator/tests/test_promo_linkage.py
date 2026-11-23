@@ -43,9 +43,15 @@ _captured_items = []
 
 
 def _fake_execute_values(cur, sql, records, template=None):
-    # Capture pos.transaction_items inserts (8-tuple: txn, pid, qty, unit_price,
-    # discount, coupon_id, deal_id, line_total).
-    if 'transaction_items' in sql and records and len(records[0]) == 8:
+    # Capture pos.transaction_items inserts (9-tuple: txn, pid, qty, unit_price,
+    # discount, coupon_id, deal_id, line_total, item_id).
+    #
+    # Matched on the target table, NOT on the row width (t_09e8b318): the
+    # `== 8` guard this replaced silently stopped capturing the moment the
+    # generator grew a column, so adding `item_id` made six promo tests fail
+    # with "no transaction_items captured" — a harness reporting an empty
+    # result as a missing-data failure, rather than as its own staleness.
+    if 'transaction_items' in sql and records:
         _captured_items.extend(records)
 
 

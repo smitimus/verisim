@@ -131,6 +131,14 @@ def generate_online_orders(conn, cfg: Config, sim_dt: datetime, count: int, ctx,
                 'location_id': loc['location_id'],
                 'product_id': product['product_id'],
                 'parent_id': order_id,
+                # Minted before the resolve step, for the same reason as the POS
+                # path (t_09e8b318): online.order_items already has an `item_id`
+                # primary key, and inv.stockout_events needs to name the exact
+                # FILLED line rather than the order. 22,233 online stockouts on
+                # CT107 are `fulfilled_quantity = 0` on an order that was filled
+                # — the same basket-vs-line shape as POS, and this channel was
+                # not measured by the card that filed the defect.
+                'parent_item_id': str(uuid.uuid4()),
                 'quantity': qty,
                 'unit_price': price_record.get(str(product.get('product_id'))) or product['price'],
             })
@@ -158,7 +166,8 @@ def generate_online_orders(conn, cfg: Config, sim_dt: datetime, count: int, ctx,
             line_total = round(line['unit_price'] * line['quantity'], 2)
             subtotal += line_total
             item_recs.append((order_id, line['product_id'], line['quantity'],
-                              line['unit_price'], line_total))
+                              line['unit_price'], line_total,
+                              line['parent_item_id']))
 
         subtotal = round(subtotal, 2)
         service_fee = 0.0 if ftype == 'pickup' else cfg.online.service_fee_delivery
@@ -204,10 +213,10 @@ def generate_online_orders(conn, cfg: Config, sim_dt: datetime, count: int, ctx,
         template="(%s::uuid,%s::uuid,%s::uuid,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)")
         execute_values(cur, """
             INSERT INTO online.order_items
-                (order_id, product_id, quantity, unit_price, line_total)
+                (order_id, product_id, quantity, unit_price, line_total, item_id)
             VALUES %s
         """, item_records,
-        template="(%s::uuid,%s::uuid,%s,%s,%s)")
+        template="(%s::uuid,%s::uuid,%s,%s,%s,%s::uuid)")
         execute_values(cur, """
             INSERT INTO online.order_events (order_id, event_type, event_dt, note)
             VALUES %s

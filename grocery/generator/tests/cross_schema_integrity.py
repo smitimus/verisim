@@ -394,6 +394,47 @@ ASSERTIONS: List[AssertionSpec] = [
         """,
     ),
     AssertionSpec(
+        id="HARD-25b",
+        dimension="hard_fk",
+        title=("inv.stockout_events.pos_transaction_item_id → pos.transaction_items, "
+               "and that line belongs to this row's OWN basket"),
+        # The two halves of this check fail for opposite reasons, so both belong
+        # in one assertion. A DANGLING id is a lost parent (the FK in
+        # schema.sql catches it, and this catches it again where a pre-FK data
+        # dir would silently pass). A line that EXISTS but belongs to a
+        # DIFFERENT transaction is a mismatched join — the generator handing one
+        # basket's loss to another basket's line — and NO constraint in
+        # schema.sql can see that: `stockout_line_parent_matches_basket` only
+        # checks that a basket is named, not that it is the right one. So the
+        # cross-table truth has to be verified here or not at all (t_09e8b318).
+        sql="""
+            SELECT se.stockout_id, se.pos_transaction_item_id
+            FROM inv.stockout_events se
+            JOIN pos.transaction_items ti
+              ON ti.item_id = se.pos_transaction_item_id
+            WHERE ti.transaction_id IS DISTINCT FROM se.pos_transaction_id
+              AND se.event_dt::date < CURRENT_DATE
+        """,
+    ),
+    AssertionSpec(
+        id="HARD-26b",
+        dimension="hard_fk",
+        title=("inv.stockout_events.online_order_item_id → online.order_items, "
+               "and that line belongs to this row's OWN order"),
+        # The online mirror of HARD-25b, and not for symmetry's sake: online is
+        # the LARGER population of the basket-vs-line shape (22,233 parented
+        # rows at `fulfilled_quantity = 0` against 22,844 parented on CT107),
+        # so a POS-only line check would leave the bigger channel unverified.
+        sql="""
+            SELECT se.stockout_id, se.online_order_item_id
+            FROM inv.stockout_events se
+            JOIN online.order_items oi
+              ON oi.item_id = se.online_order_item_id
+            WHERE oi.order_id IS DISTINCT FROM se.online_order_id
+              AND se.event_dt::date < CURRENT_DATE
+        """,
+    ),
+    AssertionSpec(
         id="HARD-27",
         dimension="hard_fk",
         title="inv.sku_demand_daily.product_id → pos.products",
@@ -791,6 +832,47 @@ ASSERTIONS: List[AssertionSpec] = [
                 WHERE ti.transaction_id = se.pos_transaction_id
                   AND ti.product_id = se.product_id
                   AND ti.quantity = se.fulfilled_quantity)
+        """,
+    ),
+    AssertionSpec(
+        id="SEMA-12b",
+        dimension="semantic_type",
+        title=("a stockout's LINE parent is set exactly when the line was rung "
+               "up, and it names a line of exactly fulfilled_quantity"),
+        # The contract t_09e8b318 exists to make provable. SEMA-12 above is the
+        # BASKET-grain arm: it passes if ANY transaction_items row of the basket
+        # matches on (product, quantity), which is the ambiguity this card
+        # removed — `choose_products` draws with replacement, so a basket can
+        # hold the same product twice and the pair is not a key.
+        #
+        # At line grain there is no ambiguity: the stockout names ONE line, so
+        # "the till rang up less than the feed claims" becomes falsifiable. Both
+        # halves live in one assertion because they fail for the same reason —
+        # the writer picked the wrong parent, or no parent at all.
+        #
+        # Registered in TABLE_OR_COLUMN_OPTIONAL: a data dir that has not yet run
+        # `migrations/007_stockout_line_grain.sql` has no such column, and this
+        # reads it in the projection.
+        sql="""
+            SELECT se.stockout_id, se.channel, se.fulfilled_quantity,
+                   se.pos_transaction_item_id, se.online_order_item_id
+            FROM inv.stockout_events se
+            LEFT JOIN pos.transaction_items ti
+              ON ti.item_id = se.pos_transaction_item_id
+            LEFT JOIN online.order_items oi
+              ON oi.item_id = se.online_order_item_id
+            WHERE se.event_dt::date < CURRENT_DATE
+              AND (
+                (se.fulfilled_quantity > 0) IS DISTINCT FROM
+                    (CASE se.channel
+                         WHEN 'pos'    THEN se.pos_transaction_item_id IS NOT NULL
+                         WHEN 'online' THEN se.online_order_item_id IS NOT NULL
+                     END)
+                OR (se.pos_transaction_item_id IS NOT NULL
+                    AND ti.quantity IS DISTINCT FROM se.fulfilled_quantity)
+                OR (se.online_order_item_id IS NOT NULL
+                    AND oi.quantity IS DISTINCT FROM se.fulfilled_quantity)
+              )
         """,
     ),
     AssertionSpec(

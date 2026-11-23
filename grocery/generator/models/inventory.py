@@ -50,16 +50,23 @@ SkuKey = Tuple[str, str]  # (location_id, product_id)
 # stockout template shipped with 11 placeholders for 12 columns (found by the
 # wipe+reseed probe, t_959cd040).
 STOCKOUT_ROW_TEMPLATE = (
-    "(%s::uuid,%s::uuid,%s,%s::uuid,%s::uuid,"
+    "(%s::uuid,%s::uuid,%s,%s::uuid,%s::uuid,%s::uuid,%s::uuid,"
     "%s,%s,%s,%s,%s,%s,%s)"
 )
 SKU_DEMAND_ROW_TEMPLATE = "(%s::uuid,%s::uuid,%s,%s,%s,%s,%s,%s)"
 STOCK_LEVEL_DECREMENT_TEMPLATE = "(%s::uuid,%s::uuid,%s::numeric)"
 
 # How many columns each of those templates writes, for the parity test.
-STOCKOUT_COLUMN_COUNT = 12
+STOCKOUT_COLUMN_COUNT = 14
 SKU_DEMAND_COLUMN_COUNT = 8
 STOCK_LEVEL_DECREMENT_COLUMN_COUNT = 3
+
+# Where the two priced quantities sit in the stockout row tuple built by
+# `flush_sales`. Named so the summary log cannot silently start reporting a
+# different column's number when the tuple grows (t_09e8b318) — an off-by-two
+# index raises nothing, it just lies in the tick log.
+_ROW_LOST_QUANTITY = 9
+_ROW_LOST_VALUE = 11
 
 
 def seed_inventory(conn, cfg: Config, products: List[Dict],
@@ -311,6 +318,25 @@ def flush_sales(conn, allowance: 'StockAllowance', sim_dt,
     basket is unwritable) — that line still appears here as a lost sale, but
     with no parent, because there is no sale to point at. Without this the
     insert would fail the FK on a transaction that was never written.
+
+    THE TWO GRAINS, and why a row now carries four parent columns (t_09e8b318).
+    Each journal entry names `parent_id` (the BASKET) and `parent_item_id` (the
+    LINE, which the caller pre-generates as the transaction_items/order_items
+    primary key it is about to insert). `granted` is a per-line quantity, so a
+    basket that survives kept its parent id even when one of its lines was
+    dropped — and with only the basket parent on the row, "this basket was
+    rung up" and "this line was rung up" were indistinguishable. Measured on
+    CT107: 83,280 of 84,665 parented POS stockouts were `fulfilled_quantity = 0`
+    with a real basket holding 1-14 other lines, and the same shape on 22,233
+    online rows. Nothing was wrong with the data; the table could not say which
+    of the two true facts a row carried.
+
+    So: the basket parent is recorded whenever the basket was written at all
+    (unchanged), and the LINE parent is recorded only when `fulfilled > 0`,
+    which is exactly when a transaction_items/order_items row exists to name.
+    `parent_item_id` is required for a line-granular parent to be a real key
+    rather than a guess made after the fact — the channels generate it up front
+    for exactly that reason.
     """
     journal = allowance.journal
     if not journal:
@@ -344,6 +370,13 @@ def flush_sales(conn, allowance: 'StockAllowance', sim_dt,
 
         if lost <= 0:
             continue
+        # BASKET grain parent (unchanged, t_09e8b318): the sale this basket
+        # belongs to, recorded whenever a sale row was written AT ALL. It is
+        # NOT line-granular and must not be read as if it were — a basket that
+        # survives keeps this id even when one of its lines was dropped for
+        # having granted <= 0 (it must be: pos.transaction_items carries
+        # CHECK (quantity > 0)), which is the ordinary partial-basket case.
+        #
         # Only point at a sale that was actually written. A basket the shelf
         # could not cover at all is dropped by the channel (its item rows
         # would violate CHECK (quantity > 0)), so its parent does not exist —
@@ -351,12 +384,24 @@ def flush_sales(conn, allowance: 'StockAllowance', sim_dt,
         # walk-away is the signal worth keeping.
         parent = str(entry.get('parent_id') or entry['line_id'])
         parent = parent if parent in fulfilled_parents else None
+        # LINE grain parent (new, t_09e8b318): set only when THIS line was rung
+        # up, which is exactly when `fulfilled > 0`. A dropped line has no
+        # transaction_items row to name, so it stays NULL — and its basket parent
+        # still says which basket went out the door without it.
+        #
+        # Deliberately a KeyError and not `.get()`: a channel that forgets to
+        # mint the line id would otherwise write a NULL line parent on a
+        # fulfilled row, which is precisely the "iff" the dbt contract asserts
+        # and the one shape nobody would notice until the test ran.
+        line_parent = str(entry['parent_item_id']) if fulfilled > 0 else None
         stockout_records.append((
             str(entry['product_id']),
             str(entry['location_id']),
             channel,
             parent if channel == CHANNEL_POS else None,
             parent if channel == CHANNEL_ONLINE else None,
+            line_parent if channel == CHANNEL_POS else None,
+            line_parent if channel == CHANNEL_ONLINE else None,
             requested,
             round(fulfilled, 3),
             lost,
@@ -393,8 +438,10 @@ def flush_sales(conn, allowance: 'StockAllowance', sim_dt,
             execute_values(cur, """
                 INSERT INTO inv.stockout_events
                     (product_id, location_id, channel, pos_transaction_id,
-                     online_order_id, requested_quantity, fulfilled_quantity,
-                     lost_quantity, unit_price, lost_value, event_dt, scenario_tag)
+                     online_order_id, pos_transaction_item_id,
+                     online_order_item_id, requested_quantity,
+                     fulfilled_quantity, lost_quantity, unit_price, lost_value,
+                     event_dt, scenario_tag)
                 VALUES %s
             """, stockout_records,
                 template=STOCKOUT_ROW_TEMPLATE)
@@ -423,10 +470,16 @@ def flush_sales(conn, allowance: 'StockAllowance', sim_dt,
     allowance.journal.clear()
 
     if stockout_records:
+        # Positional indexes into the stockout row tuple. These moved when the
+        # two line-grain parent columns were inserted at index 5 and 6
+        # (t_09e8b318): `lost_quantity` is now r[9] and `lost_value` r[11], not
+        # r[7]/r[9]. Indexing the wrong slot does not raise — it just logs a
+        # plausible wrong number, so the constants are named rather than left
+        # as bare offsets.
         log.info("Stockout: %d line(s) short — %.1f units / $%.2f lost @ %s",
                  len(stockout_records),
-                 sum(r[7] for r in stockout_records),
-                 sum(r[9] for r in stockout_records),
+                 sum(r[_ROW_LOST_QUANTITY] for r in stockout_records),
+                 sum(r[_ROW_LOST_VALUE] for r in stockout_records),
                  sim_dt)
     return len(stockout_records)
 

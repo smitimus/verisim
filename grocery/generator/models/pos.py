@@ -1011,6 +1011,15 @@ def generate_pos_transactions(
         txn_id = str(uuid4())
         item_recs = []
 
+        # The line-grain key each transaction_items row will carry, generated
+        # BEFORE the resolve step (t_09e8b318). inv.stockout_events needs to
+        # name the exact rung-up line a loss belongs to, and the only honest way
+        # to have that id is to have minted it before the line is written — not
+        # to look one up afterwards on (transaction, product), which is not a
+        # key: `draw_cart` draws WITH replacement, so a basket routinely holds
+        # the same product twice and any lookup on that pair is ambiguous.
+        item_ids = [str(uuid4()) for _ in cart]
+
         # The demand this basket represents, before the shelf has its say.
         # `line_id` only has to be unique within the batch; txn_id already is,
         # so the position in the basket disambiguates a repeated product.
@@ -1020,6 +1029,7 @@ def generate_pos_transactions(
                 'location_id': loc['location_id'],
                 'product_id': product['product_id'],
                 'parent_id': txn_id,
+                'parent_item_id': item_ids[position],
                 'quantity': (
                     round(random.uniform(0.2, 3.5), 3)
                     if product['uom'] == 'lb'
@@ -1088,8 +1098,15 @@ def generate_pos_transactions(
                     max(0, gross_c - 1))
             net_c = gross_c - discount_c
             subtotal_c += net_c
+            # `item_id` LAST in the tuple (t_09e8b318), not first: the
+            # coupon/deal tagging below rewrites this row positionally at index
+            # 5 and 6 (`rec[5] = coupon_id`, `rec[6] = deal_id`), so prepending
+            # would silently shift those onto line_total. Appending keeps every
+            # existing index — and its test (test_promo_linkage) — exactly where
+            # it was.
             item_recs.append([txn_id, line['product_id'], qty, unit_price,
-                              discount_c / 100.0, None, None, net_c / 100.0])
+                              discount_c / 100.0, None, None, net_c / 100.0,
+                              line['parent_item_id']])
         subtotal = subtotal_c / 100.0
 
         # Apply a coupon to the whole transaction (loyalty members only).
@@ -1228,10 +1245,10 @@ def generate_pos_transactions(
         execute_values(cur, """
             INSERT INTO pos.transaction_items
                 (transaction_id, product_id, quantity, unit_price, discount,
-                 coupon_id, deal_id, line_total)
+                 coupon_id, deal_id, line_total, item_id)
             VALUES %s
         """, item_records,
-        template="(%s::uuid,%s::uuid,%s,%s,%s,%s::uuid,%s::uuid,%s)")
+        template="(%s::uuid,%s::uuid,%s,%s,%s,%s::uuid,%s::uuid,%s,%s::uuid)")
 
         if new_members:
             execute_values(cur, """

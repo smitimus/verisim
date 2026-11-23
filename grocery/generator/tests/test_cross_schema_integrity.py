@@ -205,6 +205,18 @@ TABLE_OR_COLUMN_OPTIONAL = {
     # SEMA-30 reads inv.suppliers to decide which channel owns a SKU — a data
     # dir predating the vendor layer has no vendor rows to check against.
     "SEMA-30": ("inv", "suppliers", None),
+
+    # t_09e8b318: the two LINE-grain parent columns. The relation always exists
+    # on grocery, but a data dir bootstrapped before the card and never booted on
+    # an image carrying `007_stockout_line_grain.sql` has no such column — and
+    # these assertions read it in the projection, so without this entry an old
+    # volume fails two checks with a hard `UndefinedColumn` on every run instead
+    # of skipping. The column, not the table, is the probe: the table is there,
+    # which is exactly why the plain test would error rather than pass.
+    "HARD-25b": ("inv", "stockout_events", "pos_transaction_item_id"),
+    "HARD-26b": ("inv", "stockout_events", "online_order_item_id"),
+    # The line-grain contract itself; same column probe, same reason.
+    "SEMA-12b": ("inv", "stockout_events", "pos_transaction_item_id"),
 }
 
 _OPTIONAL_ASSERTION_IDS = frozenset(TABLE_OR_COLUMN_OPTIONAL)

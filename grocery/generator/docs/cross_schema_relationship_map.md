@@ -61,10 +61,15 @@ enforce.
   rather than through a denormalised `transactions.customer_id`.
 - **`pos.transactions`** referenced by: `pos.transaction_items`,
   `pos.loyalty_point_transactions`, `inv.stockout_events`
-  (`pos_transaction_id`, when `channel = 'pos'`).
+  (`pos_transaction_id`, when `channel = 'pos'` — the BASKET grain).
+- **`pos.transaction_items`** referenced by: `inv.stockout_events`
+  (`pos_transaction_item_id` — the LINE grain, t_09e8b318; NULL when the line was
+  not rung up, i.e. when `fulfilled_quantity = 0`).
 - **`online.orders`** referenced by: `online.order_items`,
   `online.order_events`, `inv.stockout_events` (`online_order_id`, when
-  `channel = 'online'`).
+  `channel = 'online'` — the BASKET grain).
+- **`online.order_items`** referenced by: `inv.stockout_events`
+  (`online_order_item_id` — the LINE grain, t_09e8b318).
 - **`ordering.store_orders`** referenced by: `ordering.store_order_items`,
   `fulfillment.orders` (`store_order_id`), `transport.load_items`
   (`store_order_id`).
@@ -206,9 +211,24 @@ by any FK or CHECK:
 | Assertion | Rule |
 |---|---|
 | `SEMA-11` | `inv.stockout_events.channel` agrees with which parent is set — `pos` ⇔ `pos_transaction_id`, `online` ⇔ `online_order_id` |
-| `SEMA-12` | a POS stockout's parent line exists at exactly `fulfilled_quantity` — the till never rang up more than it could hand over |
+| `SEMA-12` | a POS stockout's parent line exists at exactly `fulfilled_quantity` — the till never rang up more than it could hand over (**basket grain**, ambiguous when a basket holds the same product twice) |
+| `SEMA-12b` | a stockout's **LINE** parent is set exactly when the line was rung up, and names a line of exactly `fulfilled_quantity` — the falsifiable form of SEMA-12 (t_09e8b318) |
 | `SEMA-13` | `inv.sku_demand_daily` reconciles: `requested_units = fulfilled_units + lost_units` |
 | `SEMA-37` | on a closed day, `inv.sku_demand_daily.lost_units` equals the `inv.stockout_events.lost_quantity` written for that (location, product, day) — the ledger is the event feed, aggregated |
+
+**Two grains of parent, and they answer different questions (t_09e8b318).**
+`inv.stockout_events` carries a BASKET parent (`pos_transaction_id` /
+`online_order_id`) and a LINE parent (`pos_transaction_item_id` /
+`online_order_item_id`). The basket parent is set whenever a sale row was written
+for that basket, which includes the shopper who bought everything except the one
+out-of-stock product; the line parent is set only when THIS line was rung up,
+i.e. only when `fulfilled_quantity > 0`. Three shapes are therefore
+distinguishable and all three are true: a partial LINE (both parents), a partial
+BASKET (basket only — measured 83,280 POS + 22,233 online rows on CT107), and a
+true WALK-AWAY (neither). Reading the basket parent as if it were line-granular
+is what made the two dbt tests assert a shape the source could not express. The
+line columns reach an existing data dir through
+`standalone/migrations/007_stockout_line_grain.sql`.
 
 The per-line facts live in `inv.stockout_events` (one row per short line, priced
 at the price of record) and the per-store-SKU-day running total in

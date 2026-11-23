@@ -797,6 +797,38 @@ CREATE TABLE inv.stockout_events (
                           CHECK (channel IN ('pos','online')),
     pos_transaction_id UUID         REFERENCES pos.transactions(transaction_id),
     online_order_id    UUID         REFERENCES online.orders(order_id),
+    -- LINE grain parents (t_09e8b318), NULL when the line was NOT rung up.
+    --
+    -- The two parent columns above are BASKET grain and these are LINE grain,
+    -- and until this card the table only had the basket one — so a row answered
+    -- two different questions at once and the combination two dbt tests assert
+    -- could not occur. Measured on CT107: of 84,665 parented POS stockouts,
+    -- 83,280 carried `fulfilled_quantity = 0` while their basket held 1-14 other
+    -- lines. That is not an orphan and not a "we sold zero units" bug — it is a
+    -- shopper who bought everything except one out-of-stock product, and the
+    -- basket parent says so. Only the line parent can say WHICH line was lost.
+    --
+    -- The two grains answer different questions, so both are kept:
+    --   * basket parent set, line parent NULL -> a PARTIAL basket. The shopper
+    --     bought the other lines; exactly one product was short. This is the
+    --     row the missing column above made unrepresentable.
+    --   * basket parent set, line parent set  -> the line itself was short and
+    --     rung up at `fulfilled_quantity`; this FK is what ties the loss to the
+    --     exact transaction_items / order_items row that carries that quantity.
+    --   * no basket parent                   -> a true WALK-AWAY: every line was
+    --     short, so the basket is unwritable and no sale exists to point at.
+    --
+    -- NULLING the basket parent instead (the other repair on the table) would
+    -- collapse those three shapes into one and inflate
+    -- `mart_lost_sales_safety_stock.walk_away_count` from 2,288 to ~85,568 on
+    -- CT107 — a 37x overstatement of the strongest "you are under-ordering"
+    -- signal in the mart, for shoppers who demonstrably did not walk away.
+    --
+    -- Reaches an EXISTING data dir through
+    -- `standalone/migrations/007_stockout_line_grain.sql` — `schema.sql` is
+    -- applied only on a first run.
+    pos_transaction_item_id UUID     REFERENCES pos.transaction_items(item_id),
+    online_order_item_id    UUID     REFERENCES online.order_items(item_id),
     requested_quantity NUMERIC(8,3) NOT NULL CHECK (requested_quantity > 0),
     fulfilled_quantity NUMERIC(8,3) NOT NULL CHECK (fulfilled_quantity >= 0),
     lost_quantity      NUMERIC(8,3) NOT NULL CHECK (lost_quantity > 0),
@@ -816,6 +848,31 @@ CREATE TABLE inv.stockout_events (
     CONSTRAINT stockout_single_parent CHECK (
         NOT (pos_transaction_id IS NOT NULL AND online_order_id IS NOT NULL)
     ),
+    -- Same rule one grain down: the two line parents are two different sales'
+    -- lines, so both can never be set (t_09e8b318).
+    CONSTRAINT stockout_single_line_parent CHECK (
+        NOT (pos_transaction_item_id IS NOT NULL AND online_order_item_id IS NOT NULL)
+    ),
+    -- The line parent may only be set when the line it names was actually rung
+    -- up, so its own basket must be named too. This is the invariant the two
+    -- dbt tests were reaching for by assuming the basket parent was
+    -- line-granular, stated where it can actually be enforced.
+    --
+    -- One constraint per channel: SQL cannot express "belongs to THAT
+    -- transaction" in a CHECK, so `check_cross_schema_integrity`'s HARD-25b /
+    -- HARD-26b finish the job — these two only catch the case where a line
+    -- parent is named and NO basket is. The online half is not decoration:
+    -- online is the larger population of the two shapes (22,233 rows at
+    -- `fulfilled_quantity = 0` against 22,844 parented on CT107), so a POS-only
+    -- guard would leave the bigger channel's rows unconstrained.
+    CONSTRAINT stockout_line_parent_matches_basket CHECK (
+        pos_transaction_item_id IS NULL
+        OR pos_transaction_id IS NOT NULL
+    ),
+    CONSTRAINT stockout_online_line_parent_matches_basket CHECK (
+        online_order_item_id IS NULL
+        OR online_order_id IS NOT NULL
+    ),
     -- The whole point of the table: the split must reconcile to the request.
     CONSTRAINT stockout_quantities_balance CHECK (
         lost_quantity = requested_quantity - fulfilled_quantity
@@ -827,6 +884,12 @@ CREATE INDEX idx_stockout_event_dt        ON inv.stockout_events (event_dt);
 CREATE INDEX idx_stockout_product         ON inv.stockout_events (product_id, event_dt);
 CREATE INDEX idx_stockout_pos_txn         ON inv.stockout_events (pos_transaction_id);
 CREATE INDEX idx_stockout_online_order    ON inv.stockout_events (online_order_id);
+-- The line-grain join a consumer makes to find "what did this exact rung-up
+-- line lose", and the one data-lab's per-line test uses instead of the
+-- (transaction, product) key that is not unique (t_09e8b318). Partial, because
+-- a partial basket's line parent is NULL and that is the majority of rows.
+CREATE INDEX idx_stockout_pos_item         ON inv.stockout_events (pos_transaction_item_id) WHERE pos_transaction_item_id IS NOT NULL;
+CREATE INDEX idx_stockout_online_item      ON inv.stockout_events (online_order_item_id)    WHERE online_order_item_id    IS NOT NULL;
 
 -- ---------------------------------------------------------------------------
 -- Per-store-SKU daily demand ledger (t_959cd040)
