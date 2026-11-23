@@ -620,18 +620,52 @@ Credentials: `verisim` / `verisim` / db: `grocery` / port: `5499`
 
 ## Source Tables Consumed by dbt
 
-The data-lab dbt project expects these 27 source tables from the generator. If you add/rename a table here, update the matching staging model in the data-lab repo's `airflow/dbt/grocery/models/staging/` and `sources.yml`.
+The data-lab dbt project declares **41** of this generator's 46 tables as dbt
+sources, one staging model each. Do **not** hand-type the per-table list here:
+that is how this section went stale (it claimed 27 while dbt expected 41, and it
+named `fulfillment.order_items`, which has never existed — the table is
+`fulfillment.items`). The authoritative list lives in the data-lab repo and is
+guarded there:
 
-| Generator Schema | Tables | dbt Staging Model Prefix |
-|-----------------|--------|--------------------------|
-| hr | locations, employees, schedules | stg_hr_* |
-| pos | departments, products, price_history, coupons, combo_deals, loyalty_members, loyalty_point_transactions, transactions, transaction_items | stg_pos_* |
-| timeclock | events | stg_timeclock_* |
-| ordering | store_orders, store_order_items | stg_ordering_* |
-| fulfillment | orders, order_items | stg_fulfillment_* |
-| transport | trucks, loads, load_items | stg_transport_* |
-| inv | stock_levels, shrinkage_events, receipts, receipt_items, products, **suppliers, supplier_delivery_schedules, short_ship_events, supplier_credit_memos, dsd_deliveries, dsd_delivery_items** | stg_inv_* |
-| pricing | weekly_ads, ad_items | stg_pricing_* |
+- `airflow/dbt/grocery/models/sources.yml` — the `source()` declarations.
+- `airflow/dbt/grocery/models/staging/stg_*.sql` — one model per declared table.
+- `airflow/dags/grocery_ingest_api.SOURCE_RELATIONS` — the ingest registry.
+- `airflow/dbt/grocery/tools/check_project_yaml.py` — fails when the data-lab
+  `AGENTS.md` contract table, `sources.yml` and the ingest registry disagree.
+
+What belongs here is the part that contract cannot say — the tables that are
+generated but deliberately NOT loaded, and why:
+
+| Generator table(s) | Why dbt does not consume it |
+|---|---|
+| `control.generator_state`, `control.active_scenarios`, `control.scenario_schedules`, `control.generation_stats` | Generator internals (run state, scenario selection). Not a business fact, and no API route serves them; dbt must not read them. |
+| `weather.daily` | Generated but has **no API route**, so the ingest has no way to load it. If a route is added it needs the same three-part change as any new source: ingest registry entry + `sources.yml` + staging model. |
+
+Grouped by schema, as quick orientation only (the data-lab files above are the
+truth):
+
+| Schema | Tables | Staging models |
+|---|---|---|
+| hr | locations, employees, schedules | `stg_locations`, `stg_employees`, `stg_hr_schedules` |
+| pos | departments, products, price_history, coupons, combo_deals, customers, loyalty_members, loyalty_point_transactions, transactions, transaction_items, returns, return_items | `stg_pos_*` |
+| online | orders, order_items, order_events | `stg_online_*` |
+| timeclock | events | `stg_timeclock_events` |
+| ordering | store_orders, store_order_items | `stg_ordering_*` |
+| fulfillment | orders, items | `stg_fulfillment_*` |
+| transport | trucks, loads, load_items | `stg_transport_*` |
+| inv | products, stock_levels, receipts, receipt_items, shrinkage_events, stockout_events, sku_demand_daily, suppliers, supplier_delivery_schedules, short_ship_events, supplier_credit_memos, dsd_deliveries, dsd_delivery_items | `stg_inv_*` |
+| pricing | weekly_ads, ad_items | `stg_pricing_*` |
+
+**Two tables are not a plain single-column mirror**, so a `primary key`
+assumption written against the list above is wrong for them:
+`inv.sku_demand_daily` (`PRIMARY KEY (location_id, product_id, demand_date)`,
+and the generator's `ON CONFLICT ... DO UPDATE` **accumulates** into the row, so
+its totals are only correct while the day is inside the ingest reach), and
+`pos.returns` (a transaction produces at most one return — generator behaviour,
+not a DB constraint). `inv.stockout_events` IS keyed by a single `stockout_id`,
+but one of its two sale parents may be NULL by design: a walk-away (a whole
+basket the shelf could not cover) writes no sale row at all, so a parentless
+stockout row is legitimate, not an orphan.
 
 ## Architecture Decisions (ADRs)
 
