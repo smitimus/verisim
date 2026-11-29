@@ -1,9 +1,8 @@
 -- 007_stockout_line_grain.sql — a stockout names BOTH its basket and its line
 -- (t_09e8b318)
 --
--- (Numbered 007: 001/002/003/005/006 are taken and `004_generator_contract.sql`
--- of t_6bd8199e never landed. `entrypoint.sh` applies every file in name order,
--- so the numbers only have to be unique — a gap is harmless.)
+-- (Numbered 007: 001 through 006 are taken. `entrypoint.sh` applies every file
+-- in name order, so the numbers only have to be unique.)
 --
 -- WHAT THIS FIXES
 -- ---------------

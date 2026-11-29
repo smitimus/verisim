@@ -8,7 +8,7 @@ Produced by running `grocery/standalone/strip_gas_station.py` over `base/api/mai
 `@app.<verb>(...)` decorators — i.e. the surface the **image** serves, not the
 source file (which also carries every other industry's routes).
 
-**76 routes.** Paths are relative to the API root. The image's uvicorn
+**77 routes.** Paths are relative to the API root. The image's uvicorn
 listens on **8000 inside the container**; `compose.yaml` publishes that as
 `${VERISIM_API_PORT:-8010}:8000`, which is why the examples elsewhere use 8010.
 Inside a container — or under a bare `docker run` without `-p 8010:8000` — it is 8000.
@@ -32,6 +32,7 @@ Inside a container — or under a bare `docker run` without `-p 8010:8000` — i
 | Method | Path | Description |
 |--------|------|-------------|
 | POST | `/{industry}/generator/start` | reads `control.generator_state` |
+| GET | `/{industry}/generator/contract` | The source-DB retention contract, as published by the running generator. |
 | POST | `/{industry}/generator/stop` | reads `control.generator_state` |
 | POST | `/{industry}/generator/reset` | Destroy all generated data and have the generator rebuild it — the automation-over- manual-work lever this card is about. |
 | POST | `/{industry}/generator/pause` | reads `control.generator_state` |

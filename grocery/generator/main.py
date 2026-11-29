@@ -66,6 +66,7 @@ from config import load_config, reload_config
 from models import hr, pos, timeclock, ordering, fulfillment, transport, inventory
 from models import shrinkage, promotions, scheduling, returns, online
 from models import weather, customers, suppliers
+import contract
 import schema_reconcile as reconcile
 from elasticity import seed_elasticity_columns
 from scenarios.scenario_engine import get_scenario_context, get_active_scenario_names
@@ -474,7 +475,7 @@ def seed_all(conn, cfg):
     # Promotions are seeded with a window that reaches back over the backfill
     # horizon: the back-dated transactions reference them, so a window opening
     # "today" would leave every back-dated redemption outside it.
-    history_days = getattr(cfg.generator, 'backfill_lookback_days', 30)
+    history_days = contract.window_days(cfg)
     pos.seed_named_coupons(conn, departments, history_days)
     pos.seed_coupons(conn, cfg, departments, products, history_days)
     pos.seed_combo_deals(conn, cfg, departments, products, history_days)
@@ -626,9 +627,9 @@ def auto_backfill_if_fresh(conn, cfg):
     """
     Called once after seed_all(). Handles two scenarios:
 
-    1. Empty DB: configure a backfill of `generator.backfill_lookback_days` days
-       (today-N → today)
-    2. DB has data with gaps in the last N days: detect gaps, configure
+    1. Empty DB: configure a backfill over the contract window
+       (`generator.backfill_window_days` days, today - window → today)
+    2. DB has data with gaps inside that window: detect gaps, configure
        a targeted backfill to fill only the missing days, then transition to
        realtime once complete.
 
@@ -638,14 +639,22 @@ def auto_backfill_if_fresh(conn, cfg):
     that died, a data dir restored without its punches — and skipping such a day
     on the strength of its sales alone leaves a hole nothing ever revisits.
 
-    Does nothing if all 30 days are covered — just stays running (or
+    Does nothing if every day in the window is covered — just stays running (or
     transitions to realtime if not already configured).
 
-    Idempotent and safe to call on every startup.
+    The window is the retention contract's floor (t_6bd8199e): nothing older is
+    ever scanned, so a day a retention run deleted below the floor cannot be
+    re-created here. Idempotent and safe to call on every startup.
     """
     today = date.today()
-    lookback_days = getattr(cfg.generator, 'backfill_lookback_days', 30)
-    lookback = today - timedelta(days=lookback_days)
+    # The CONTRACT floor (t_6bd8199e): the oldest day a backfill may write. This
+    # used to be a plain "lookback" and the scan below started at
+    # min(transaction_dt) — a window that WIDENED with whatever history was on
+    # disk, so a retention delete of an old day made the next boot re-create it
+    # from hour 0, which is exactly why source-DB retention was unsafe. The floor
+    # is fixed by configuration now, so a delete below it is permanent.
+    lookback_days = contract.window_days(cfg)
+    lookback = contract.backfill_floor(today, lookback_days)
 
     with conn.cursor() as cur:
         cur.execute(
@@ -676,7 +685,11 @@ def auto_backfill_if_fresh(conn, cfg):
             return
 
         # Data exists — check for gaps in the last 30 days using max timestamps.
-        effective_start = min(row[0] if row[0] else today, lookback)
+        # Never older than the contract floor, and never older than the data
+        # itself (a 5-day-old database is not silently stretched to 30 days at
+        # boot): max(floor, oldest_txn).
+        oldest_txn = row[0] if row[0] else today
+        effective_start = max(lookback, min(oldest_txn, today))
         effective_end = max(today, row[1] and (today))
 
         # Get max transaction timestamp per day in the active range.
@@ -1106,7 +1119,7 @@ def run_tick(conn, cfg, state, sim_dt, locations, employees, departments,
         # promo rows against the redemptions actually on disk: windows that
         # pass a transaction outside them and a uses_count nobody maintained
         # are both source bugs data-lab asserts against.
-        history_days = getattr(cfg.generator, 'backfill_lookback_days', 30)
+        history_days = contract.window_days(cfg)
         pos.seed_coupons(conn, cfg, departments, products, history_days)
         pos.seed_combo_deals(conn, cfg, departments, products, history_days)
         pos.reconcile_promotions(conn)
@@ -1158,6 +1171,39 @@ def run_backfill(conn, cfg, state, locations, employees, departments,
     today = date.today()
     now_dt = datetime.now()
 
+    # THE CONTRACT FLOOR (t_6bd8199e). Every writer is bounded here, not only the
+    # boot gap scan, because `POST /generator/start` accepts an arbitrary
+    # `backfill_start` and a state row written by an older image can still name a
+    # day below the floor. A day below the floor has either been taken by a
+    # retention delete (and must stay gone) or is outside the history the
+    # contract promises; re-creating it would make the source and the EDW
+    # describe different ranges for the same day.
+    #
+    # The clamped range is written back to `control.generator_state` so
+    # `/stats/backfill-progress` reports the work actually being done rather than
+    # the request that was refused.
+    floor = contract.oldest_writable_day(cfg, today)
+    if start < floor or current < floor:
+        log.warning(
+            "Backfill %s → %s (resuming from %s) reaches below the contract "
+            "floor %s (generator.backfill_window_days=%d) — clamping to the "
+            "floor. The generator never writes a day older than %s; see "
+            "grocery/generator/contract.py (t_6bd8199e).",
+            start, end, current, floor, contract.window_days(cfg), floor)
+        start = contract.clamp_start(start, floor)
+        current = contract.clamp_start(current, floor)
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE control.generator_state "
+                "SET backfill_start_date = %s, backfill_current_date = %s, "
+                "    updated_at = NOW() WHERE state_id = 1",
+                (start, current))
+        conn.commit()
+        if start > end:
+            log.warning(
+                "Nothing to backfill: the whole requested range ends %s, before "
+                "the floor %s. The generator will stay in realtime.", end, floor)
+
     log.info("Starting backfill %s → %s (resuming from %s)", start, end, current)
 
     warehouse_employees = [e for e in employees if e['location_type'] == 'warehouse']
@@ -1170,6 +1216,23 @@ def run_backfill(conn, cfg, state, locations, employees, departments,
         # for slow backfills that span midnight.
         now_dt = datetime.now()
         today = date.today()
+
+        # The floor can move mid-run: config.yaml is hot-reloaded, so shrinking
+        # the window must stop the remaining days below the new floor rather than
+        # finish writing them (and `ensure_day` below would write weather rows
+        # for them too). Cheap, and it is the same rule the clamp above enforces
+        # for the range as a whole (t_6bd8199e).
+        floor = contract.oldest_writable_day(cfg, today)
+        if cur_date < floor:
+            log.warning("Skipping %s — below the contract floor %s", cur_date, floor)
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE control.generator_state SET backfill_current_date = %s, "
+                    "updated_at = NOW() WHERE state_id = 1",
+                    (cur_date + timedelta(days=1),))
+            conn.commit()
+            cur_date += timedelta(days=1)
+            continue
 
         # The day's weather, written BEFORE any of its hours (t_2ab1fb0a).
         # One upsert per day rather than one per simulated hour, and a re-run
@@ -1412,7 +1475,7 @@ def run_backfill(conn, cfg, state, locations, employees, departments,
 
             # Coupon + combo deal lifecycle (same as realtime Phase 5) —
             # a 30-day backfill must not leave deals expired at the end.
-            history_days = getattr(cfg.generator, 'backfill_lookback_days', 30)
+            history_days = contract.window_days(cfg)
             pos.seed_coupons(conn, cfg, departments, products, history_days)
             pos.seed_combo_deals(conn, cfg, departments, products, history_days)
             pos.reconcile_promotions(conn)
@@ -1505,6 +1568,22 @@ def main():
     conn = get_connection(cfg)
     psycopg2.extras.register_uuid()
 
+    # Publish the backfill-window contract before anything else, so the source
+    # DB answers "what is the oldest day this generator will write?" from the
+    # first moment the container is up — data-lab's retention job reads it, and
+    # a job that runs while the 30-day backfill is still going must not have to
+    # guess (t_6bd8199e). Best-effort: the generator's job is generating, and a
+    # contract the retention job cannot read makes that job REFUSE, which is the
+    # safe failure.
+    try:
+        published_contract = contract.publish(conn, cfg)
+    except Exception:
+        _safe_rollback(conn, "contract publish at boot")
+        log.exception("Could not publish the backfill window contract — the "
+                      "retention job will refuse to delete from this source DB "
+                      "until it can (t_6bd8199e)")
+        published_contract = None
+
     locations, employees, departments, products, trucks, vendors = seed_all(conn, cfg)
 
     # Auto-start a backfill of `generator.backfill_lookback_days` days on a fresh
@@ -1533,6 +1612,12 @@ def main():
         try:
             cfg = reload_config(cfg)
             state = read_state(conn)
+
+            # The contract's floor moves at midnight and the window can change on
+            # a hot reload, so republish whenever the computed values differ from
+            # what is on disk. Once a day in steady state (t_6bd8199e).
+            if contract.contract_values(cfg) != published_contract:
+                published_contract = contract.publish(conn, cfg)
 
             if state['mode'] == 'stopped' or not state['is_running']:
                 time.sleep(state['tick_interval_seconds'])

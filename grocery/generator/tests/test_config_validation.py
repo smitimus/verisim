@@ -223,34 +223,53 @@ def test_known_unused_key_still_applies_its_valid_siblings(tmp_path):
 # aliases — a renamed knob must not wedge a config volume (t_59aff4a9)
 # ---------------------------------------------------------------------------
 
-# The exact document shape a t_6bd8199e image wrote into test/107's /config
-# volume. Rolling a merged image onto that slot raised ConfigValidationError
-# and crash-looped the generator while the container read healthy.
-BRANCH_VOLUME_YAML = """\
+# The exact document shape a pre-t_6bd8199e image wrote into test/107's /config
+# volume: the OLD key name, still on disk long after the branch that renamed it
+# merged. Rolling a merged image onto that slot raised ConfigValidationError and
+# crash-looped the generator while the container read healthy (t_59aff4a9). The
+# rename is real now, so the old spelling is the deprecated alias and the new one
+# is canonical — both directions have to boot on one number.
+LEGACY_VOLUME_YAML = """\
 generator:
   tick_interval_seconds: 30
   simulation_minutes_per_tick: 15
-  backfill_window_days: 30
+  backfill_lookback_days: 30
 locations:
   store_count: 3
   warehouse_count: 1
 """
 
+# The same volume as a branch image wrote it, and as this tree now ships it.
+CANONICAL_VOLUME_YAML = LEGACY_VOLUME_YAML.replace('backfill_lookback_days',
+                                                   'backfill_window_days')
 
-def test_branch_volume_copy_now_boots(tmp_path):
-    """The card's reproduction, as a test: a volume written by the unmerged
-    retention branch must load on the merged tree."""
-    cfg = _load(tmp_path, BRANCH_VOLUME_YAML)
 
-    assert cfg.generator.backfill_lookback_days == 30
+def test_a_legacy_volume_copy_boots(tmp_path):
+    """A volume written before the rename must load on the merged tree."""
+    cfg = _load(tmp_path, LEGACY_VOLUME_YAML)
+
+    assert cfg.generator.backfill_window_days == 30
+    assert cfg.generator.backfill_lookback_days == 30   # old attribute still reads
     assert cfg.locations.store_count == 3
+
+
+def test_the_canonical_spelling_is_not_a_deprecation(tmp_path):
+    """The shipped spelling is the one nobody should have to apologise for."""
+    cfg = gc.Config()
+    warnings = validate_and_apply(
+        cfg, {'generator': {'backfill_window_days': 30}}, gc.SCHEMA,
+        unused=gc.KNOWN_UNUSED, aliases=gc.ALIASES)
+
+    assert warnings == []
+    assert cfg.generator.backfill_window_days == 30
 
 
 def test_alias_applies_its_value_to_the_canonical_field(tmp_path):
     """Not just 'accepted' — the number has to land on the knob the generator
     reads, or the alias is the silent no-op this module exists to prevent."""
-    cfg = _load(tmp_path, 'generator:\n  backfill_window_days: 7\n')
+    cfg = _load(tmp_path, 'generator:\n  backfill_lookback_days: 7\n')
 
+    assert cfg.generator.backfill_window_days == 7
     assert cfg.generator.backfill_lookback_days == 7
 
 
@@ -259,12 +278,12 @@ def test_alias_reports_itself_as_deprecated(tmp_path):
     the canonical key the operator should write."""
     cfg = gc.Config()
     warnings = validate_and_apply(
-        cfg, {'generator': {'backfill_window_days': 30}}, gc.SCHEMA,
+        cfg, {'generator': {'backfill_lookback_days': 30}}, gc.SCHEMA,
         unused=gc.KNOWN_UNUSED, aliases=gc.ALIASES)
 
     assert len(warnings) == 1
-    assert 'generator.backfill_window_days' in warnings[0]
     assert 'generator.backfill_lookback_days' in warnings[0]
+    assert 'generator.backfill_window_days' in warnings[0]
     assert 'deprecated' in warnings[0]
 
 
@@ -278,7 +297,7 @@ def test_canonical_key_wins_over_the_alias_in_either_order():
             cfg, {'generator': text}, gc.SCHEMA,
             unused=gc.KNOWN_UNUSED, aliases=gc.ALIASES)
 
-        assert cfg.generator.backfill_lookback_days == 5, text
+        assert cfg.generator.backfill_window_days == 9, text
         assert any('ignored' in w for w in warnings), warnings
 
 
@@ -286,9 +305,9 @@ def test_alias_is_type_checked_like_its_canonical_rule(tmp_path):
     """An alias is not a free pass: the canonical rule's coercion still applies,
     and the message names the key the operator actually wrote."""
     with pytest.raises(ConfigValidationError) as exc:
-        _load(tmp_path, 'generator:\n  backfill_window_days: thirty\n')
+        _load(tmp_path, 'generator:\n  backfill_lookback_days: thirty\n')
 
-    assert 'generator.backfill_window_days' in str(exc.value)
+    assert 'generator.backfill_lookback_days' in str(exc.value)
     assert 'integer' in str(exc.value)
 
 
@@ -340,7 +359,7 @@ def test_check_config_file_accepts_the_shipped_config():
     assert 'keys accepted' in report
     # The effective values are the point of a gate: they are the answer to
     # "which config did this container just start on?"
-    assert 'backfill_lookback_days=30' in report
+    assert 'backfill_window_days=30' in report
 
 
 def test_check_config_file_rejects_what_load_config_rejects(tmp_path):
@@ -357,23 +376,23 @@ def test_check_config_file_rejects_what_load_config_rejects(tmp_path):
     assert report.strip() == str(exc.value).strip()
 
 
-def test_check_config_file_boots_the_branch_volume_and_says_why(tmp_path):
-    """The whole card in one assertion: the poisoned volume is accepted, and the
-    gate's report tells the operator the key is a deprecated spelling."""
-    path = _write(tmp_path, BRANCH_VOLUME_YAML)
+def test_check_config_file_boots_a_legacy_volume_and_says_why(tmp_path):
+    """The whole card in one assertion: a volume written before the rename is
+    accepted, and the gate's report tells the operator the key is deprecated."""
+    path = _write(tmp_path, LEGACY_VOLUME_YAML)
 
     ok, report = gc.check_config_file(path)
 
     assert ok, report
     assert 'backfill_window_days' in report
     assert 'deprecated' in report
-    assert 'backfill_lookback_days=30' in report
+    assert 'backfill_window_days=30' in report
 
 
 def test_check_config_file_defaults_to_the_volume_copy(tmp_path, monkeypatch):
     """The gate must inspect /config/config.yaml (the file that RUNS), not
     /app/config.yaml — misreading the image copy is the bug that hid this."""
-    path = _write(tmp_path, BRANCH_VOLUME_YAML)
+    path = _write(tmp_path, CANONICAL_VOLUME_YAML)
     monkeypatch.setenv('CONF_PATH', path)
 
     ok, report = gc.check_config_file()
@@ -387,7 +406,7 @@ def test_a_deprecated_key_is_logged_once_not_every_tick(tmp_path, caplog):
     property of the document must not bury itself: once per process in the log,
     but still returned on every call so the boot gate can report the file it is
     looking at right now."""
-    path = _write(tmp_path, BRANCH_VOLUME_YAML)
+    path = _write(tmp_path, LEGACY_VOLUME_YAML)
     cfg = gc.Config(conf_path=path)
     import logging
     gc._logged_warnings.clear()      # the dedupe is per PROCESS
@@ -415,7 +434,7 @@ def test_check_config_cli_exits_zero_on_a_good_file(tmp_path):
     """The command the entrypoint actually calls, end to end."""
     import subprocess
     gen_dir, product_dir = _generator_dir()
-    path = _write(tmp_path, BRANCH_VOLUME_YAML)
+    path = _write(tmp_path, LEGACY_VOLUME_YAML)
 
     proc = subprocess.run([sys.executable, os.path.join(gen_dir, 'main.py'),
                            '--check-config'], cwd=gen_dir, env=_cli_env(path),

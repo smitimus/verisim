@@ -44,7 +44,7 @@ PAYMENT_WEIGHTS = [0.12, 0.38, 0.28, 0.08, 0.10, 0.04]
 TIERS = ['bronze', 'silver', 'gold', 'platinum']
 
 # Fallback horizon for promotion validity windows when the caller does not
-# pass one in. Keep in sync with GeneratorConfig.backfill_lookback_days.
+# pass one in. Keep in sync with GeneratorConfig.backfill_window_days.
 DEFAULT_PROMO_HISTORY_DAYS = 30
 
 

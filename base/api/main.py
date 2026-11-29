@@ -567,6 +567,57 @@ VALID_SCENARIOS = {
 STATE_COLUMN_SCENARIO_INDUSTRIES = {"gas-station"}
 
 
+# ---------------------------------------------------------------------------
+# Shared: the backfill window contract (t_6bd8199e)
+# ---------------------------------------------------------------------------
+# The generator publishes the oldest day it will write into
+# `control.generator_contract` (see grocery/generator/contract.py). The API is a
+# separate process from the generator, and it is the process that accepts an
+# arbitrary `backfill_start`, so it has to honour the same floor: clearing a range
+# below the floor and then failing to regenerate it would delete history the
+# generator is contractually not allowed to re-create, and reaching past the floor
+# would silently undo a retention delete on the source DB.
+DEFAULT_BACKFILL_WINDOW_DAYS = 30
+_CONTRACT_MIN_RETENTION = "min_source_retention_days"
+_CONTRACT_WINDOW = "backfill_window_days"
+
+
+def _backfill_contract(industry: str) -> Dict[str, str]:
+    """The published contract for `industry`, or {} when it has none.
+
+    A missing table is the normal state on an install that predates the contract
+    (or a different industry), so it is not an error: the caller falls back to
+    the default window. The pool slot is rolled back on failure because a failed
+    statement leaves the connection aborted for the next caller that gets it.
+    """
+    pool = pool_for(industry)
+    conn = pool.getconn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT contract_key, contract_value FROM control.generator_contract")
+            return {row[0]: row[1] for row in cur.fetchall()}
+    except Exception:
+        conn.rollback()
+        return {}
+    finally:
+        pool.putconn(conn)
+
+
+def _backfill_floor(industry: str, today: date) -> Optional[date]:
+    """The oldest day this generator may write, or None when unbounded."""
+    contract = _backfill_contract(industry)
+    if not contract:
+        return None
+    try:
+        window = int(contract.get(_CONTRACT_WINDOW, DEFAULT_BACKFILL_WINDOW_DAYS))
+    except ValueError:
+        window = DEFAULT_BACKFILL_WINDOW_DAYS
+    if window < 1:
+        window = DEFAULT_BACKFILL_WINDOW_DAYS
+    return today - timedelta(days=window)
+
+
 def _clear_support_range(start_ts, end_ts) -> None:
     """Force-backfill clear for the support industry (children before parents)."""
     pool = pool_for("support")
@@ -963,11 +1014,27 @@ def generator_start(industry: str, req: GeneratorStartRequest):
         raise HTTPException(400, "mode must be 'realtime' or 'backfill'")
 
     if req.mode == "backfill":
-        # Default: 30-day backfill ending today when no range is specified
+        # Default: a backfill over the generator's own window, ending today.
+        floor = _backfill_floor(industry, date.today())
         if not req.backfill_start:
-            req.backfill_start = date.today() - timedelta(days=30)
+            req.backfill_start = floor or (date.today() - timedelta(days=DEFAULT_BACKFILL_WINDOW_DAYS))
         if not req.backfill_end:
             req.backfill_end = date.today()
+
+        # THE CONTRACT FLOOR (t_6bd8199e). Refusing or clamping here rather than
+        # letting the generator clamp later matters for `force`: the clear below
+        # deletes rows, and the generator is contractually not allowed to
+        # re-create a day below the floor — so a forced range must not include
+        # one. Clamped rather than 400: a caller asking for "the last 90 days"
+        # gets the 30 it can have, and `control.generator_state` comes back with
+        # the range actually applied.
+        if floor and req.backfill_start < floor:
+            log.warning(
+                "%s: backfill_start %s is below the backfill-window floor %s — "
+                "clamping. The generator never writes a day older than %s "
+                "(t_6bd8199e).",
+                industry, req.backfill_start, floor, floor)
+            req.backfill_start = floor
 
         # force=True: clear all existing data in the requested range so every
         # day is regenerated from scratch rather than skipped.
@@ -982,6 +1049,53 @@ def generator_start(industry: str, req: GeneratorStartRequest):
         WHERE state_id = 1
     """, (req.mode, req.backfill_start, req.backfill_end, req.backfill_start), industry)
     return query("SELECT * FROM control.generator_state WHERE state_id = 1", None, industry)[0]
+
+
+@app.get("/{industry}/generator/contract", tags=["Generator Control"])
+def generator_contract(industry: str):
+    """The source-DB retention contract, as published by the running generator.
+
+    `backfill_window_days` is the oldest day a backfill will create, and
+    `min_source_retention_days` (= window + 1) is the smallest delete-by-date
+    window that cannot touch a day this generator may still write. Same values as
+    `control.generator_contract` in the DB (t_6bd8199e), served here so a caller
+    that already speaks HTTP to this API does not need a second credential.
+
+    `published: false` means the generator has not written the table yet —
+    typically a container still seeding. The defaults returned are the values the
+    generator would start with, not a promise.
+    """
+    pool_for(industry)
+    contract = _backfill_contract(industry)
+    if not contract:
+        window = DEFAULT_BACKFILL_WINDOW_DAYS
+        return {
+            "industry": industry,
+            "published": False,
+            "backfill_window_days": window,
+            "backfill_floor_date": (date.today() - timedelta(days=window)).isoformat(),
+            "min_source_retention_days": window + 1,
+            "contract": {},
+            "note": ("control.generator_contract is absent or empty — the "
+                     "generator has not published the contract yet "
+                     "(t_6bd8199e)"),
+        }
+    try:
+        window = int(contract.get(_CONTRACT_WINDOW, DEFAULT_BACKFILL_WINDOW_DAYS))
+    except ValueError:
+        window = DEFAULT_BACKFILL_WINDOW_DAYS
+    try:
+        minimum = int(contract[_CONTRACT_MIN_RETENTION])
+    except (KeyError, ValueError):
+        minimum = window + 1
+    return {
+        "industry": industry,
+        "published": True,
+        "backfill_window_days": window,
+        "backfill_floor_date": contract.get("backfill_floor_date"),
+        "min_source_retention_days": minimum,
+        "contract": contract,
+    }
 
 
 @app.post("/{industry}/generator/stop", tags=["Generator Control"])

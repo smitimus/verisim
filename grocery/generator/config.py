@@ -189,20 +189,39 @@ class InventoryConfig:
 class GeneratorConfig:
     tick_interval_seconds: int = 30
     simulation_minutes_per_tick: int = 15
-    # How far back a fresh database is backfilled. Also the horizon promotion
-    # validity windows are back-dated to, so a promo seeded at the end of the
-    # horizon covers every transaction that can reference it.
+    # The OLDEST day the generator will ever write, in days before today, and the
+    # single knob of the source-DB retention contract (t_6bd8199e). Also the
+    # horizon a fresh database is backfilled over, and the horizon promotion
+    # validity windows are back-dated to, so a promo seeded at the end of it
+    # covers every transaction that can reference it.
     #
-    # ONE NUMBER, TWO SPELLINGS. The unmerged t_6bd8199e retention branch renamed
-    # this knob to `backfill_window_days` (the floor a backfill may not write
-    # below) and kept `backfill_lookback_days` as its legacy alias. That branch
-    # is not on main, but the IMAGES built from it wrote the new spelling into
-    # each slot's /config volume — a volume outlives the image that wrote it, so
-    # a merged image then refused to boot on it (t_59aff4a9). ALIASES below is
-    # the other direction of the same courtesy: main's name stays canonical and
-    # the branch's spelling is accepted. If t_6bd8199e ever merges, flip the two
-    # names and keep the alias — a slot must never be wedged by a rename.
-    backfill_lookback_days: int = 30
+    # It used to be called `backfill_lookback_days`, and it was advisory: nothing
+    # enforced it, so an explicit backfill request or a gap scan that reached back
+    # to `min(transaction_dt)` could create any day at all. That made delete-by-
+    # date retention on the source DB pointless (the next backfill re-created
+    # what a delete removed). It is now enforced at every writer and PUBLISHED in
+    # `control.generator_contract` — see grocery/generator/contract.py.
+    #
+    # Override without editing YAML: VERISIM_BACKFILL_WINDOW_DAYS (wins over
+    # config.yaml). The retention window on the source DB must be strictly
+    # greater than this — data-lab reads `min_source_retention_days` (= this + 1)
+    # from that table.
+    #
+    # ONE NUMBER, TWO SPELLINGS: the old name is still accepted as a YAML key
+    # (ALIASES below, deprecated) and as an attribute (the property under this
+    # comment), because a /config volume written by a pre-merge image carries it
+    # and must keep booting (t_59aff4a9).
+    backfill_window_days: int = 30
+
+    @property
+    def backfill_lookback_days(self) -> int:
+        """The pre-t_6bd8199e spelling of the field above — read, never written.
+
+        Nothing in the tree assigns it (config.yaml's old key is an ALIAS, which
+        lands on `backfill_window_days`), but an external reader or a dashboard
+        widget that used the old attribute keeps working.
+        """
+        return self.backfill_window_days
 
 
 @dataclass
@@ -506,7 +525,11 @@ SCHEMA = (
     # generator
     (('generator', 'tick_interval_seconds'), ('generator', 'tick_interval_seconds')),
     (('generator', 'simulation_minutes_per_tick'), ('generator', 'simulation_minutes_per_tick')),
-    (('generator', 'backfill_lookback_days'), ('generator', 'backfill_lookback_days')),
+    # `backfill_lookback_days`, the spelling every config.yaml shipped before
+    # t_6bd8199e carries, is an ALIAS of this rule (see ALIASES below): a legacy
+    # volume keeps booting and lands on the same field. The environment override
+    # wins over both (see _apply_env_overrides).
+    (('generator', 'backfill_window_days'), ('generator', 'backfill_window_days')),
     # locations
     (('locations', 'store_count'), ('locations', 'store_count')),
     (('locations', 'warehouse_count'), ('locations', 'warehouse_count')),
@@ -677,19 +700,20 @@ KNOWN_UNUSED = {
 # renamed knob is not a local edit: it is a persistent wedge. The t_6bd8199e
 # retention branch renamed `generator.backfill_lookback_days` to
 # `generator.backfill_window_days` and shipped images that wrote the new spelling
-# into test/107's volume; rolling d7f9942 (which knows only the old name) onto
+# into test/107's volume; rolling d7f9942 (which knew only the old name) onto
 # that slot crash-looped the generator on the first boot, and the container read
 # healthy because nothing asks the generator anything (t_59aff4a9).
 #
-# The fix is NOT to adopt the branch's name — the branch is unmerged, and main is
-# where the retention contract will land. It is to accept both, one rule, one
-# value: an alias is applied only when its canonical key is absent, and it always
-# warns so the volume can be cleaned up on a schedule of its own.
+# The branch has since MERGED, so the rename is real and this table runs the
+# other way: `backfill_window_days` is canonical, and the pre-merge spelling is
+# the deprecated alias. Volumes written by either generation of image boot, one
+# rule, one value: an alias is applied only when its canonical key is absent, and
+# it always warns so the volume can be cleaned up on a schedule of its own.
 ALIASES = {
-    ('generator', 'backfill_window_days'): (
-        ('generator', 'backfill_lookback_days'),
-        'the unmerged t_6bd8199e retention branch renamed the knob, and its '
-        'images wrote that spelling into /config; it is the same number'),
+    ('generator', 'backfill_lookback_days'): (
+        ('generator', 'backfill_window_days'),
+        'the pre-t_6bd8199e name for the same number; /config volumes written '
+        'by images that predate the retention contract carry it'),
 }
 
 # Warnings already written to the log by this process — see _apply_yaml. A
@@ -705,6 +729,41 @@ def _load_yaml(path: str) -> dict:
         return {}
 
 
+def _apply_env_overrides(cfg: 'Config') -> None:
+    """Environment overrides that are not DB connection details.
+
+    Only one so far: ``VERISIM_BACKFILL_WINDOW_DAYS``, the source-DB retention
+    contract's knob (t_6bd8199e). It wins over config.yaml because the two halves
+    of the contract are set by different people — a slot with a container-level
+    override must not have that override silently outvoted by a mounted file.
+    The effective value is published in ``control.generator_contract`` on every
+    change, so "what is it actually running with" is always answerable from the
+    DB rather than from the compose file.
+
+    A value that is not a positive integer is IGNORED with a warning: refusing to
+    boot would turn a typo into an outage, and accepting it would widen or
+    collapse the window without anyone noticing.
+    """
+    raw = os.environ.get('VERISIM_BACKFILL_WINDOW_DAYS')
+    if raw is None or raw.strip() == '':
+        return
+    try:
+        value = int(raw)
+    except ValueError:
+        log.warning("VERISIM_BACKFILL_WINDOW_DAYS=%r is not an integer — ignoring "
+                    "it, the config.yaml value stays in force", raw)
+        return
+    if value < 1:
+        log.warning("VERISIM_BACKFILL_WINDOW_DAYS=%r is not a window — ignoring "
+                    "it, the config.yaml value stays in force", raw)
+        return
+    if value != cfg.generator.backfill_window_days:
+        log.info("VERISIM_BACKFILL_WINDOW_DAYS=%d overrides "
+                 "config.yaml's generator.backfill_window_days=%d",
+                 value, cfg.generator.backfill_window_days)
+    cfg.generator.backfill_window_days = value
+
+
 def load_config() -> 'Config':
     conf_path = os.environ.get('CONF_PATH', '/config/config.yaml')
     cfg = Config(
@@ -716,6 +775,7 @@ def load_config() -> 'Config':
         conf_path=conf_path,
     )
     _apply_yaml(cfg, _load_yaml(conf_path))
+    _apply_env_overrides(cfg)
     return cfg
 
 
@@ -754,7 +814,7 @@ def check_config_file(path=None) -> tuple:
         lines.append(f'{path}: {len(_flatten_keys(data))} keys accepted.')
     lines.append(
         f'  effective: tick_interval_seconds={cfg.generator.tick_interval_seconds}, '
-        f'backfill_lookback_days={cfg.generator.backfill_lookback_days}, '
+        f'backfill_window_days={cfg.generator.backfill_window_days}, '
         f'store_count={cfg.locations.store_count}')
     for warning in warnings:
         lines.append(f'  warning: {warning}')
@@ -786,6 +846,7 @@ def reload_config(cfg: 'Config') -> 'Config':
         db_name=cfg.db_name, conf_path=cfg.conf_path,
     )
     _apply_yaml(new_cfg, _load_yaml(cfg.conf_path))
+    _apply_env_overrides(new_cfg)
     return new_cfg
 
 
@@ -862,8 +923,11 @@ def _apply_yaml(cfg: 'Config', data: dict, warnings=None) -> list:
         cfg.generator.tick_interval_seconds = int(gen['tick_interval_seconds'])
     if 'simulation_minutes_per_tick' in gen:
         cfg.generator.simulation_minutes_per_tick = int(gen['simulation_minutes_per_tick'])
-    if 'backfill_lookback_days' in gen:
-        cfg.generator.backfill_lookback_days = int(gen['backfill_lookback_days'])
+    # `generator.backfill_window_days` and its deprecated alias
+    # `backfill_lookback_days` are both applied by validate_and_apply through
+    # SCHEMA + ALIASES. Do not set them here as well: a second writer would
+    # bypass the "canonical key wins, alias is ignored" rule and could resurrect
+    # the old spelling's value over the new one (t_59aff4a9).
 
     loc = data.get('locations', {})
     if 'store_count' in loc:

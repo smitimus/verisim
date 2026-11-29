@@ -35,16 +35,26 @@ generator:
                                    # that clock and this value must not size the
                                    # volume: doing so ran every realtime day at 30x
                                    # the configured pos_transactions_per_day.
-  backfill_lookback_days: 30       # history a fresh DB is backfilled over; also
-                                   # the horizon promo validity windows start at
-                                   # ONE NUMBER, TWO SPELLINGS. An unmerged
-                                   # retention branch (t_6bd8199e) renamed this
-                                   # knob to `backfill_window_days` and its images
-                                   # wrote that spelling into slot volumes, so the
-                                   # old name would refuse to boot on them
-                                   # (t_59aff4a9). Both are accepted and mean the
-                                   # same thing; if both appear in one file this
-                                   # one wins. Prefer this spelling.
+  # THE RETENTION CONTRACT KNOB (t_6bd8199e). The oldest day the generator will
+  # ever write: a backfill creates and completes days back to today - this, and
+  # nothing older — not an explicit API request, not the boot gap scan. Also the
+  # horizon a fresh DB is backfilled over and the horizon promo validity windows
+  # start at, so it is one number, not three.
+  #
+  # It is published to the source DB as control.generator_contract — key/value
+  # rows (contract_key, contract_value): backfill_window_days,
+  # backfill_floor_date, min_source_retention_days — and data-lab's
+  # apply_retention.py reads those rows and refuses --apply --target source below
+  # min_source_retention_days (= this + 1): the delete cutoff is an instant and
+  # this floor is midnight, so equal windows delete the morning of the floor day.
+  #
+  # Override without editing this file: VERISIM_BACKFILL_WINDOW_DAYS (wins).
+  #
+  # ONE NUMBER, TWO SPELLINGS. A /config volume outlives the image that wrote it,
+  # and pre-merge images wrote the old name `backfill_lookback_days` into theirs.
+  # That spelling is still accepted as a deprecated alias (ALIASES in config.py)
+  # and means exactly this number; this spelling wins if a file carries both.
+  backfill_window_days: 30
 
 locations:
   store_count: 3                   # number of store locations

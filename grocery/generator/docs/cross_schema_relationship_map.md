@@ -372,7 +372,7 @@ Enforced at the source in `models/pos.py`:
   opens later — 24k coupon / 7k deal items on the dev EDW, verisim
   t_01b4fe4f);
 * seeding (`seed_named_coupons` / `seed_coupons` / `seed_combo_deals`) back-dates
-  `valid_from` over `generator.backfill_lookback_days`, so a promo created at
+  `valid_from` over `generator.backfill_window_days`, so a promo created at
   the end of the horizon covers the history that references it;
 * `reconcile_promotions()` (startup, each backfill day-end, end of backfill, and
   each simulated midnight) widens any window that still does not cover recorded

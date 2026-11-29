@@ -505,6 +505,27 @@ CREATE TABLE control.generator_state (
     updated_at              TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );
 
+-- The retention contract (t_6bd8199e). A machine-readable statement of the one
+-- number that orders this generator against delete-by-date retention on the
+-- source DB: `backfill_window_days` is the oldest day a backfill will create, so
+-- a retention window must be STRICTLY greater than it (`min_source_retention_days`
+-- = window + 1: the delete cutoff is an instant and the floor is midnight, so an
+-- equal window deletes the morning of the floor day the generator may still
+-- write). data-lab's `airflow/dags/tools/apply_retention.py --target source`
+-- reads this table and refuses a smaller window; see
+-- grocery/generator/contract.py and grocery/generator/docs/retention_contract.md.
+--
+-- NOTHING is inserted here by schema.sql: the running generator upserts its
+-- effective values on boot and whenever they change (the floor moves at
+-- midnight), so these rows always describe the process actually writing this
+-- database rather than what a checkout defaults to.
+CREATE TABLE control.generator_contract (
+    contract_key   TEXT        PRIMARY KEY,
+    contract_value TEXT        NOT NULL,
+    detail         TEXT,
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE control.generation_stats (
     stat_id                         BIGSERIAL    PRIMARY KEY,
     recorded_at                     TIMESTAMPTZ  NOT NULL DEFAULT NOW(),

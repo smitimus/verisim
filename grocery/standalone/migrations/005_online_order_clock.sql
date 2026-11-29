@@ -1,10 +1,10 @@
 -- 005_online_order_clock.sql — an online order cannot be completed before it was
 -- placed (t_c9ea180f)
 --
--- (Numbered 005, not 004: `004_generator_contract.sql` is in flight from the
--- backfill-window card, t_6bd8199e. The entrypoint applies every file in name
--- order, so the two are independent — but two `004_` files is a trap for the
--- next person who reads the directory.)
+-- (Numbered 005 because 004 is `004_generator_contract.sql` (t_6bd8199e): the
+-- two cards developed in parallel and took the numbers they had. The entrypoint
+-- applies every file in name order, so the two are independent — but two `004_`
+-- files would be a trap for the next person who reads the directory.)
 --
 -- WHAT THIS FIXES
 -- ---------------

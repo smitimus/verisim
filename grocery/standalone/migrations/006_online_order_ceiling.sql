@@ -1,10 +1,9 @@
 -- 006_online_order_ceiling.sql — an online order's completion lands inside its
 -- own lifecycle window (t_e1278564)
 --
--- (Numbered 006: `004_generator_contract.sql` is in flight from the
--- backfill-window card, t_6bd8199e, and `005_online_order_clock.sql` is
--- t_c9ea180f's. `entrypoint.sh` applies every file in name order, so the numbers
--- only have to be unique.)
+-- (Numbered 006: `004_generator_contract.sql` is t_6bd8199e's and
+-- `005_online_order_clock.sql` is t_c9ea180f's. `entrypoint.sh` applies every
+-- file in name order, so the numbers only have to be unique.)
 --
 -- WHAT THIS FIXES
 -- ---------------
