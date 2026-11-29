@@ -1,7 +1,8 @@
 # Verisim Customer Support — self-contained dev stack
 # Services: postgres, api (support-only routes), ui, generator
 # Env comes from verisim/.env (VERISIM_* vars shared with the grocery stack;
-# support-specific ports default to 5501/8012/8502 to avoid grocery clashes).
+# support-specific ports default to 5501/8012/8503 to avoid clashes with the
+# grocery (8501) and gas-station (8502) dev UIs.
 
 services:
 
@@ -74,15 +75,16 @@ services:
       API_BASE_URL: http://verisim-support-dev-api:8000
       TZ: ${TZ:-America/New_York}
     ports:
-      - "${VERISIM_SUPPORT_UI_PORT:-8502}:8501"
+      - "${VERISIM_SUPPORT_UI_PORT:-8503}:8501"
     depends_on:
       - verisim-support-dev-api
     healthcheck:
       # Streamlit's own liveness endpoint (t_a8613aed). /_stcore/health answers
-      # `ok` on 8501 once the server accepts connections, which is the same port
-      # the container publishes — unlike the api's 8012-vs-8000 split. It is
-      # deliberately silent about the API behind it: that is the api service's
-      # probe, and a ui that serves while its backend is down is still serving.
+      # `ok` on 8501 once the server accepts connections; 8503 is only the host
+      # publish, so the probe asks the container's own port — the api has the
+      # same split (8012 on the host maps to 8000 inside). It is deliberately
+      # silent about the API behind it: that is the api service's probe, and a
+      # ui that serves while its backend is down is still serving.
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health', timeout=5)"]
       interval: 30s
       timeout: 10s

@@ -51,7 +51,7 @@ case "$INDUSTRY" in
     UI_PORT_VAR=VERISIM_SUPPORT_UI_PORT
     POSTGRES_PORT_DEFAULT=5501
     API_PORT_DEFAULT=8012
-    UI_PORT_DEFAULT=8502
+    UI_PORT_DEFAULT=8503
     RELEASE_STACK=""   # no Docker Hub release stack yet for support
     ;;
   *)

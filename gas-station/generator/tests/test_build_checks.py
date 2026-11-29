@@ -535,7 +535,7 @@ def test_support_standalone_stack_runs_the_local_image_without_a_probe():
     assert service["ports"] == [
         "${VERISIM_SUPPORT_POSTGRES_PORT:-5501}:5432",
         "${VERISIM_SUPPORT_API_PORT:-8012}:8000",
-        "${VERISIM_SUPPORT_UI_PORT:-8502}:8501",
+        "${VERISIM_SUPPORT_UI_PORT:-8503}:8501",
     ], service["ports"]
 
 
@@ -933,3 +933,99 @@ def test_publish_tag_gate_catches_a_pyproject_drift(tmp_path):
     pyproject.write_text(drifted)
 
     assert check.main(tree) != 0, "a VERSION/pyproject drift must fail the gate"
+
+
+# ── the dev UI host port default (t_09b6db23) ──────────────────────────────
+
+def _switch_support_ui_default(script: str, port: str) -> str:
+    """Rewrite support's `UI_PORT_DEFAULT` in a copy of switch.sh.
+
+    Only the support branch may change: `UI_PORT_DEFAULT=8502` also appears in
+    the gas-station branch, and a global replace would plant a second defect
+    (gas-station's default) into a test about support's.
+    """
+    start = script.index("\n  support)\n")
+    end = script.index("\n    ;;\n", start)
+    branch = script[start:end]
+    patched = branch.replace("UI_PORT_DEFAULT=8503", f"UI_PORT_DEFAULT={port}", 1)
+    assert patched != branch, "the support branch must name its UI default"
+    return script[:start] + patched + script[end:]
+
+
+def _replant_support_ui_8502(tree: pathlib.Path) -> None:
+    """Put the pre-fix 8502 default back in every copy support owns."""
+    for name in ("compose.yaml", "compose.test.yaml"):
+        path = tree / "support" / name
+        text = path.read_text().replace(
+            "${VERISIM_SUPPORT_UI_PORT:-8503}", "${VERISIM_SUPPORT_UI_PORT:-8502}")
+        assert "${VERISIM_SUPPORT_UI_PORT:-8502}" in text, (
+            f"{name} must carry support's UI default for the plant to land")
+        path.write_text(text)
+
+    switch = tree / "switch.sh"
+    switch.write_text(_switch_support_ui_default(switch.read_text(), "8502"))
+
+
+def test_dev_ui_host_ports_are_distinct_and_agree_with_switch_sh():
+    """Every industry writes its dev UI port three times; all three must agree.
+
+    support defaulted its dev UI to 8502 — the port gas-station's dev UI already
+    publishes — so `./switch.sh dev gas-station` then `./switch.sh dev support`
+    died with `Bind for 0.0.0.0:8502 failed`, which reads like a broken stack.
+    The defect was a default nobody compared, so this gate compares them:
+    grocery 8501, gas-station 8502, support 8503.
+    """
+    check = _load("check_dev_ports")
+    assert check.main(REPO) == 0, "the dev ui port gate failed on a clean checkout"
+
+
+def test_dev_ui_port_gate_names_the_industry_order():
+    """The clean run must report the three measured defaults, not just `OK`."""
+    check = _load("check_dev_ports")
+    assert check.main(REPO) == 0
+    _, defaults = check.check(REPO)
+    assert defaults == {"grocery": 8501, "gas-station": 8502, "support": 8503}, (
+        defaults)
+
+
+def test_dev_ui_port_gate_catches_the_replanted_8502(tmp_path, capsys):
+    """RED: re-plant support's 8502 and the distinctness check must fail.
+
+    That is the exact pre-fix state: all three copies of support's default say
+    8502, so the per-industry agreement rules pass and only the cross-industry
+    comparison can catch it.
+    """
+    check = _load("check_dev_ports")
+    tree = _mini_tree(tmp_path, "repo_support_ui_8502")
+    assert check.main(tree) == 0, "the unmutated copy must pass"
+    capsys.readouterr()                      # drop the clean run's output
+
+    _replant_support_ui_8502(tree)
+
+    assert check.main(tree) == 1, (
+        "support and gas-station both claiming 8502 must fail the gate — that is "
+        "the collision this card exists for")
+    out = capsys.readouterr().out
+    assert "dev ui host port 8502 is claimed by gas-station and support" in out, out
+    assert "Bind for 0.0.0.0:8502 failed" in out, out
+
+
+def test_dev_ui_port_gate_catches_switch_sh_drift(tmp_path, capsys):
+    """RED: switch.sh's copy of the default must match the compose files.
+
+    The script prints a URL from UI_PORT_DEFAULT and exports it into compose, so
+    a stale value is either a URL nobody serves or an override the stack honours
+    under a name the port checker never sees.
+    """
+    check = _load("check_dev_ports")
+    tree = _mini_tree(tmp_path, "repo_support_switch_drift")
+    assert check.main(tree) == 0, "the unmutated copy must pass"
+    capsys.readouterr()
+
+    switch = tree / "switch.sh"
+    switch.write_text(_switch_support_ui_default(switch.read_text(), "8502"))
+
+    assert check.main(tree) == 1, "a switch.sh/compose drift must fail the gate"
+    out = capsys.readouterr().out
+    assert ("switch.sh UI_PORT_DEFAULT=8502 disagrees with support/compose.yaml's "
+            "UI default 8503") in out, out

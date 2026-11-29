@@ -3,8 +3,8 @@
 # Runs the locally-built standalone image (verisim-support:local) before pushing to
 # Docker Hub. Build first via ./switch.sh test support (or manually:
 #   docker build -t verisim-support:local -f support/standalone/Dockerfile .)
-# Default ports are support's own (5501/8012/8502), as in support/compose.yaml, so
-# this stack does not collide with grocery's test stack.
+# Default ports are support's own (5501/8012/8503), as in support/compose.yaml, so
+# this stack does not collide with grocery's (8501) or gas-station's (8502) stacks.
 #
 # NO `healthcheck:` HERE, ON PURPOSE. The image bakes a generator-aware
 # HEALTHCHECK (/usr/local/bin/verisim-healthcheck: postgres reachable, a
@@ -26,7 +26,7 @@ services:
     ports:
       - "${VERISIM_SUPPORT_POSTGRES_PORT:-5501}:5432"
       - "${VERISIM_SUPPORT_API_PORT:-8012}:8000"
-      - "${VERISIM_SUPPORT_UI_PORT:-8502}:8501"
+      - "${VERISIM_SUPPORT_UI_PORT:-8503}:8501"
     environment:
       POSTGRES_USER: ${VERISIM_POSTGRES_USER:-verisim}
       POSTGRES_PASSWORD: ${VERISIM_POSTGRES_PASSWORD:-verisim}
@@ -39,5 +39,5 @@ services:
       - homepage.group=${HOMEPAGE_GROUP:-Verisim}
       - homepage.name=Verisim Support (test)
       - homepage.icon=docker.png
-      - homepage.href=http://${IP:-localhost}:${VERISIM_SUPPORT_UI_PORT:-8502}/
+      - homepage.href=http://${IP:-localhost}:${VERISIM_SUPPORT_UI_PORT:-8503}/
       - homepage.description=Customer support mock data generator — local standalone test
