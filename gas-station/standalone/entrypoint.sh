@@ -12,6 +12,56 @@ POSTGRES_USER=${POSTGRES_USER:-verisim}
 POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-verisim}
 POSTGRES_DB=${POSTGRES_DB:-gas_station}
 
+# ── Config: seed default if nothing is mounted, then GATE the boot ────────────
+# FIRST, before initdb and before any schema work, because everything below this
+# line writes to the data directory and a config this image refuses makes the
+# container useless: it should fail before it can half-set-up a slot (parity with
+# grocery, t_59aff4a9 / t_03d2f5c1).
+#
+# The file that RUNS is this volume copy, never /app/config.yaml. It is seeded
+# from the image exactly once, on a volume that holds no config at all, and is
+# never overwritten afterwards: an upgraded image keeps running against whatever
+# the previous image (or an operator) last wrote here. That is deliberate — it is
+# the operator's handle on a running slot — but it means a stale key written by
+# an older or unmerged image survives an upgrade.
+if [ ! -f /config/config.yaml ]; then
+    echo "[entrypoint] No config mounted — using defaults."
+    cp /app/config.yaml /config/config.yaml
+fi
+
+# ── Config gate — a rejected document fails the BOOT, by name ────────────────
+# The generator validates /config/config.yaml on every load and RAISES on an
+# unknown or badly typed key. Under supervisord that is a crash-loop: after five
+# quick retries `generator` goes FATAL and the container stays `Up`, writing zero
+# rows, telling nobody except a traceback in /var/log/supervisor/generator.log.
+# So the same validation runs here, before supervisord, and its answer decides
+# whether this container starts at all.
+#
+# Strict is the default because the alternative is a slot that looks up and
+# generates nothing. `VERISIM_CONFIG_GATE=warn` is the documented way IN when you
+# need the container up (API + DB + UI) to repair the volume it is refusing:
+#   docker exec -it <container> sh -c 'vi /config/config.yaml'
+#   docker restart <container>          # (from the host)
+# or, with the container stopped, from the host:
+#   docker run --rm -v <volume>:/config --entrypoint sh <image>
+# `<volume>` is the anonymous volume `docker inspect <container>` reports for
+# /config — this image declares /config as a VOLUME, so a stack that mounts
+# nothing still gets one, and it survives `compose up` recreation.
+if [ -x /app/venv/bin/python ]; then
+    echo "[entrypoint] Checking /config/config.yaml..."
+    if ! /app/venv/bin/python /app/generator/main.py --check-config; then
+        if [ "${VERISIM_CONFIG_GATE:-strict}" = "warn" ]; then
+            echo "[entrypoint] CONFIG REJECTED (continuing: VERISIM_CONFIG_GATE=warn)." >&2
+            echo "[entrypoint] The generator WILL crash-loop on this file. Fix /config/config.yaml." >&2
+        else
+            echo "[entrypoint] CONFIG REJECTED — refusing to start." >&2
+            echo "[entrypoint] The file above is the VOLUME copy, not the one in the image." >&2
+            echo "[entrypoint] Repair it, or start with VERISIM_CONFIG_GATE=warn to get a shell." >&2
+            exit 1
+        fi
+    fi
+fi
+
 # ── First-run: initialize PostgreSQL data directory ──────────────────────────
 if [ ! -f "$PG_DATA/PG_VERSION" ]; then
     echo "[entrypoint] First run — initializing PostgreSQL..."
@@ -60,11 +110,10 @@ if ! grep -q "0.0.0.0/0" "$PG_DATA/pg_hba.conf" 2>/dev/null; then
     echo "host all all 0.0.0.0/0 md5" >> "$PG_DATA/pg_hba.conf"
 fi
 
-# ── Config: seed default if nothing is mounted ───────────────────────────────
-if [ ! -f /config/config.yaml ]; then
-    echo "[entrypoint] No config mounted — using defaults."
-    cp /app/config.yaml /config/config.yaml
-fi
+# ── Config seed + gate ───────────────────────────────────────────────────────
+# Both already ran, ABOVE, before initdb — a config this image refuses must not
+# be able to half-set-up a slot. The volume copy seeded there is the one that
+# runs; see the note at the top of this file.
 
 # ── Log directory ────────────────────────────────────────────────────────────
 mkdir -p /var/log/supervisor

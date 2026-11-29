@@ -20,7 +20,7 @@ import yaml
 from dataclasses import dataclass, field
 from typing import Dict, List
 
-from config_schema import length, validate_and_apply
+from config_schema import ConfigValidationError, length, validate_and_apply
 
 log = logging.getLogger(__name__)
 
@@ -191,6 +191,24 @@ SCHEMA = (
     (('scenarios', 'weekend', 'volume_multiplier'), ('scenarios', 'weekend_multiplier')),
 )
 
+# ---------------------------------------------------------------------------
+# Aliases — deliberately NONE for this product (t_03d2f5c1)
+# ---------------------------------------------------------------------------
+# grocery's config.py carries an ALIASES table for `generator.backfill_lookback_days`
+# -> `generator.backfill_window_days`, because that key was RENAMED after images
+# had already written the new spelling into `/config` volumes. Nothing in this
+# product's history renames a config key (`git log -S` over support's config and
+# config.yaml finds no rename), so there is no deprecated spelling to keep a door
+# open for and the table is empty by decision, not by omission.
+#
+# Do NOT copy grocery's backfill alias here: `backfill_window_days` is the
+# retention contract's grocery-only knob. This generator has no bounded backfill
+# window, so accepting that key would promise behaviour the code does not have —
+# the "configured and silently ignored" failure the schema exists to prevent.
+# If a key here is ever renamed, add an ALIASES table at that moment, in the same
+# commit as the rename.
+ALIASES = {}
+
 # Keys this product accepts but does not read. None as of t_6081478a — every
 # key in the shipped support/config.yaml reached an attribute. The table stays
 # because a new inert key belongs here, documented, rather than being deleted
@@ -220,6 +238,60 @@ def load_config() -> 'Config':
     return cfg
 
 
+def check_config_file(path=None) -> tuple:
+    """Answer "would this generator start on this file?" without starting it.
+
+    Returns ``(ok, report)``. ``ok`` is False only for a document `load_config`
+    would reject, and `report` is then the same multi-problem message the
+    generator's own exception carries — so the boot gate's output and the
+    crash-loop's log line are the same text.
+
+    `path` defaults to the file the generator itself would read
+    (``$CONF_PATH``, then ``/config/config.yaml``): the point of the gate is to
+    inspect the VOLUME copy, which is the one that runs. It goes through
+    `_apply_yaml` — the only code that validates YAML, including the hourly
+    weight normalisation — rather than a second parser, so the gate cannot bless
+    a file the generator then refuses (or the reverse).
+
+    The entrypoint runs this as `main.py --check-config`; a rejected volume copy
+    then fails the boot by name instead of surfacing as a supervisor `FATAL`
+    line under a container that reports healthy (t_59aff4a9, t_03d2f5c1).
+    """
+    if path is None:
+        path = os.environ.get('CONF_PATH', '/config/config.yaml')
+    data = _load_yaml(path)
+    cfg = Config(conf_path=path)
+    try:
+        warnings = _apply_yaml(cfg, data, [])
+    except ConfigValidationError as exc:
+        return False, str(exc)
+
+    lines = []
+    if not data:
+        lines.append(f'{path}: no config file — every generator default applies.')
+    else:
+        lines.append(f'{path}: {len(_flatten_keys(data))} keys accepted.')
+    lines.append(
+        f'  effective: tick_interval_seconds={cfg.generator.tick_interval_seconds}, '
+        f'contact_centers={cfg.locations.contact_center_count}, '
+        f'tickets_per_day={cfg.volumes.tickets_per_day_min}'
+        f'..{cfg.volumes.tickets_per_day_max}')
+    for warning in warnings:
+        lines.append(f'  warning: {warning}')
+    return True, '\n'.join(lines)
+
+
+def _flatten_keys(node, prefix=()):
+    """Every leaf key path in a YAML document (counted, never logged)."""
+    keys = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            keys.extend(_flatten_keys(value, prefix + (str(key),)))
+    else:
+        keys.append(prefix)
+    return keys
+
+
 def reload_config(cfg: 'Config') -> 'Config':
     """Re-read the YAML and return an updated Config, keeping the DB env vars.
 
@@ -236,13 +308,21 @@ def reload_config(cfg: 'Config') -> 'Config':
     return new_cfg
 
 
-def _apply_yaml(cfg: 'Config', data: dict) -> None:
+def _apply_yaml(cfg: 'Config', data: dict, warnings=None) -> list:
+    """Validate `data` and apply it. Returns the warnings, and appends them to
+    `warnings` when a caller wants them back (the boot gate does; nothing reads
+    them in the generator's own path)."""
     if not data:
-        return
+        return warnings if warnings is not None else []
     data = _normalize_hourly_weights(data)
-    for warning in validate_and_apply(cfg, data, SCHEMA, unused=KNOWN_UNUSED,
-                                      path_hint=cfg.conf_path, product='support'):
+    found = validate_and_apply(cfg, data, SCHEMA, unused=KNOWN_UNUSED,
+                               path_hint=cfg.conf_path, product='support',
+                               aliases=ALIASES)
+    for warning in found:
         log.warning('config.yaml: %s', warning)
+    if warnings is not None:
+        warnings.extend(found)
+    return found
 
 
 def _normalize_hourly_weights(data: dict) -> dict:

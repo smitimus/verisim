@@ -23,6 +23,30 @@ Tick lifecycle (realtime):
   6. End-of-day (midnight boundary): restock check + fuel price move
   7. record_stats() -> control.generation_stats
 """
+import sys
+
+# ── The container's config gate (`main.py --check-config`) ───────────────────
+# gas-station/standalone/entrypoint.sh runs this before it starts supervisord,
+# and it answers exactly one question: would THIS generator accept the /config
+# volume it is about to run on? A rejected document has to fail the BOOT by name
+# — under supervisord it is a crash-loop, `generator` goes FATAL after five
+# retries, and the container stays `Up` with nothing generating it (t_59aff4a9,
+# t_03d2f5c1).
+#
+# It sits ABOVE the DB driver and model imports on purpose: the gate may not be
+# able to fail for an unrelated reason (no psycopg2 in a repair shell, a model
+# import error), and reading one YAML file must not cost more than reading one
+# YAML file.
+if __name__ == '__main__' and '--check-config' in sys.argv[1:]:
+    from config import check_config_file
+
+    _argv = sys.argv[1:]
+    _idx = _argv.index('--check-config')
+    _path = _argv[_idx + 1] if _idx + 1 < len(_argv) and not _argv[_idx + 1].startswith('-') else None
+    _ok, _report = check_config_file(_path)
+    print(_report, file=sys.stdout if _ok else sys.stderr)
+    sys.exit(0 if _ok else 2)
+
 import logging
 import os
 import random

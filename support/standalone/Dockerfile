@@ -79,7 +79,8 @@ COPY support/config.yaml /app/config.yaml
 # ── supervisord + entrypoint ──────────────────────────────────────────────────
 COPY support/standalone/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 COPY support/standalone/entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+COPY support/standalone/healthcheck.sh /usr/local/bin/verisim-healthcheck
+RUN chmod +x /entrypoint.sh /usr/local/bin/verisim-healthcheck
 
 # ── API: strip grocery + gas-station routes at build time ─────────────────────
 COPY support/standalone/strip_support.py /tmp/strip_support.py
@@ -106,5 +107,24 @@ ENV POSTGRES_USER=verisim \
 
 # API: 8000   UI: 8501   PostgreSQL: 5432
 EXPOSE 8000 8501 5432
+
+# ── Health ────────────────────────────────────────────────────────────────────
+# Baked in so a plain `docker run` (which is what build-and-push.sh and the
+# quick-start comments in the image docs describe) has a health signal at all:
+# this image carried NO HEALTHCHECK until t_03d2f5c1, so `docker run` without the
+# compose stack reported `Up` no matter what the generator did.
+#
+# The probe is support/standalone/healthcheck.sh — database reachable, a
+# generation_stats row inside the window, and supervisor not reporting the
+# generator FATAL. A `healthcheck:` block in compose.yaml OVERRIDES this one;
+# support/compose.yaml still uses `pg_isready` and aligning it is data-lab's card,
+# not a reason to ship an image that cannot tell the truth on its own.
+#
+# 5 minutes is 10 ticks of margin at tick_interval_seconds: 30. If that interval
+# is ever raised, raise VERISIM_HEALTH_MAX_STALE_SECONDS with it or a
+# slow-but-alive generator flaps.
+ENV VERISIM_HEALTH_MAX_STALE_SECONDS=300
+HEALTHCHECK --interval=30s --timeout=10s --retries=4 --start-period=180s \
+    CMD ["/usr/local/bin/verisim-healthcheck"]
 
 ENTRYPOINT ["/entrypoint.sh"]

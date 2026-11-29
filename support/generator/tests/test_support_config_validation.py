@@ -23,7 +23,7 @@ while _GEN in sys.path:
     sys.path.remove(_GEN)
 sys.path.insert(0, _GEN)
 
-from config import Config, SCHEMA, _apply_yaml, load_config  # noqa: E402
+from config import ALIASES, Config, SCHEMA, _apply_yaml, check_config_file, load_config  # noqa: E402
 from config_schema import ConfigValidationError, _normalize  # noqa: E402
 
 # Bound at import time on purpose: all three products ship modules named
@@ -174,6 +174,71 @@ class TestSupportConfigSchemaAgreesWithDataclasses(unittest.TestCase):
         self.assertEqual(
             digest(local), digest(canonical),
             'support config_schema.py has drifted from base/config_schema.py')
+
+
+class TestSupportBootGateConfigCheck(unittest.TestCase):
+    """`main.py --check-config` is what the entrypoint runs before supervisord
+    (t_03d2f5c1). It has to give the SAME answer load_config gives, or the gate
+    blesses a file the generator then refuses (or refuses one it would accept)."""
+
+    def test_accepts_the_shipped_config(self):
+        real = os.path.join(_GEN, '..', 'config.yaml')
+        if not os.path.exists(real):
+            self.skipTest('support config.yaml not found')
+        ok, report = check_config_file(real)
+        self.assertTrue(ok, report)
+        self.assertIn('keys accepted', report)
+        self.assertIn('tick_interval_seconds=30', report)
+
+    def test_rejects_what_load_config_rejects(self):
+        path = _write_yaml('queues:\n  phone_sharee: 0.5\n')
+        try:
+            ok, report = check_config_file(path)
+        finally:
+            os.remove(path)
+        self.assertFalse(ok)
+        self.assertIn('queues.phone_sharee', report)
+
+    def test_defaults_to_the_volume_copy(self):
+        """The point of the gate is the file that RUNS: $CONF_PATH, then
+        /config/config.yaml — never /app/config.yaml."""
+        path = _write_yaml('locations:\n  contact_center_count: 1\n')
+        old = os.environ.get('CONF_PATH')
+        os.environ['CONF_PATH'] = path
+        try:
+            ok, report = check_config_file()
+        finally:
+            os.environ.pop('CONF_PATH', None)
+            if old is not None:
+                os.environ['CONF_PATH'] = old
+            os.remove(path)
+        self.assertTrue(ok, report)
+        self.assertIn(path, report)
+
+
+class TestNoAliases(unittest.TestCase):
+    """The per-product alias decision (t_03d2f5c1, item 3).
+
+    grocery keeps an alias for `generator.backfill_lookback_days` ->
+    `generator.backfill_window_days` because that key was renamed after images had
+    written the new spelling into `/config` volumes. support never renamed a key,
+    so its table is empty — and it must not inherit grocery's alias, because
+    `backfill_window_days` is the retention contract's grocery-only knob and this
+    generator has no bounded backfill window to honour it with.
+    """
+
+    def test_alias_table_is_empty_by_decision(self):
+        self.assertEqual(ALIASES, {})
+
+    def test_grocery_backfill_knobs_are_unknown_keys_here(self):
+        for key in ('backfill_window_days', 'backfill_lookback_days'):
+            path = _write_yaml(f'generator:\n  {key}: 4\n')
+            try:
+                ok, report = check_config_file(path)
+            finally:
+                os.remove(path)
+            self.assertFalse(ok, f'{key} must not be accepted by support')
+            self.assertIn(key, report)
 
 
 if __name__ == '__main__':

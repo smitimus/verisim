@@ -1,6 +1,28 @@
 # =============================================================================
 # Customer-Support Industry — runtime configuration
-# Mounted read-only into the generator container; hot-reloaded every tick.
+#
+# READ THIS BEFORE EDITING: the file that runs is the COPY IN THE CONTAINER'S
+# /config VOLUME, not this one. The image carries this file at /app/config.yaml
+# and the entrypoint copies it to /config/config.yaml only when the volume holds
+# no config at all; it is never overwritten afterwards. So:
+#
+#   * editing this file changes what a FRESH volume is seeded with (and what CI
+#     tests), it does not change a slot that is already running;
+#   * a slot runs whatever the last image to touch its volume wrote there, which
+#     is how an unmerged branch's renamed key came to wedge a merged image
+#     (t_59aff4a9);
+#   * the live file is at /config/config.yaml inside the container, on an
+#     anonymous docker volume: `docker inspect <ctr> --format
+#     '{{range .Mounts}}{{.Destination}} {{.Name}}{{end}}'`.
+#
+# Conventional YAML only, and every key must exist in
+# support/generator/config.py (SCHEMA / KNOWN_UNUSED / ALIASES): an unknown key
+# or a wrong type makes load_config raise, so the generator will not start — and
+# since t_03d2f5c1 the entrypoint refuses the BOOT on it rather than letting
+# supervisord crash-loop under a container that reads healthy. config.yaml is
+# re-read every tick, so a change to a RUNNING slot's copy takes effect on the
+# next tick — except for a rejected document, which the running generator
+# refuses outright (the boot gate only guards the boot).
 # =============================================================================
 
 generator:
