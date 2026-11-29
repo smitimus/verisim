@@ -1410,3 +1410,185 @@ def test_the_reason_migration_matches_what_schema_sql_declares():
         assert rejection.replace("'", "''") in migration, (
             f'the migration does not carry the {reason} text the generator '
             f'writes ({rejection!r}) — the two copies have drifted')
+
+
+# ---------------------------------------------------------------------------
+# 11. The assignment seam moves on a VENDOR change, not on a promise restatement
+#     — t_b6a60132
+# ---------------------------------------------------------------------------
+# SEMA-14 scopes itself to `inv.products.supplier_assigned_at`. The defect this
+# section pins: the seam used to be `max(inv.products.updated_at)`, which the
+# seed bumps on EVERY rewritten row, so a lead-time restatement moved it exactly
+# like a re-point did. Measured on dev/106: the 21:08 boot restated 283 promises
+# with 0 vendor changes and moved the seam 47 minutes past the 20:21 re-seed it
+# was supposed to mark — the window went empty and the check read green while
+# three artifacts said it moved only on a vendor change.
+#
+# So there are two halves here, both against the real DDL:
+#   * the statement keeps the seam still across a promise-only rewrite, and
+#     still moves it on a re-point (a seam that never moves would hide real
+#     orphans forever, which is the opposite failure);
+#   * the boot migration gives the column to an EXISTING data dir, because
+#     schema.sql reaches only a first run.
+SEAM_MIGRATION_PATH = os.path.join(
+    os.path.dirname(__file__), "..", "..", "standalone", "migrations",
+    "008_supplier_assigned_at.sql")
+
+LEGACY_SEAM_TABLE = "inv_products_no_seam"
+
+
+def _assign(conn, sandbox, rows):
+    """Run the generator's OWN assignment statement, pointed at the sandbox."""
+    from psycopg2.extras import execute_values
+
+    from grocery.generator.models import suppliers
+
+    with conn.cursor() as cur:
+        execute_values(cur, scoped(suppliers.ASSIGN_PRODUCTS_SQL, sandbox), rows,
+                       template="(%s::uuid,%s,%s::int,%s::uuid)")
+    conn.commit()
+
+
+def _seam(conn, sandbox, product_id):
+    with conn.cursor() as cur:
+        cur.execute(
+            f"SELECT supplier_id, lead_time_days, supplier_assigned_at, "
+            f"       updated_at FROM {sandbox}inv.products "
+            f"WHERE product_id = %s::uuid", (product_id,))
+        return cur.fetchone()
+
+
+def _tick(conn):
+    """Make the next statement's NOW() strictly later than the last one's."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_sleep(0.02)")
+
+
+def test_a_lead_time_restatement_does_not_move_the_assignment_seam(
+        sandbox, seeded):
+    """The defect as a test with teeth: promise-only writes leave the seam where
+    it was, so they cannot shrink SEMA-14's window to an empty passing set."""
+    tag = seeded['tag']
+    product = seeded['product']
+    supplier = seeded['supplier']
+    name = f'Schema Vendor {tag}'
+    other = _one(sandbox, INSERT_SQL, _seed_params('seam' + tag))
+
+    conn = sandbox_conn(sandbox)
+    try:
+        conn.autocommit = True
+        _tick(conn)
+
+        # 1. NULL -> A. A real re-point: the seam moves.
+        _assign(conn, sandbox, [(supplier, name, 2, product)])
+        supplier_id, lead_time, seam, updated = _seam(conn, sandbox, product)
+        assert supplier_id == supplier
+        assert lead_time == 2
+
+        # 2. Same vendor, new promise. This is the 283-row boot on dev/106.
+        _tick(conn)
+        _assign(conn, sandbox, [(supplier, name, 9, product)])
+        same_id, restated, seam_after, updated_after = _seam(
+            conn, sandbox, product)
+        assert same_id == supplier
+        assert restated == 9, 'the restatement did not reach the row'
+        assert seam_after == seam, (
+            'a lead-time restatement moved the seam: SEMA-14\'s window just '
+            'shrank without a vendor changing')
+        assert updated_after > updated, (
+            'updated_at must keep its ordinary meaning — the row WAS written; '
+            'freezing it instead of adding a seam would lie to every other '
+            'reader of the column')
+
+        # 3. A -> B. The seam moves, which is what keeps the check honest.
+        _tick(conn)
+        _assign(conn, sandbox, [(other, f'Schema Vendor seame{tag}', 9, product)])
+        moved_id, _, seam_moved, _ = _seam(conn, sandbox, product)
+        assert moved_id == other
+        assert seam_moved > seam, (
+            'a vendor change did not move the seam: short-ships written under '
+            'the previous vendor stay in scope and the check would go red on '
+            'history it is supposed to exclude')
+    finally:
+        conn.close()
+
+
+def _seam_migration_sql(sandbox, table):
+    """The migration file, pointed at the table this test is about."""
+    sql = open(SEAM_MIGRATION_PATH, encoding="utf-8").read()
+    return sql.replace("inv.products", f"{sandbox}inv.{table}")
+
+
+def _seam_column(conn, sandbox, table=LEGACY_SEAM_TABLE):
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT column_name, is_nullable FROM information_schema.columns "
+            "WHERE table_schema = %s AND table_name = %s "
+            "  AND column_name = 'supplier_assigned_at'",
+            (inv(sandbox), table))
+        return dict(cur.fetchall())
+
+
+def test_the_seam_migration_reaches_an_existing_data_dir(sandbox, seeded):
+    """The measured path: an existing data dir, one boot, the column exists —
+    stamped with that boot, because the assignment on disk is authoritative
+    from then on and earlier history is out of scope by design."""
+    conn = sandbox_conn(sandbox)
+    table = f"{sandbox}inv.{LEGACY_SEAM_TABLE}"
+    try:
+        accepts(conn, f"DROP TABLE IF EXISTS {table}")
+        ok, detail = accepts(
+            conn, f"CREATE TABLE {table} "
+                  f"(LIKE {sandbox}inv.products INCLUDING ALL)")
+        assert ok, detail
+        ok, detail = accepts(
+            conn, f"ALTER TABLE {table} DROP COLUMN supplier_assigned_at")
+        assert ok, f'{detail} — the fixture is meant to be the OLD shape'
+        ok, detail = accepts(
+            conn, f"INSERT INTO {table} (product_id) VALUES (%(p)s::uuid)",
+            {'p': seeded['product']})
+        assert ok, detail
+        assert _seam_column(conn, sandbox) == {}, (
+            'the clone still has the column — this test would prove nothing')
+
+        with conn.cursor() as cur:
+            cur.execute("SELECT NOW()")
+            before = cur.fetchone()[0]
+
+        ok, detail = accepts(conn, _seam_migration_sql(sandbox, LEGACY_SEAM_TABLE))
+        assert ok, f"the migration failed on a legacy data dir: {detail}"
+
+        assert _seam_column(conn, sandbox) == {'supplier_assigned_at': 'NO'}, (
+            'the migration must leave the column NOT NULL')
+
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT supplier_assigned_at FROM {table}")
+            stamped = cur.fetchone()[0]
+        assert stamped is not None
+        assert stamped >= before, (
+            'existing rows must be stamped by the migration, not left NULL')
+
+        # 4. Every boot re-applies it: a second run must be a no-op.
+        ok, detail = accepts(conn, _seam_migration_sql(sandbox, LEGACY_SEAM_TABLE))
+        assert ok, f'the second application raised: {detail}'
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT supplier_assigned_at FROM {table}")
+            assert cur.fetchone()[0] == stamped
+    finally:
+        accepts(conn, f"DROP TABLE IF EXISTS {table}")
+        conn.close()
+
+
+def test_the_seam_migration_matches_what_schema_sql_declares():
+    """Two copies of one column drift, and the copy that drifts is the one
+    nothing runs. Pins the column, its type and its default."""
+    source = open(SCHEMA_PATH, encoding="utf-8").read()
+    table = re.search(r"CREATE TABLE inv\.products \((.*?)\n\);", source, re.S)
+    assert table, 'inv.products not found in schema.sql'
+    assert re.search(
+        r"supplier_assigned_at\s+TIMESTAMPTZ\s+NOT NULL DEFAULT NOW\(\)",
+        table.group(1)), table.group(1)
+
+    migration = open(SEAM_MIGRATION_PATH, encoding="utf-8").read()
+    assert ('ADD COLUMN IF NOT EXISTS supplier_assigned_at '
+            'TIMESTAMPTZ NOT NULL DEFAULT NOW()') in migration

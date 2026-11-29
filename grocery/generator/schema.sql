@@ -443,6 +443,13 @@ CREATE TABLE inv.products (
     -- promise (lead_time_mean_days) is the mean this is drawn around, so the
     -- two are comparable and a vendor-performance mart can measure slippage.
     lead_time_days  INTEGER      NOT NULL DEFAULT 2,
+    -- When THIS product's current vendor was installed (t_b6a60132). The seed
+    -- writes it only when it re-points `supplier_id`; a lead-time restatement
+    -- rewrites `lead_time_days`/`updated_at` and leaves this alone. SEMA-14
+    -- scopes to it: a short-ship records the vendor that failed, so only the
+    -- short-ships written since their product's current assignment can agree
+    -- with the vendor on disk now.
+    supplier_assigned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     created_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     updated_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );

@@ -272,15 +272,18 @@ already written pointing at the vendor it had just replaced — 17,412 of 21,627
 rows on dev/106, all written before the 2026-11-28 20:21 re-seed. The seed now
 reads the stored assignment back and only writes a product whose vendor or lead
 time actually changes, and the first draw is keyed by department + vendor pool
-so a fresh catalogue is reproducible. `inv.products.updated_at` therefore means
-"when this product's vendor was last changed". Pre-fix history is **not**
-repairable — the vendor that supplied the goods at the time is recorded nowhere
-but in those rows — so `SEMA-14` scopes itself to rows written since the map last
-moved and still catches a live write-path error.
+so a fresh catalogue is reproducible. `inv.products.updated_at` is the ordinary
+row-write clock; `inv.products.supplier_assigned_at` is when that product's
+current vendor was installed, and it moves only on a vendor change — never on a
+lead-time restatement, which would otherwise reset the seam and leave `SEMA-14`
+passing over an empty window. Pre-fix history is **not** repairable — the vendor
+that supplied the goods at the time is recorded nowhere but in those rows — so
+`SEMA-14` scopes each product to the short-ships written since its own last
+assignment and still catches a live write-path error.
 
 | Assertion | Rule |
 |---|---|
-| `SEMA-14` | a short-ship's `supplier_id` is the vendor that supplies that **product** (`inv.products.supplier_id`) — the vendor is derived from the goods, not from the load. Scoped to short-ships **written** since the vendor map last moved (see the paragraph above) because the map is current state and history cannot be re-derived |
+| `SEMA-14` | a short-ship's `supplier_id` is the vendor that supplies that **product** (`inv.products.supplier_id`) — the vendor is derived from the goods, not from the load. Scoped to each product's short-ships **written** since its current vendor was installed (`inv.products.supplier_assigned_at`; see the paragraph above) because the map is current state and history cannot be re-derived |
 | `SEMA-15` | a short-ship's `quantity_requested` / `quantity_picked` mirror the `fulfillment.items` line it came from |
 | `SEMA-16` | `detected_source` matches the vendor's `fulfillment_model` — a DSD vendor's short is found at the shelf (`dsd_delivery`), a warehouse vendor's at the dock (`receiving`) |
 | `SEMA-17` | a credit memo exists only against a short-ship flagged `is_creditable` — the vendor's terms decide, not the model's convenience |

@@ -633,6 +633,32 @@ def _fetch_product_assignment(conn) -> Dict[str, tuple]:
         return {row[0]: (row[1], row[2], row[3]) for row in cur.fetchall()}
 
 
+# The assignment write.
+#
+# `supplier_assigned_at` is the seam SEMA-14 scopes to: the instant THIS row's
+# current vendor became its vendor. It moves only when the statement actually
+# re-points `supplier_id` — a lead-time (or denormalised-name) restatement
+# rewrites the row and leaves it alone — so restating a promise cannot silently
+# narrow the window SEMA-14 checks (t_b6a60132). `updated_at` keeps its ordinary
+# meaning: the row was written.
+#
+# The CASE reads the PRE-update row (all SET expressions see the old tuple), so
+# the decision is made per row by the database, against the vendor actually on
+# disk — not by a Python-side guess that a future edit could get wrong.
+ASSIGN_PRODUCTS_SQL = """
+    UPDATE inv.products ip
+    SET supplier_id = v.supplier_id,
+        supplier_name = v.supplier_name,
+        lead_time_days = v.lead_time_days,
+        updated_at = NOW(),
+        supplier_assigned_at = CASE
+            WHEN ip.supplier_id IS DISTINCT FROM v.supplier_id::uuid
+            THEN NOW() ELSE ip.supplier_assigned_at END
+    FROM (VALUES %s) AS v(supplier_id, supplier_name, lead_time_days, product_id)
+    WHERE ip.product_id = v.product_id::uuid
+"""
+
+
 def seed_supplier_assignments(conn, cfg: Config, vendors: List[Dict],
                               products: List[Dict]) -> int:
     """
@@ -652,9 +678,15 @@ def seed_supplier_assignments(conn, cfg: Config, vendors: List[Dict],
     written, so a restart is a no-op. It has to be: `inv.short_ship_events`
     records the vendor that failed at the moment of the short, and re-pointing
     the catalogue re-points history's parent without touching history — the
-    orphan class SEMA-14 measures. `updated_at` therefore means "when this
-    product's vendor was last changed", not "when the generator last booted",
-    which is also the seam SEMA-14 scopes itself to.
+    orphan class SEMA-14 measures.
+
+    TWO TIMESTAMPS, TWO MEANINGS (t_b6a60132). `updated_at` is the ordinary
+    row-write clock. `supplier_assigned_at` is when THIS product's current
+    vendor was installed: it moves only when the seed actually re-points
+    `supplier_id`, never when it restates the promised lead time or the
+    denormalised vendor name. That column is the seam SEMA-14 scopes itself to,
+    so a lead-time restatement cannot narrow the assertion's window to an empty,
+    passing set.
 
     `inv.products.lead_time_days` is left as the vendor's PROMISED time for that
     product — it is what the reorder lead-time math and the API's existing
@@ -686,15 +718,7 @@ def seed_supplier_assignments(conn, cfg: Config, vendors: List[Dict],
 
     with conn.cursor() as cur:
         if assignments:
-            execute_values(cur, """
-                UPDATE inv.products ip
-                SET supplier_id = v.supplier_id,
-                    supplier_name = v.supplier_name,
-                    lead_time_days = v.lead_time_days,
-                    updated_at = NOW()
-                FROM (VALUES %s) AS v(supplier_id, supplier_name, lead_time_days, product_id)
-                WHERE ip.product_id = v.product_id::uuid
-            """, assignments,
+            execute_values(cur, ASSIGN_PRODUCTS_SQL, assignments,
                 template="(%s::uuid,%s,%s::int,%s::uuid)")
 
         # A data dir seeded before this table has inv.products rows but no

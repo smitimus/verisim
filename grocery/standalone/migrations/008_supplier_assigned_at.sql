@@ -1,0 +1,41 @@
+-- 008_supplier_assigned_at.sql — the vendor-assignment seam SEMA-14 scopes to
+-- (t_b6a60132)
+--
+-- WHAT THIS FIXES
+-- ---------------
+-- SEMA-14 asks whether a short-ship's vendor is the vendor that supplies the
+-- product, and it can only ask that of short-ships written under the assignment
+-- currently on disk: `inv.products.supplier_id` is CURRENT state, and the vendor
+-- that failed at the time is recorded nowhere else. Until t_b6a60132 the seam
+-- was `max(inv.products.updated_at)`, which the seed bumps on ANY rewritten row
+-- — a lead-time restatement as much as a vendor change. A promise restatement
+-- therefore moved the seam past every short-ship written since the last real
+-- re-point, and the assertion read green over an empty set: on dev/106 the
+-- 21:08 boot restated 283 promises with 0 vendor changes and moved the seam 47
+-- minutes past the 20:21 re-seed it was supposed to mark.
+--
+-- The seam is now `inv.products.supplier_assigned_at`: when THIS product's
+-- current vendor was installed. The seed writes it only when the row's
+-- `supplier_id` actually changes, so a lead-time restatement leaves it alone.
+-- `updated_at` keeps its ordinary meaning (this row was written).
+--
+-- WHY A MIGRATION AND NOT ONLY schema.sql
+-- --------------------------------------
+-- `schema.sql` reaches only a FIRST run ($PG_DATA/PG_VERSION absent);
+-- `entrypoint.sh` applies every file here as `postgres` on every boot
+-- (ON_ERROR_STOP=1). Every existing data dir needs the column before the new
+-- generator write and SEMA-14 read touch it, and `schema_reconcile` cannot add
+-- it there — those tables are owned by `postgres`, not by the generator's role.
+--
+-- EXISTING ROWS ARE STAMPED WITH THE MIGRATION INSTANT, which is the honest
+-- answer: the assignment now on disk is authoritative from this boot onward,
+-- and short-ships written under an earlier one are out of SEMA-14's scope by
+-- design — the historical orphans are not repairable, because the vendor that
+-- failed is recorded only in the short-ship rows themselves. New rows take the
+-- column's DEFAULT, and the seed moves it on the first re-point.
+--
+-- IDEMPOTENT: it runs on every boot of every volume, including one this image
+-- just bootstrapped where schema.sql already declared the column.
+
+ALTER TABLE inv.products
+    ADD COLUMN IF NOT EXISTS supplier_assigned_at TIMESTAMPTZ NOT NULL DEFAULT NOW();

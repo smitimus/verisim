@@ -958,7 +958,8 @@ registers it in TABLE_OR_COLUMN_OPTIONAL (probe on the column).
         dimension="semantic_type",
         title="a short-ship's vendor must be the vendor that supplies the product",
         note="""
-SCOPED to short-ships written under a STABLE vendor map (t_e57e4397).
+SCOPED to short-ships written under the vendor assignment that is on disk now
+(t_e57e4397, t_b6a60132).
 
 `inv.products.supplier_id` is the product's CURRENT vendor; a short-ship
 records the vendor that failed AT THAT MOMENT. Until t_e57e4397 the seed
@@ -966,18 +967,20 @@ re-drew the department->vendor map on every boot, so every restart re-pointed
 the catalogue and left the short-ships already written pointing at the vendor
 it had replaced. Measured on dev/106 on 2026-11-28: 17,412 of 21,627 rows
 orphaned, and every single one of them was written before that boot's re-seed
-(20:21:16); the 50 rows written since were clean. test/107 showed 0 only
+(20:21:16); every short-ship written after it was clean. test/107 showed 0 only
 because its data dir had been re-created 3 minutes later.
 
 That history is NOT repairable by migration: the vendor that supplied the
 goods at the time is recorded nowhere except in these rows, so re-pointing a
 product cannot make them agree without falsifying the attribution they carry.
-The seed now keeps the stored map (it writes a product only when that
-product's vendor or lead time actually changes), which makes
-`inv.products.updated_at` the instant the map last moved. This assertion
-therefore compares only short-ships WRITTEN since that instant — a live
-write-path bug, a short-ship recorded against the wrong vendor the moment it
-is written, is still caught.
+The seed now keeps the stored assignment, and `inv.products.supplier_assigned_at`
+records when each product's CURRENT vendor was installed — it moves only when
+the seed re-points `supplier_id`, never when it restates the promised lead time
+or the denormalised vendor name (t_b6a60132). This assertion therefore compares
+each product's short-ships written since THAT PRODUCT'S OWN assignment, so a
+lead-time restatement cannot narrow the window to an empty, passing set. A live
+write-path bug — a short-ship recorded against the wrong vendor the moment it is
+written — is still caught.
 """,
         sql="""
             SELECT se.short_ship_id, se.product_id, se.supplier_id,
@@ -986,12 +989,13 @@ is written, is still caught.
             JOIN inv.products ip ON ip.product_id = se.product_id
             WHERE se.supplier_id IS DISTINCT FROM ip.supplier_id
               AND se.event_dt::date < CURRENT_DATE
-              -- Only rows written under the vendor map that is on disk now.
-              -- `inv.products.updated_at` moves only when the seed actually
-              -- re-points a product, so on a stable catalogue this is the
-              -- last re-seed and older history is out of scope by design;
-              -- see the note above. A NULL map (no products) matches nothing.
-              AND se.created_at >= (SELECT max(updated_at) FROM inv.products)
+              -- Only rows written under the assignment that is on disk now.
+              -- `ip.supplier_assigned_at` moves only when the seed actually
+              -- re-points this product's vendor — a lead-time restatement
+              -- leaves it alone — so each product is checked from its own last
+              -- vendor change onward; see the note above. A product the seed
+              -- has never re-pointed is checked from its row's creation.
+              AND se.created_at >= ip.supplier_assigned_at
         """,
     ),
     AssertionSpec(
