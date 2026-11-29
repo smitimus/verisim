@@ -4,8 +4,9 @@ Grocery Data Generator — main entry point.
 On startup:
   1. Ensures the 'grocery' database and schema exist (self-bootstrapping).
   2. Seeds all reference data (idempotent).
-  3. Auto-starts a 30-day backfill when the database is empty, then
-     transitions to realtime automatically — no manual configuration needed.
+  3. Auto-starts a backfill of `generator.backfill_lookback_days` days when the
+     database is empty, then transitions to realtime automatically — no manual
+     configuration needed.
   4. Enters the generation loop (realtime / backfill / stopped).
 
 Backfill behaviour:
@@ -28,6 +29,29 @@ Backfill behaviour:
 Supply-chain pipeline (runs once per simulated day):
   POS depletion → low stock → store orders → fulfillment → truck dispatch → delivery receipts
 """
+import sys
+
+# ── The container's config gate (`main.py --check-config`) ───────────────────
+# grocery/standalone/entrypoint.sh runs this before it starts supervisord, and it
+# answers exactly one question: would THIS generator accept the /config volume it
+# is about to run on? A rejected document has to fail the BOOT by name — under
+# supervisord it is a crash-loop, `generator` goes FATAL after five retries, and
+# the container stays `Up` with nothing generating it (t_59aff4a9).
+#
+# It sits ABOVE the DB driver and model imports on purpose: the gate may not be
+# able to fail for an unrelated reason (no psycopg2 in a repair shell, a model
+# import error), and reading one YAML file must not cost more than reading one
+# YAML file.
+if __name__ == '__main__' and '--check-config' in sys.argv[1:]:
+    from config import check_config_file
+
+    _argv = sys.argv[1:]
+    _idx = _argv.index('--check-config')
+    _path = _argv[_idx + 1] if _idx + 1 < len(_argv) and not _argv[_idx + 1].startswith('-') else None
+    _ok, _report = check_config_file(_path)
+    print(_report, file=sys.stdout if _ok else sys.stderr)
+    sys.exit(0 if _ok else 2)
+
 import logging
 import os
 import random
@@ -602,8 +626,9 @@ def auto_backfill_if_fresh(conn, cfg):
     """
     Called once after seed_all(). Handles two scenarios:
 
-    1. Empty DB: configure a 30-day backfill (today-30 → today)
-    2. DB has data with gaps in the last 30 days: detect gaps, configure
+    1. Empty DB: configure a backfill of `generator.backfill_lookback_days` days
+       (today-N → today)
+    2. DB has data with gaps in the last N days: detect gaps, configure
        a targeted backfill to fill only the missing days, then transition to
        realtime once complete.
 
@@ -628,9 +653,13 @@ def auto_backfill_if_fresh(conn, cfg):
         )
         row = cur.fetchone()
         if row[1] == 0:
-            # Empty DB — full fresh backfill
-            log.info("Fresh database — configuring 30-day backfill: %s → %s",
-                     lookback, today)
+            # Empty DB — full fresh backfill. The span is the CONFIGURED lookback
+            # (which an alias may have supplied), not a fixed 30: this line used
+            # to hard-code "30-day" while acting on `lookback_days`, so a slot
+            # configured for 4 days logged a 30-day window it never ran
+            # (t_59aff4a9).
+            log.info("Fresh database — configuring %s-day backfill: %s → %s",
+                     lookback_days, lookback, today)
             with conn.cursor() as cur2:
                 cur2.execute("""
                     UPDATE control.generator_state SET
@@ -1478,7 +1507,8 @@ def main():
 
     locations, employees, departments, products, trucks, vendors = seed_all(conn, cfg)
 
-    # Auto-start a 30-day backfill on a fresh (empty) database.
+    # Auto-start a backfill of `generator.backfill_lookback_days` days on a fresh
+    # (empty) database.
     auto_backfill_if_fresh(conn, cfg)
 
     # Repair promo windows/counters against whatever history is already on

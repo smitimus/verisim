@@ -35,6 +35,17 @@ Design notes, all four load-bearing:
 4. **Problems are COLLECTED, not raised at the first one.** A file with three
    typos should cost one edit cycle, not three.
 
+5. **A renamed knob keeps a door open for its old spelling.** A product passes an
+   ``aliases`` table; an alias is a yaml path that stands in for a canonical
+   rule, so a config.yaml written by an image from an unmerged branch (or by an
+   operator who has not caught up) still boots. It is NOT a second rule: the
+   canonical spelling wins whenever both appear, so the two can never disagree
+   about the value, and the alias always reports itself as deprecated rather
+   than silently applying. This exists because a *config volume* outlives the
+   image that wrote it — a `/config/config.yaml` persisted by a branch build
+   refused to let a merged image start (t_59aff4a9) — and a rename should not be
+   able to wedge a slot.
+
 No new dependencies — difflib is stdlib and the coercer is a few branches.
 
 Note on copies: each product's generator image is built with
@@ -43,6 +54,15 @@ generator. The canonical copy therefore lives at ``base/config_schema.py`` and
 is mirrored into each product's ``generator/`` directory;
 grocery/generator/tests/test_config_schema_parity.py asserts the copies are
 byte-identical, so they cannot drift.
+
+Note on which file is live: the file validated at runtime is a COPY of the one
+in the image. ``entrypoint.sh`` seeds ``/config/config.yaml`` from
+``/app/config.yaml`` only when the volume holds no config, and never overwrites
+it afterwards — so an upgraded image runs against whatever a previous image (or
+a human) last wrote to the volume, not against the config.yaml the image was
+built with. That is deliberate (it is what makes the volume an operator's
+handle), and it is why a rejected document has to say so loudly: the file that
+is wrong is not the file you would think to edit. (t_59aff4a9)
 """
 import difflib
 import typing
@@ -74,7 +94,7 @@ class ConfigValidationError(ValueError):
 
 
 def validate_and_apply(cfg, data, schema, unused=None, path_hint='config.yaml',
-                       product='config'):
+                       product='config', aliases=None):
     """Validate `data` against `schema` and apply it to `cfg`.
 
     `schema` is a sequence of rules, each a tuple of two to four elements:
@@ -102,24 +122,61 @@ def validate_and_apply(cfg, data, schema, unused=None, path_hint='config.yaml',
     to the reason it is inert. Those come back as warnings instead of raising, so
     a shipped-but-inert key is never silent but never blocks a boot either.
 
+    `aliases` maps a deprecated yaml_path to ``(canonical yaml_path, why)``. The
+    alias accepts the canonical rule's value — same coercion, same validator —
+    and comes back as a warning naming the canonical spelling and the reason the
+    old one exists. It is not a second rule: when the document carries both
+    spellings the canonical one is applied and the alias is reported as ignored,
+    so the two can never disagree about the value.
+
+    A config file is not read once and thrown away — it is a VOLUME copy that
+    outlives the image which wrote it, so a rename in one image must not make a
+    volume unbootable in the next. That is what `aliases` is for; a hard rename
+    without an alias is the failure t_59aff4a9 filed.
+
     Raises :class:`ConfigValidationError` listing EVERY problem; cfg is left
     untouched in that case, so a rejected document never half-applies.
     """
+    unused = {tuple(k): v for k, v in (unused or {}).items()}
+    rules = _normalize(schema)
+    # Normalize the tables BEFORE the empty-document shortcut: an alias that
+    # points at no rule is a product-code bug, and it must not be able to hide
+    # behind an empty config that happens to be mounted first.
+    aliases = _normalize_aliases(aliases, rules)
     if not data:
         return []
 
-    unused = {tuple(k): v for k, v in (unused or {}).items()}
-    rules = _normalize(schema)
     errors = []
     assignments = []
-    warnings = _collect(data, (), rules, unused, assignments, errors)
+    alias_hits = []
+    warnings = _collect(data, (), rules, aliases, unused, assignments,
+                        alias_hits, errors)
+
+    # A deprecated spelling stands in for its canonical key, never over it: the
+    # document can list them in either order, so decide here rather than by
+    # whichever the YAML happened to mention last.
+    canonical_present = {hit[2] for hit in assignments}
+    for alias_path, canonical_path, value in alias_hits:
+        attr_path, _subs, validator = rules[canonical_path]
+        alias_name, canonical_name = _dotted(alias_path), _dotted(canonical_path)
+        if canonical_path in canonical_present:
+            warnings.append(
+                f'{alias_name} — deprecated alias of "{canonical_name}", which '
+                f'this file also sets; the alias is ignored and '
+                f'{canonical_name} wins. Delete the alias.')
+            continue
+        warnings.append(
+            f'{alias_name} — accepted as a deprecated alias of '
+            f'"{canonical_name}": {aliases[alias_path][1]}. The value was '
+            f'applied; rename it to {canonical_name} to silence this.')
+        assignments.append((attr_path, value, alias_path, validator))
 
     # Coerce every candidate value; a bad type is a normal error, not a crash.
     coerced = []
     for attr_path, value, yaml_path, validator in assignments:
         try:
             annotation = _resolve_type(cfg, attr_path)
-            value = _coerce(value, annotation, '.'.join(yaml_path))
+            value = _coerce(value, annotation, _dotted(yaml_path))
             if validator is not None:
                 try:
                     validator(value)
@@ -127,7 +184,7 @@ def validate_and_apply(cfg, data, schema, unused=None, path_hint='config.yaml',
                     raise TypeError(str(exc))
             coerced.append((attr_path, value, yaml_path))
         except TypeError as exc:
-            errors.append(f'{".".join(yaml_path)} — {exc}')
+            errors.append(f'{_dotted(yaml_path)} — {exc}')
 
     if errors:
         raise ConfigValidationError(product, path_hint, errors)
@@ -194,13 +251,49 @@ def _normalize(schema):
     return out
 
 
-def _collect(node, prefix, rules, unused, assignments, errors):
+def _normalize_aliases(aliases, rules):
+    """{(alias yaml_path): (canonical yaml_path, reason)}.
+
+    An alias that names no rule is a bug in the product's table, not in the
+    operator's file: it would silently drop the key the operator set, which is
+    the exact failure this module exists to prevent. So it is refused at the
+    first validation pass instead of at the next restart.
+
+    An alias may only stand in for a PLAIN rule. A fan-out node is a container of
+    its own keys, and "which of these two containers wins" has no obvious answer
+    — refuse it rather than guess.
+    """
+    out = {}
+    for alias_path, spec in (aliases or {}).items():
+        alias_path = tuple(alias_path)
+        try:
+            canonical_path, reason = spec
+        except (TypeError, ValueError):
+            raise ValueError(
+                f'alias {_dotted(alias_path)} must map to (canonical_path, why), '
+                f'got {spec!r}')
+        canonical_path = tuple(canonical_path)
+        if canonical_path not in rules:
+            raise ValueError(
+                f'alias {_dotted(alias_path)} points at {_dotted(canonical_path)}, '
+                f'which is not a schema rule')
+        if rules[canonical_path][1] is not None:
+            raise ValueError(
+                f'alias {_dotted(alias_path)} points at the fan-out rule '
+                f'{_dotted(canonical_path)}; an alias may only stand in for a '
+                f'plain one-value rule')
+        out[alias_path] = (canonical_path, reason)
+    return out
+
+
+def _collect(node, prefix, rules, aliases, unused, assignments, alias_hits, errors):
     """Walk the document, matching nodes against the rules.
 
     A plain rule consumes its whole subtree and is not descended into. A fan-out
     rule descends one level, because its node is a container of its own keys. A
     node that is merely a step on the way to a rule (``locations``) is descended
-    into. Anything else is unknown.
+    into. An alias is recorded for the caller to reconcile against the canonical
+    key. Anything else is unknown.
     """
     warnings = []
     if not isinstance(node, dict):
@@ -216,10 +309,13 @@ def _collect(node, prefix, rules, unused, assignments, errors):
             else:
                 warnings += _collect_fanout(value, path, attr_path, subs, assignments,
                                             errors)
+        elif path in aliases:
+            alias_hits.append((path, aliases[path][0], value))
         elif path in unused:
-            warnings.append(f'{".".join(path)} — {unused[path]}')
+            warnings.append(f'{_dotted(path)} — {unused[path]}')
         elif path in containers:
-            warnings += _collect(value, path, rules, unused, assignments, errors)
+            warnings += _collect(value, path, rules, aliases, unused, assignments,
+                                 alias_hits, errors)
         else:
             errors.append(_unknown_message(path, value, rules))
     return warnings
@@ -363,6 +459,11 @@ def _coerce(value, annotation, path):
 # ---------------------------------------------------------------------------
 # small path helpers
 # ---------------------------------------------------------------------------
+
+def _dotted(path):
+    """'a.b.c' for a rule path tuple — the one spelling every message uses."""
+    return '.'.join(path)
+
 
 def _set_path(cfg, attr_path, value):
     cur = cfg

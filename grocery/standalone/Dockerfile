@@ -90,7 +90,8 @@ COPY grocery/config.yaml /app/config.yaml
 # ── supervisord + entrypoint ──────────────────────────────────────────────────
 COPY grocery/standalone/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 COPY grocery/standalone/entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+COPY grocery/standalone/healthcheck.sh /usr/local/bin/verisim-healthcheck
+RUN chmod +x /entrypoint.sh /usr/local/bin/verisim-healthcheck
 
 # ── Boot-time migrations ──────────────────────────────────────────────────────
 # Applied by entrypoint.sh on EVERY boot, as postgres, in name order. The
@@ -125,5 +126,24 @@ ENV POSTGRES_USER=verisim \
 
 # API: 8000   UI: 8501   PostgreSQL: 5432
 EXPOSE 8000 8501 5432
+
+# ── Health ────────────────────────────────────────────────────────────────────
+# Baked in so a plain `docker run` (which is what build-and-push.sh and the
+# quick-start comments above document) has a health signal at all: this image
+# carried NO HEALTHCHECK until t_59aff4a9, so `docker run` without the compose
+# stack reported `Up` no matter what the generator did.
+#
+# The probe is grocery/standalone/healthcheck.sh — database reachable, a
+# generation_stats row inside the window, and supervisor not reporting the
+# generator FATAL. A `healthcheck:` block in compose.yaml OVERRIDES this one;
+# the deployed stack's own probe is the same step-2 question with the same 5
+# minute window, so the two agree about what healthy means.
+#
+# 5 minutes is 10 ticks of margin at tick_interval_seconds: 30. If that interval
+# is ever raised, raise VERISIM_HEALTH_MAX_STALE_SECONDS with it or a
+# slow-but-alive generator flaps.
+ENV VERISIM_HEALTH_MAX_STALE_SECONDS=300
+HEALTHCHECK --interval=30s --timeout=10s --retries=4 --start-period=180s \
+    CMD ["/usr/local/bin/verisim-healthcheck"]
 
 ENTRYPOINT ["/entrypoint.sh"]

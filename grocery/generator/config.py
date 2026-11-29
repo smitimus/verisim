@@ -1,7 +1,18 @@
 """
 Configuration loader for the grocery data generator.
-Reads /config/config.yaml (mounted from stacks/verisim-grocery/config.yaml)
-and merges with environment variables for DB connection.
+
+Reads ``/config/config.yaml`` and merges it with environment variables for the
+DB connection.
+
+WHICH config.yaml IS LIVE: the container's, not the image's. ``entrypoint.sh``
+copies ``/app/config.yaml`` into ``/config`` only when the volume holds no config
+at all, and never again — so an upgraded image keeps running against whatever
+the previous image (or an operator) last wrote to ``/config/config.yaml``.
+Editing ``grocery/config.yaml`` in this repo changes what a FRESH volume is
+seeded with; it does not change a running slot. That distinction used to be
+invisible here, and a config volume written by a branch image (`generator.
+backfill_window_days`) refused to let a merged image start while the container
+read healthy — see ALIASES below and t_59aff4a9.
 """
 import logging
 import os
@@ -10,7 +21,7 @@ import yaml
 from dataclasses import dataclass, field
 from typing import Dict, List
 
-from config_schema import validate_and_apply
+from config_schema import ConfigValidationError, validate_and_apply
 
 log = logging.getLogger(__name__)
 
@@ -181,6 +192,16 @@ class GeneratorConfig:
     # How far back a fresh database is backfilled. Also the horizon promotion
     # validity windows are back-dated to, so a promo seeded at the end of the
     # horizon covers every transaction that can reference it.
+    #
+    # ONE NUMBER, TWO SPELLINGS. The unmerged t_6bd8199e retention branch renamed
+    # this knob to `backfill_window_days` (the floor a backfill may not write
+    # below) and kept `backfill_lookback_days` as its legacy alias. That branch
+    # is not on main, but the IMAGES built from it wrote the new spelling into
+    # each slot's /config volume — a volume outlives the image that wrote it, so
+    # a merged image then refused to boot on it (t_59aff4a9). ALIASES below is
+    # the other direction of the same courtesy: main's name stays canonical and
+    # the branch's spelling is accepted. If t_6bd8199e ever merges, flip the two
+    # names and keep the alias — a slot must never be wedged by a rename.
     backfill_lookback_days: int = 30
 
 
@@ -646,6 +667,35 @@ KNOWN_UNUSED = {
         'not read; the double_coupons block scales only the coupon multiplier',
 }
 
+# ---------------------------------------------------------------------------
+# Aliases — deprecated spellings of a key, mapped onto the canonical one.
+# ---------------------------------------------------------------------------
+# shape: (alias yaml path) -> (canonical yaml path, why the old spelling exists)
+#
+# A config file is a VOLUME (`/config/config.yaml`), and it is written by
+# whatever image the slot last ran — not by the image that is starting now. So a
+# renamed knob is not a local edit: it is a persistent wedge. The t_6bd8199e
+# retention branch renamed `generator.backfill_lookback_days` to
+# `generator.backfill_window_days` and shipped images that wrote the new spelling
+# into test/107's volume; rolling d7f9942 (which knows only the old name) onto
+# that slot crash-looped the generator on the first boot, and the container read
+# healthy because nothing asks the generator anything (t_59aff4a9).
+#
+# The fix is NOT to adopt the branch's name — the branch is unmerged, and main is
+# where the retention contract will land. It is to accept both, one rule, one
+# value: an alias is applied only when its canonical key is absent, and it always
+# warns so the volume can be cleaned up on a schedule of its own.
+ALIASES = {
+    ('generator', 'backfill_window_days'): (
+        ('generator', 'backfill_lookback_days'),
+        'the unmerged t_6bd8199e retention branch renamed the knob, and its '
+        'images wrote that spelling into /config; it is the same number'),
+}
+
+# Warnings already written to the log by this process — see _apply_yaml. A
+# document is re-read every tick; its warnings are not news after the first one.
+_logged_warnings = set()
+
 
 def _load_yaml(path: str) -> dict:
     try:
@@ -667,6 +717,59 @@ def load_config() -> 'Config':
     )
     _apply_yaml(cfg, _load_yaml(conf_path))
     return cfg
+
+
+def check_config_file(path=None) -> tuple:
+    """Answer "would the generator start on this file?" without starting it.
+
+    Returns ``(ok, report)``. ``ok`` is False only for a document `load_config`
+    would reject, and `report` is then the same multi-problem message the
+    generator's own exception carries — so the boot gate's output and the
+    crash-loop's log line are the same text.
+
+    `path` defaults to the file the generator itself would read
+    (``$CONF_PATH``, then ``/config/config.yaml``): the point of the gate is to
+    inspect the VOLUME copy, which is the one that runs. It goes through
+    `_apply_yaml` — the only code that validates YAML — rather than a second
+    parser, so the gate cannot bless a file the generator then refuses (or the
+    reverse).
+
+    The entrypoint runs this as `main.py --check-config`; a rejected volume copy
+    then fails the boot by name instead of surfacing as a supervisor `FATAL`
+    line under a container that reports healthy (t_59aff4a9).
+    """
+    if path is None:
+        path = os.environ.get('CONF_PATH', '/config/config.yaml')
+    data = _load_yaml(path)
+    cfg = Config(conf_path=path)
+    try:
+        warnings = _apply_yaml(cfg, data, [])
+    except ConfigValidationError as exc:
+        return False, str(exc)
+
+    lines = []
+    if not data:
+        lines.append(f'{path}: no config file — every generator default applies.')
+    else:
+        lines.append(f'{path}: {len(_flatten_keys(data))} keys accepted.')
+    lines.append(
+        f'  effective: tick_interval_seconds={cfg.generator.tick_interval_seconds}, '
+        f'backfill_lookback_days={cfg.generator.backfill_lookback_days}, '
+        f'store_count={cfg.locations.store_count}')
+    for warning in warnings:
+        lines.append(f'  warning: {warning}')
+    return True, '\n'.join(lines)
+
+
+def _flatten_keys(node, prefix=()):
+    """Every leaf key path in a YAML document (counted, never logged)."""
+    keys = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            keys.extend(_flatten_keys(value, prefix + (str(key),)))
+    else:
+        keys.append(prefix)
+    return keys
 
 
 def reload_config(cfg: 'Config') -> 'Config':
@@ -730,12 +833,29 @@ def _merge_vendor_defaults(cfg: 'Config', block: dict) -> None:
         cfg.vendors.vendors = merged
 
 
-def _apply_yaml(cfg: 'Config', data: dict) -> None:
+def _apply_yaml(cfg: 'Config', data: dict, warnings=None) -> list:
+    """Validate `data` and apply it. Returns the warnings, and appends them to
+    `warnings` when a caller wants them back (the boot gate does; nothing
+    reads them in the generator's own path)."""
     if not data:
-        return
-    for warning in validate_and_apply(cfg, data, SCHEMA, unused=KNOWN_UNUSED,
-                                      path_hint=cfg.conf_path, product='grocery'):
+        return warnings if warnings is not None else []
+    found = validate_and_apply(cfg, data, SCHEMA, unused=KNOWN_UNUSED,
+                               path_hint=cfg.conf_path, product='grocery',
+                               aliases=ALIASES)
+    # Log each distinct warning ONCE per process. This function runs on every
+    # reload (every tick, ~2880/day), and a warning describes a static property
+    # of the document — a deprecated key, an inert key — not something that
+    # changes tick to tick. Logging it 2880 times buries the line it is trying to
+    # surface; once per process is loud enough and stays readable. It is still
+    # RETURNED on every call, so the boot gate reports the current file every
+    # time it runs.
+    for warning in found:
+        if warning in _logged_warnings:
+            continue
+        _logged_warnings.add(warning)
         log.warning('config.yaml: %s', warning)
+    if warnings is not None:
+        warnings.extend(found)
 
     gen = data.get('generator', {})
     if 'tick_interval_seconds' in gen:
@@ -903,3 +1023,5 @@ def _apply_yaml(cfg: 'Config', data: dict) -> None:
         cfg.initial_product_count = int(prods['initial_count'])
     if 'departments' in prods:
         cfg.departments = prods['departments']
+
+    return warnings if warnings is not None else found

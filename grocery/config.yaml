@@ -1,7 +1,27 @@
 # =============================================================================
 # Data Generator — Grocery / Supermarket
-# Configuration file — mounted read-only into the generator container.
-# Changes here take effect on the next tick (no restart needed).
+# Configuration file.
+#
+# READ THIS BEFORE EDITING: the file that runs is the COPY IN THE CONTAINER'S
+# /config VOLUME, not this one. The image carries this file at /app/config.yaml
+# and the entrypoint copies it to /config/config.yaml only when the volume holds
+# no config at all; it is never overwritten afterwards. So:
+#
+#   * editing this file changes what a FRESH volume is seeded with (and what CI
+#     tests), it does not change a slot that is already running;
+#   * a slot runs whatever the last image to touch its volume wrote there, which
+#     is how an unmerged branch's renamed key came to wedge a merged image
+#     (t_59aff4a9 — see the alias note on generator.backfill_lookback_days);
+#   * the live file is at /config/config.yaml inside the container, on an
+#     anonymous docker volume: `docker inspect <ctr> --format
+#     '{{range .Mounts}}{{.Destination}} {{.Name}}{{end}}'`.
+#
+# Conventional YAML only, and every key must exist in grocery/generator/config.py
+# (SCHEMA / KNOWN_UNUSED / ALIASES): an unknown key or a wrong type makes
+# load_config raise, so the generator will not start. config.yaml is re-read
+# every tick, so a change to a RUNNING slot's copy takes effect on the next tick
+# — except for a rejected document, which the running generator refuses outright
+# (the boot gate only guards the boot).
 # =============================================================================
 
 generator:
@@ -17,6 +37,14 @@ generator:
                                    # the configured pos_transactions_per_day.
   backfill_lookback_days: 30       # history a fresh DB is backfilled over; also
                                    # the horizon promo validity windows start at
+                                   # ONE NUMBER, TWO SPELLINGS. An unmerged
+                                   # retention branch (t_6bd8199e) renamed this
+                                   # knob to `backfill_window_days` and its images
+                                   # wrote that spelling into slot volumes, so the
+                                   # old name would refuse to boot on them
+                                   # (t_59aff4a9). Both are accepted and mean the
+                                   # same thing; if both appear in one file this
+                                   # one wins. Prefer this spelling.
 
 locations:
   store_count: 3                   # number of store locations

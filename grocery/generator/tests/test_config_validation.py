@@ -19,6 +19,7 @@ Each test below pins one behaviour:
 import dataclasses
 import hashlib
 import os
+import sys
 
 import pytest
 import yaml
@@ -216,6 +217,229 @@ def test_known_unused_key_still_applies_its_valid_siblings(tmp_path):
         gc.SCHEMA, unused=gc.KNOWN_UNUSED)
 
     assert cfg.scenarios.holiday_week_multiplier == 2.5
+
+
+# ---------------------------------------------------------------------------
+# aliases — a renamed knob must not wedge a config volume (t_59aff4a9)
+# ---------------------------------------------------------------------------
+
+# The exact document shape a t_6bd8199e image wrote into test/107's /config
+# volume. Rolling a merged image onto that slot raised ConfigValidationError
+# and crash-looped the generator while the container read healthy.
+BRANCH_VOLUME_YAML = """\
+generator:
+  tick_interval_seconds: 30
+  simulation_minutes_per_tick: 15
+  backfill_window_days: 30
+locations:
+  store_count: 3
+  warehouse_count: 1
+"""
+
+
+def test_branch_volume_copy_now_boots(tmp_path):
+    """The card's reproduction, as a test: a volume written by the unmerged
+    retention branch must load on the merged tree."""
+    cfg = _load(tmp_path, BRANCH_VOLUME_YAML)
+
+    assert cfg.generator.backfill_lookback_days == 30
+    assert cfg.locations.store_count == 3
+
+
+def test_alias_applies_its_value_to_the_canonical_field(tmp_path):
+    """Not just 'accepted' — the number has to land on the knob the generator
+    reads, or the alias is the silent no-op this module exists to prevent."""
+    cfg = _load(tmp_path, 'generator:\n  backfill_window_days: 7\n')
+
+    assert cfg.generator.backfill_lookback_days == 7
+
+
+def test_alias_reports_itself_as_deprecated(tmp_path):
+    """A stale volume has to be visible, not merely tolerated: the warning names
+    the canonical key the operator should write."""
+    cfg = gc.Config()
+    warnings = validate_and_apply(
+        cfg, {'generator': {'backfill_window_days': 30}}, gc.SCHEMA,
+        unused=gc.KNOWN_UNUSED, aliases=gc.ALIASES)
+
+    assert len(warnings) == 1
+    assert 'generator.backfill_window_days' in warnings[0]
+    assert 'generator.backfill_lookback_days' in warnings[0]
+    assert 'deprecated' in warnings[0]
+
+
+def test_canonical_key_wins_over_the_alias_in_either_order():
+    """Both spellings in one file is one number: the canonical key decides, and
+    the alias is reported IGNORED rather than silently overwriting it."""
+    for text in ({'backfill_lookback_days': 5, 'backfill_window_days': 9},
+                 {'backfill_window_days': 9, 'backfill_lookback_days': 5}):
+        cfg = gc.Config()
+        warnings = validate_and_apply(
+            cfg, {'generator': text}, gc.SCHEMA,
+            unused=gc.KNOWN_UNUSED, aliases=gc.ALIASES)
+
+        assert cfg.generator.backfill_lookback_days == 5, text
+        assert any('ignored' in w for w in warnings), warnings
+
+
+def test_alias_is_type_checked_like_its_canonical_rule(tmp_path):
+    """An alias is not a free pass: the canonical rule's coercion still applies,
+    and the message names the key the operator actually wrote."""
+    with pytest.raises(ConfigValidationError) as exc:
+        _load(tmp_path, 'generator:\n  backfill_window_days: thirty\n')
+
+    assert 'generator.backfill_window_days' in str(exc.value)
+    assert 'integer' in str(exc.value)
+
+
+def test_alias_to_a_missing_rule_is_refused():
+    """A product table that points an alias at nothing would silently drop the
+    operator's key — refuse it at validation rather than at the next restart."""
+    with pytest.raises(ValueError) as exc:
+        validate_and_apply(gc.Config(), {'generator': {'backfill_window_days': 1}},
+                           gc.SCHEMA,
+                           aliases={('generator', 'backfill_window_days'):
+                                    (('generator', 'nope'), 'because')})
+
+    assert 'nope' in str(exc.value)
+
+
+def test_alias_to_a_fanout_rule_is_refused():
+    """'Which of these two containers wins' has no obvious answer, so the table
+    may not express it."""
+    with pytest.raises(ValueError) as exc:
+        validate_and_apply(
+            gc.Config(), {}, gc.SCHEMA,
+            aliases={('generator', 'backfill_window_days'): (
+                ('locations', 'store_employees_per_location'), 'because')})
+
+    assert 'fan-out' in str(exc.value)
+
+
+def test_every_shipped_alias_targets_a_schema_rule():
+    """The table is data, so it can rot: this fails the moment an alias outlives
+    the rule it stands in for."""
+    from config_schema import _normalize
+
+    rules = _normalize(gc.SCHEMA)
+    for alias_path, (canonical_path, reason) in gc.ALIASES.items():
+        assert canonical_path in rules, (alias_path, canonical_path)
+        assert rules[canonical_path][1] is None, (alias_path, 'fan-out target')
+        assert reason, f'{alias_path} carries no reason'
+
+
+# ---------------------------------------------------------------------------
+# the boot gate (t_59aff4a9) — check_config_file is what entrypoint.sh runs
+# ---------------------------------------------------------------------------
+
+def test_check_config_file_accepts_the_shipped_config():
+    _gen_dir, product_dir = _generator_dir()
+    ok, report = gc.check_config_file(os.path.join(product_dir, 'config.yaml'))
+
+    assert ok, report
+    assert 'keys accepted' in report
+    # The effective values are the point of a gate: they are the answer to
+    # "which config did this container just start on?"
+    assert 'backfill_lookback_days=30' in report
+
+
+def test_check_config_file_rejects_what_load_config_rejects(tmp_path):
+    """The gate and the generator must not be able to disagree."""
+    path = _write(tmp_path, 'generator:\n  tick_interval_secondz: 999\n')
+
+    ok, report = gc.check_config_file(path)
+
+    assert ok is False
+    with pytest.raises(ConfigValidationError) as exc:
+        _load(tmp_path, 'generator:\n  tick_interval_secondz: 999\n')
+    assert 'generator.tick_interval_secondz' in report
+    assert 'unknown key' in report
+    assert report.strip() == str(exc.value).strip()
+
+
+def test_check_config_file_boots_the_branch_volume_and_says_why(tmp_path):
+    """The whole card in one assertion: the poisoned volume is accepted, and the
+    gate's report tells the operator the key is a deprecated spelling."""
+    path = _write(tmp_path, BRANCH_VOLUME_YAML)
+
+    ok, report = gc.check_config_file(path)
+
+    assert ok, report
+    assert 'backfill_window_days' in report
+    assert 'deprecated' in report
+    assert 'backfill_lookback_days=30' in report
+
+
+def test_check_config_file_defaults_to_the_volume_copy(tmp_path, monkeypatch):
+    """The gate must inspect /config/config.yaml (the file that RUNS), not
+    /app/config.yaml — misreading the image copy is the bug that hid this."""
+    path = _write(tmp_path, BRANCH_VOLUME_YAML)
+    monkeypatch.setenv('CONF_PATH', path)
+
+    ok, report = gc.check_config_file()
+
+    assert ok, report
+    assert path in report
+
+
+def test_a_deprecated_key_is_logged_once_not_every_tick(tmp_path, caplog):
+    """config.yaml is re-read every tick (~2880/day). A warning about a static
+    property of the document must not bury itself: once per process in the log,
+    but still returned on every call so the boot gate can report the file it is
+    looking at right now."""
+    path = _write(tmp_path, BRANCH_VOLUME_YAML)
+    cfg = gc.Config(conf_path=path)
+    import logging
+    gc._logged_warnings.clear()      # the dedupe is per PROCESS
+    with caplog.at_level(logging.WARNING, logger=gc.__name__):
+        gc._apply_yaml(cfg, gc._load_yaml(path), [])
+        gc._apply_yaml(cfg, gc._load_yaml(path), [])
+        warnings = gc._apply_yaml(cfg, gc._load_yaml(path), [])
+
+    deprecated = [r for r in caplog.records if 'deprecated' in r.getMessage()]
+    assert len(deprecated) == 1, [r.getMessage() for r in caplog.records]
+    assert len(warnings) == 1 and 'deprecated' in warnings[0]
+
+
+def _cli_env(path):
+    """Env for the `main.py --check-config` child: CONF_PATH at the document
+    under test, and the parent's import path, so the child resolves `yaml` and
+    `config_schema` exactly the way this process did (a venv in the image, a
+    scratch dependency target on the bench host)."""
+    env = dict(os.environ, CONF_PATH=path)
+    env['PYTHONPATH'] = os.pathsep.join(p for p in sys.path if p)
+    return env
+
+
+def test_check_config_cli_exits_zero_on_a_good_file(tmp_path):
+    """The command the entrypoint actually calls, end to end."""
+    import subprocess
+    gen_dir, product_dir = _generator_dir()
+    path = _write(tmp_path, BRANCH_VOLUME_YAML)
+
+    proc = subprocess.run([sys.executable, os.path.join(gen_dir, 'main.py'),
+                           '--check-config'], cwd=gen_dir, env=_cli_env(path),
+                          capture_output=True, text=True, timeout=120)
+
+    assert proc.returncode == 0, proc.stderr
+    assert 'deprecated' in proc.stdout
+    assert 'keys accepted' in proc.stdout
+
+
+def test_check_config_cli_exits_non_zero_on_a_rejected_file(tmp_path):
+    """Non-zero is what makes the gate fail the boot instead of supervisord
+    turning it into a FATAL line nobody reads."""
+    import subprocess
+    gen_dir, _product_dir = _generator_dir()
+    path = _write(tmp_path, 'generator:\n  backfill_window_dayz: 30\n')
+
+    proc = subprocess.run([sys.executable, os.path.join(gen_dir, 'main.py'),
+                           '--check-config'], cwd=gen_dir, env=_cli_env(path),
+                          capture_output=True, text=True, timeout=120)
+
+    assert proc.returncode != 0, proc.stdout
+    assert 'unknown key' in proc.stderr
+    assert 'backfill_window_dayz' in proc.stderr
 
 
 # ---------------------------------------------------------------------------
