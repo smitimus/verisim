@@ -158,7 +158,12 @@ TABLE_OR_COLUMN_OPTIONAL = {
     # role does not own the table), so neither is present. See
     # docs/cross_schema_relationship_map.md §3a.
     "HARD-29": ("pos", "customers", None),
-    "SEMA-14": ("pos", "customers", None),
+    # SEMA-14 was registered against `pos.customers` when the id was shared with
+    # a household assertion. It is the short-ship vendor check and reads
+    # `inv.short_ship_events` / `inv.products`, so the stale entry meant a data
+    # dir without the customer dimension SKIPPED the one assertion that was red
+    # (t_e57e4397). Register the relation the query actually reads.
+    "SEMA-14": ("inv", "short_ship_events", None),
     "SEMA-15": ("pos", "loyalty_members", "customer_id"),
 
     # t_57b1a1ab: the vendor layer (suppliers, delivery schedules, short-ships,

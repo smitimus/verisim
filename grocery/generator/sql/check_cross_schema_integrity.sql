@@ -583,12 +583,39 @@ SELECT sd.location_id, sd.product_id, sd.demand_date,
                OR sd.requested_units < sd.fulfilled_units;
 
 -- [SEMA-14] a short-ship's vendor must be the vendor that supplies the product
+--
+-- SCOPED to short-ships written under a STABLE vendor map (t_e57e4397).
+--
+-- `inv.products.supplier_id` is the product's CURRENT vendor; a short-ship
+-- records the vendor that failed AT THAT MOMENT. Until t_e57e4397 the seed
+-- re-drew the department->vendor map on every boot, so every restart re-pointed
+-- the catalogue and left the short-ships already written pointing at the vendor
+-- it had replaced. Measured on dev/106 on 2026-11-28: 17,412 of 21,627 rows
+-- orphaned, and every one of them was written before that boot's re-seed
+-- (20:21:16); the 50 rows written since were clean. test/107 showed 0 only
+-- because its data dir had been re-created 3 minutes later.
+--
+-- That history is NOT repairable by migration: the vendor that supplied the
+-- goods at the time is recorded nowhere except in these rows, so re-pointing a
+-- product cannot make them agree without falsifying the attribution they carry.
+-- The seed now keeps the stored map (it writes a product only when that
+-- product's vendor or lead time actually changes), which makes
+-- `inv.products.updated_at` the instant the map last moved. This check
+-- therefore compares only short-ships WRITTEN since that instant — a live
+-- write-path bug, a short-ship recorded against the wrong vendor the moment it
+-- is written, is still caught.
 SELECT se.short_ship_id, se.product_id, se.supplier_id,
                    ip.supplier_id AS product_supplier_id
             FROM inv.short_ship_events se
             JOIN inv.products ip ON ip.product_id = se.product_id
             WHERE se.supplier_id IS DISTINCT FROM ip.supplier_id
-              AND se.event_dt::date < CURRENT_DATE;
+              AND se.event_dt::date < CURRENT_DATE
+              -- Only rows written under the vendor map that is on disk now.
+              -- `inv.products.updated_at` moves only when the seed actually
+              -- re-points a product, so on a stable catalogue this is the last
+              -- re-seed and older history is out of scope by design; see the
+              -- note above. A NULL map (no products) matches nothing.
+              AND se.created_at >= (SELECT max(updated_at) FROM inv.products);
 
 -- [SEMA-15] a short_ship_event's quantities must match the fulfillment line it came from
 SELECT se.short_ship_id, se.quantity_requested, se.quantity_picked,

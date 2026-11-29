@@ -1,0 +1,209 @@
+"""
+The department -> vendor map must survive a restart (t_e57e4397).
+
+THE DEFECT
+----------
+`seed_supplier_assignments` runs on EVERY boot ("Assigned 495 products across 7
+vendors" in each container start's log). It drew one vendor per department with
+
+    for department in {p['department'] for p in products}:      # a SET
+        dept_vendor[department] = random.choice(pool)           # ambient RNG
+
+Two things there are process-scoped, not decision-scoped: iteration over a set
+of strings follows `PYTHONHASHSEED` (randomised per process by default), and the
+module-level `random` is seeded from the OS at import. So the mapping was
+re-drawn on every restart, `inv.products.supplier_id` was re-pointed, and every
+`inv.short_ship_events` row already written kept the vendor it recorded at the
+time — which is no longer the product's vendor. SEMA-14 measures exactly that.
+
+Measured on dev/106 on 2026-11-28 (not inferred):
+
+    short_ship_events 21,672   orphans 17,412
+    written before that boot's re-seed (2026-11-28 20:21:16)   21,627 -> 17,412
+    written since                                                50 ->      0
+
+test/107 showed 0 orphans only because its data dir had been re-created three
+minutes after that boot. The original card's 24,347 rows on test/107 belonged to
+a data dir that no longer exists.
+
+WHAT THESE TESTS PIN
+--------------------
+1. The plan is a pure function of (catalogue, departments, stored assignment):
+   two draws under different ambient RNG states produce the SAME map, and the
+   vendor list's order does not matter.
+2. The stored assignment wins. Once `inv.products` points a department at a
+   vendor, a later boot re-uses that vendor verbatim instead of drawing again.
+3. The DSD / warehouse split survives the incumbent rule: a DSD department
+   never keeps (or receives) a warehouse vendor, and a warehouse department
+   never receives a DSD one.
+4. The regression itself is demonstrated, not asserted by faith:
+   monkeypatching the decision RNG back to the ambient module reproduces the old
+   flip-flop.
+
+No database here — `plan_supplier_assignments` is the half of the seed that
+decides, and it is the half that was unstable. The live A/B (same 495 products,
+two seeds, catalogue re-pointed vs not) was run against scratch PostgreSQL from
+both `origin/main` and this branch and is recorded on the card.
+"""
+import random
+
+import pytest
+
+from grocery.generator.models import suppliers
+
+
+def _vendor(name, model, code=None):
+    return {
+        'supplier_id': 'id-' + name,
+        'supplier_name': name,
+        'supplier_code': code or name[:8].upper(),
+        'fulfillment_model': model,
+        'lead_time_mean_days': 2.0,
+        'lead_time_stddev_days': 0.5,
+    }
+
+
+WAREHOUSE = [
+    _vendor('C&S Wholesale Grocers', 'warehouse', 'CSWG'),
+    _vendor('Nash Finch', 'warehouse', 'NFIN'),
+    _vendor('UNFI', 'warehouse', 'UNFI'),
+    _vendor('Supervalu', 'warehouse', 'SVLU'),
+]
+DSD = [
+    _vendor('FreshFields Produce', 'dsd', 'FFPR'),
+    _vendor('KeHE Distributors', 'dsd', 'KEHE'),
+]
+VENDORS = WAREHOUSE + DSD
+
+DSD_DEPARTMENTS = ['Produce', 'Deli']
+
+PRODUCTS = [
+    {'product_id': 'p-%s-%02d' % (dept, i), 'department': dept}
+    for dept in ('Produce', 'Deli', 'Bakery', 'Frozen Foods', 'Household')
+    for i in range(9)
+]
+
+
+def _map(planned):
+    """The product -> vendor_id map, which is the thing that must not move."""
+    return {product_id: vendor['supplier_id']
+            for product_id, vendor in planned.items()}
+
+
+def _plan(ambient_seed, vendors=None, incumbent=None):
+    random.seed(ambient_seed)
+    return suppliers.plan_supplier_assignments(
+        vendors if vendors is not None else VENDORS,
+        PRODUCTS,
+        incumbent_by_department=incumbent or {},
+        dsd_departments=DSD_DEPARTMENTS,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. The plan is reproducible from its inputs
+# ---------------------------------------------------------------------------
+
+def test_two_boots_with_different_process_entropy_agree():
+    """Two seeds of the ambient RNG must not move the map.
+
+    This is the A/B the card asks for, in the smallest form: the old code drew
+    from exactly this RNG, so `random.seed(1)` then `random.seed(2)` was enough
+    to move a department to a different vendor.
+    """
+    assert _map(_plan(1)) == _map(_plan(2))
+
+
+def test_the_catalogue_order_does_not_move_the_map():
+    """Vendor rows arrive from a query; their order is not a decision."""
+    forward = _map(_plan(7))
+    backward = _map(_plan(7, vendors=list(reversed(VENDORS))))
+    assert forward == backward
+
+
+def test_plan_is_empty_without_a_catalogue_or_products():
+    assert suppliers.plan_supplier_assignments([], PRODUCTS) == {}
+    assert suppliers.plan_supplier_assignments(VENDORS, []) == {}
+
+
+# ---------------------------------------------------------------------------
+# 2. The stored assignment wins
+# ---------------------------------------------------------------------------
+
+def test_incumbent_vendor_is_reused_verbatim():
+    """Bakery already belongs to Supervalu: a later boot must not re-draw it."""
+    drawn = _map(_plan(11))['p-Bakery-00']
+    other = next(v['supplier_id'] for v in WAREHOUSE
+                 if v['supplier_id'] != drawn)
+
+    planned = _plan(11, incumbent={'Bakery': other})
+
+    assert {pid: vid for pid, vid in _map(planned).items()
+            if pid.startswith('p-Bakery')} == {
+        pid: other for pid, vid in _map(planned).items()
+        if pid.startswith('p-Bakery')}
+    # ... and the other departments are untouched by that incumbent.
+    assert _map(planned)['p-Household-00'] == _map(_plan(11))['p-Household-00']
+
+
+def test_incumbent_that_left_the_catalogue_is_replaced():
+    planned = _map(_plan(3, incumbent={'Bakery': 'id-a-vendor-that-was-deleted'}))
+    assert planned['p-Bakery-00'] in {v['supplier_id'] for v in WAREHOUSE}
+
+
+# ---------------------------------------------------------------------------
+# 3. The DSD / warehouse split survives both rules
+# ---------------------------------------------------------------------------
+
+def test_dsd_departments_get_a_dsd_vendor_and_warehouse_departments_a_warehouse_one():
+    dsd_ids = {v['supplier_id'] for v in DSD}
+    warehouse_ids = {v['supplier_id'] for v in WAREHOUSE}
+    planned = _map(_plan(5))
+    for pid, vendor_id in planned.items():
+        if pid.startswith('p-Produce') or pid.startswith('p-Deli'):
+            assert vendor_id in dsd_ids, pid
+        else:
+            assert vendor_id in warehouse_ids, pid
+
+
+def test_an_incumbent_cannot_keep_a_dsd_department_on_a_warehouse_vendor():
+    """SEMA-16/SEMA-30: a warehouse vendor cannot deliver a DSD department.
+
+    A data dir assigned before `dsd_departments` named Produce carries a
+    warehouse vendor there. Keeping it would put a warehouse short on the shelf
+    (`detected_source = 'dsd_delivery'`) — the split must re-point instead.
+    """
+    stale = WAREHOUSE[0]['supplier_id']
+    planned = _map(_plan(5, incumbent={'Produce': stale}))
+    assert planned['p-Produce-00'] != stale
+
+
+def test_a_perishable_department_falls_back_to_warehouse_without_dsd_vendors():
+    planned = _map(_plan(5, vendors=WAREHOUSE))
+    assert planned['p-Produce-00'] in {v['supplier_id'] for v in WAREHOUSE}
+
+
+# ---------------------------------------------------------------------------
+# 4. The regression itself
+# ---------------------------------------------------------------------------
+
+def test_the_process_rng_is_what_repointed_the_catalogue(monkeypatch):
+    """Reproduce the defect by putting the ambient RNG back in the decision.
+
+    If this test ever fails, `_stable_rng` has stopped being the thing that
+    makes the map stable — the property the other tests assert would then be a
+    coincidence of the fixtures rather than of the code.
+    """
+    monkeypatch.setattr(suppliers, '_stable_rng', lambda *parts: random)
+
+    assert _map(_plan(1)) != _map(_plan(2))
+
+
+def test_the_decision_rng_ignores_the_ambient_state():
+    suppliers._stable_rng('verisim-vendor-assignment', 'bakery', 'A|B').random()
+    random.seed(1)
+    first = suppliers._stable_rng('verisim-vendor-assignment', 'bakery', 'A|B').random()
+    random.seed(2)
+    second = suppliers._stable_rng('verisim-vendor-assignment', 'bakery', 'A|B').random()
+
+    assert first == second

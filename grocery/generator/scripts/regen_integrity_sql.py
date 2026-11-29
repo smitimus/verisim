@@ -56,6 +56,11 @@ def main() -> int:
             last_dimension = spec.dimension
         out.append("")
         out.append(f"-- [{spec.id}] {spec.title}")
+        if spec.note:
+            out.append("--")
+            for line in spec.note.strip().splitlines():
+                out.append(("-- " + line).rstrip())
+            out.append("--")
         out.append(spec.sql.strip().rstrip(";") + ";")
     out.append("")
 

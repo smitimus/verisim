@@ -510,6 +510,129 @@ def seed_dsd_schedules(conn, cfg: Config, suppliers: List[Dict],
     return len(records)
 
 
+def _stable_rng(*parts) -> random.Random:
+    """
+    A private RNG keyed by the DECISION, not by the process.
+
+    `random.choice` off the module-level RNG made the department→vendor map
+    depend on when the process happened to start: each boot drew again,
+    re-pointed `inv.products.supplier_id`, and left every `short_ship_events`
+    row already written against the previous vendor with a supplier that is no
+    longer the product's (SEMA-14, t_e57e4397 — 17,412 orphans on dev/106, all
+    of them written before the 2026-11-28 re-seed). A stored catalogue property
+    has to be reproducible from its inputs, so the draw is keyed by them.
+    """
+    key = ":".join(str(p) for p in parts)
+    return random.Random(
+        int(hashlib.sha256(key.encode('utf-8')).hexdigest()[:16], 16))
+
+
+def plan_supplier_assignments(vendors: List[Dict], products: List[Dict],
+                              incumbent_by_department: Optional[Dict[str, str]] = None,
+                              dsd_departments: Optional[List[str]] = None
+                              ) -> Dict[str, Dict]:
+    """
+    The pure decision behind `seed_supplier_assignments` — no database.
+
+    Returns `{product_id: vendor}`. Two rules, in this order:
+
+    1. **The incumbent wins.** If the department's products already point at a
+       vendor that is still in the catalogue and still legal for that
+       department (DSD departments buy from a DSD vendor, the rest from a
+       warehouse vendor), that vendor is re-used verbatim. `inv.products` IS
+       the persisted decision, so a restart must read it rather than re-draw it
+       — a re-draw is what orphans a short-ship history.
+    2. **Otherwise the draw is deterministic.** It is keyed by the department
+       and the vendor pool (sorted by code), so a fresh catalogue gets the same
+       map on every install and on every boot, and a changed catalogue is the
+       only thing that moves it.
+
+    `incumbent_by_department` maps a department NAME to the `supplier_id` its
+    products currently carry (`_fetch_incumbent_vendors` builds it).
+    """
+    by_model: Dict[str, List[Dict]] = {'warehouse': [], 'dsd': []}
+    for vendor in vendors:
+        by_model.setdefault(vendor['fulfillment_model'], []).append(vendor)
+
+    # A draw may not depend on the order the catalogue happened to arrive in.
+    for pool in by_model.values():
+        pool.sort(key=lambda v: (str(v.get('supplier_code') or ''),
+                                 str(v.get('supplier_name') or '')))
+
+    dsd_names = {str(d).strip().lower() for d in (dsd_departments or [])}
+    incumbent_by_department = incumbent_by_department or {}
+    by_id = {vendor['supplier_id']: vendor for vendor in vendors}
+
+    dept_vendor: Dict[str, Dict] = {}
+    for department in sorted({str(p.get('department') or '') for p in products}):
+        if not department:
+            continue
+        wants_dsd = department.strip().lower() in dsd_names
+        pool = by_model.get('dsd' if wants_dsd else 'warehouse') or []
+        if not pool:
+            # No DSD vendor configured for a perishable department: fall back to
+            # the warehouse pool rather than leaving those SKUs vendorless.
+            pool = by_model.get('warehouse') or []
+        if not pool:
+            continue
+
+        incumbent = by_id.get(incumbent_by_department.get(department))
+        if incumbent is not None and any(vendor is incumbent for vendor in pool):
+            dept_vendor[department] = incumbent
+            continue
+
+        dept_vendor[department] = _stable_rng(
+            'verisim-vendor-assignment',
+            department.strip().lower(),
+            '|'.join(sorted(str(v.get('supplier_code') or v.get('supplier_name'))
+                            for v in pool)),
+        ).choice(pool)
+
+    planned: Dict[str, Dict] = {}
+    for product in products:
+        vendor = dept_vendor.get(str(product.get('department') or ''))
+        if vendor:
+            planned[str(product['product_id'])] = vendor
+    return planned
+
+
+def _fetch_incumbent_vendors(conn) -> Dict[str, str]:
+    """
+    The vendor each department's products already point at, modal first.
+
+    Read through `pos.products` because the department lives on the catalogue
+    row, not on `inv.products`. `ORDER BY products DESC, supplier_id` makes the
+    tie-break deterministic, so a department that is somehow split resolves to
+    the same vendor on every boot instead of flip-flopping between them.
+    """
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT pd.name, ip.supplier_id::text, count(*) AS products
+            FROM inv.products ip
+            JOIN pos.products pp ON pp.product_id = ip.product_id
+            JOIN pos.departments pd ON pd.department_id = pp.department_id
+            WHERE ip.supplier_id IS NOT NULL
+              AND pd.name IS NOT NULL
+            GROUP BY 1, 2
+            ORDER BY 1, 3 DESC, 2
+        """)
+        incumbent: Dict[str, str] = {}
+        for name, supplier_id, _ in cur.fetchall():
+            incumbent.setdefault(name, supplier_id)
+        return incumbent
+
+
+def _fetch_product_assignment(conn) -> Dict[str, tuple]:
+    """`{product_id: (supplier_id, supplier_name, lead_time_days)}` as stored."""
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT product_id::text, supplier_id::text,
+                   supplier_name, lead_time_days
+            FROM inv.products
+        """)
+        return {row[0]: (row[1], row[2], row[3]) for row in cur.fetchall()}
+
+
 def seed_supplier_assignments(conn, cfg: Config, vendors: List[Dict],
                               products: List[Dict]) -> int:
     """
@@ -522,66 +645,57 @@ def seed_supplier_assignments(conn, cfg: Config, vendors: List[Dict],
     meaningless.
 
     A DSD vendor serves a perishable department (Produce, Deli by default); a
-    warehouse vendor serves the rest. Within that, the vendor is drawn per
-    department so the split is stable across a backfill.
+    warehouse vendor serves the rest.
+
+    IDEMPOTENT ACROSS A BOOT (t_e57e4397). The decision is read back from
+    `inv.products` and only the rows whose vendor/lead time actually differ are
+    written, so a restart is a no-op. It has to be: `inv.short_ship_events`
+    records the vendor that failed at the moment of the short, and re-pointing
+    the catalogue re-points history's parent without touching history — the
+    orphan class SEMA-14 measures. `updated_at` therefore means "when this
+    product's vendor was last changed", not "when the generator last booted",
+    which is also the seam SEMA-14 scopes itself to.
 
     `inv.products.lead_time_days` is left as the vendor's PROMISED time for that
     product — it is what the reorder lead-time math and the API's existing
     column both mean. The REALISED time lands per event in
     `inv.short_ship_events`, because one product has many arrivals and one
-    integer cannot hold them all.
+    integer cannot hold them all. The promise is drawn per product from the
+    vendor's distribution with a key that does not change between boots, so a
+    restart does not restate a promise it already made.
     """
     if not vendors or not products:
         return 0
 
-    by_model: Dict[str, List[Dict]] = {'warehouse': [], 'dsd': []}
-    for vendor in vendors:
-        by_model.setdefault(vendor['fulfillment_model'], []).append(vendor)
+    planned = plan_supplier_assignments(
+        vendors, products,
+        incumbent_by_department=_fetch_incumbent_vendors(conn),
+        dsd_departments=getattr(cfg.vendors, 'dsd_departments', None) or [])
 
-    dsd_names = {str(d).strip().lower()
-                 for d in (getattr(cfg.vendors, 'dsd_departments', None) or [])}
-
-    # One vendor per department, drawn once. Keyed by department so the whole
-    # department moves together and each vendor's volume is meaningful.
-    dept_vendor: Dict[str, Dict] = {}
-    for department in {str(p.get('department') or '') for p in products}:
-        if not department:
-            continue
-        wants_dsd = department.strip().lower() in dsd_names
-        pool = by_model.get('dsd' if wants_dsd else 'warehouse') or []
-        if not pool:
-            # No DSD vendor configured for a perishable department: fall back to
-            # the warehouse pool rather than leaving those SKUs vendorless.
-            pool = by_model.get('warehouse') or []
-        if pool:
-            dept_vendor[department] = random.choice(pool)
-
+    current = _fetch_product_assignment(conn)
     assignments = []
-    for product in products:
-        vendor = dept_vendor.get(str(product.get('department') or ''))
-        if not vendor:
+    for product_id, vendor in planned.items():
+        lead_time = int(draw_lead_time_days(
+            vendor,
+            _stable_rng('verisim-lead-time', vendor['supplier_id'], product_id)))
+        wanted = (vendor['supplier_id'], vendor['supplier_name'], lead_time)
+        if current.get(product_id) == wanted:
             continue
-        assignments.append((
-            vendor['supplier_id'],
-            vendor['supplier_name'],
-            draw_lead_time_days(vendor),
-            product['product_id'],
-        ))
-
-    if not assignments:
-        return 0
+        assignments.append((vendor['supplier_id'], vendor['supplier_name'],
+                            lead_time, product_id))
 
     with conn.cursor() as cur:
-        execute_values(cur, """
-            UPDATE inv.products ip
-            SET supplier_id = v.supplier_id,
-                supplier_name = v.supplier_name,
-                lead_time_days = v.lead_time_days,
-                updated_at = NOW()
-            FROM (VALUES %s) AS v(supplier_id, supplier_name, lead_time_days, product_id)
-            WHERE ip.product_id = v.product_id::uuid
-        """, assignments,
-            template="(%s::uuid,%s,%s::int,%s::uuid)")
+        if assignments:
+            execute_values(cur, """
+                UPDATE inv.products ip
+                SET supplier_id = v.supplier_id,
+                    supplier_name = v.supplier_name,
+                    lead_time_days = v.lead_time_days,
+                    updated_at = NOW()
+                FROM (VALUES %s) AS v(supplier_id, supplier_name, lead_time_days, product_id)
+                WHERE ip.product_id = v.product_id::uuid
+            """, assignments,
+                template="(%s::uuid,%s,%s::int,%s::uuid)")
 
         # A data dir seeded before this table has inv.products rows but no
         # suppliers; backfill any that are still unassigned so a stock image
@@ -597,9 +711,16 @@ def seed_supplier_assignments(conn, cfg: Config, vendors: List[Dict],
                 WHERE other.supplier_id = sup.supplier_id)
         """)
     conn.commit()
-    log.info("Assigned %d products across %d vendors",
-             len(assignments), len({a[0] for a in assignments}))
+    if assignments:
+        log.info("Supplier assignment: %d product(s) re-pointed across %d vendor(s), "
+                 "%d unchanged",
+                 len(assignments), len({a[0] for a in assignments}),
+                 len(planned) - len(assignments))
+    else:
+        log.info("Supplier assignment: %d product(s) already at their vendor — "
+                 "nothing rewritten", len(planned))
     return len(assignments)
+
 
 
 # ---------------------------------------------------------------------------
