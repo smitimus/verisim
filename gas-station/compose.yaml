@@ -48,6 +48,23 @@ services:
     depends_on:
       verisim-gas-station-dev-postgres:
         condition: service_healthy
+    healthcheck:
+      # The api service declared no probe until t_a8613aed, so `docker ps` printed
+      # `Up` with no annotation for the process every other service here talks to.
+      # It asks ITS question, not postgres's: python:3.11-slim ships no curl, but
+      # urllib is stdlib and this is the image's own interpreter, so GET /health on
+      # 8000 must answer 200. 8000 is the port uvicorn listens on INSIDE the
+      # container — 8011 is only the host publish (AGENTS.md); probing 8011 from in
+      # here would read `connection refused` forever. /health opens each configured
+      # industry's pool with `SELECT 1`, so its 503 (database unreachable) counts as
+      # unhealthy too; the postgres service above keeps its own probe.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      # uvicorn imports the stripped app (`--reload`) before it serves; seconds,
+      # not minutes, but a booting app must not spend a retry budget.
+      start_period: 60s
     restart: unless-stopped
     networks:
       - verisim_gas_dev
@@ -64,6 +81,18 @@ services:
       - "${VERISIM_GAS_UI_PORT:-8502}:8501"
     depends_on:
       - verisim-gas-station-dev-api
+    healthcheck:
+      # Streamlit's own liveness endpoint (t_a8613aed). /_stcore/health answers
+      # `ok` on 8501 once the server accepts connections, which is the same port
+      # the container publishes — unlike the api's 8011-vs-8000 split. It is
+      # deliberately silent about the API behind it: that is the api service's
+      # probe, and a ui that serves while its backend is down is still serving.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      # streamlit imports app.py (pandas, plotly, requests) before it binds.
+      start_period: 60s
     restart: unless-stopped
     networks:
       - verisim_gas_dev

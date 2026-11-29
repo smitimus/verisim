@@ -38,6 +38,19 @@ WHY IT ALSO COVERS THE FROM-SOURCE DEV STACKS (t_68838050)
       4. the three copies of the dev probe are byte-identical, because the database
          name comes from the environment and nothing in it is industry-specific.
 
+WHY IT ALSO COVERS THE DEV API AND UI SERVICES (t_a8613aed)
+    The generator got its probe and its two neighbours stayed bare: the api and ui
+    services in the same three files declared NO healthcheck, so `docker ps` read
+    `Up` for both while nothing checked that either was serving. Each asks its own
+    question, cheaply, from the image's own interpreter (the slim base ships no
+    curl): the api serves `GET /health` on 8000 INSIDE the container — 8010/8011/
+    8012 are only the host publishes, so probing those reads `connection refused`
+    forever — and the ui serves streamlit's `GET /_stcore/health` on 8501:
+
+      5. every dev api service requests `8000/health`, every dev ui service
+         requests `8501/_stcore/health`, neither asks `pg_isready`, and both exist
+         three times over (one count per kind, so a deleted service fails here).
+
     Run from the repo root: ``python tools/check_compose_health_probe.py``.
     Exit 0 = clean, 1 = a stack and its image disagree about what healthy means.
 """
@@ -66,6 +79,24 @@ DEV_GENERATOR = re.compile(
     r"^verisim-(?:" + "|".join(INDUSTRIES) + r")-dev-generator$")
 DEV_PROBE = "/app/dev_healthcheck.py"
 DEV_QUESTION = "control.generation_stats"
+
+# The same dev stacks, one layer over (t_a8613aed): the api and ui services.
+# Each asks its own question, and the question IS the endpoint, so the check
+# reads the rendered command for it. `8000` is the port uvicorn listens on
+# INSIDE the container (8010/8011/8012 are only the host publishes) — a probe
+# pointed at the publish reads `connection refused` forever while the api is
+# perfectly healthy, which is why the wrong port is a failure and not a shrug.
+DEV_SERVICE = re.compile(
+    r"^verisim-(?:" + "|".join(INDUSTRIES) + r")-dev-(api|ui)$")
+DEV_SERVICE_QUESTION = {
+    "api": "8000/health",
+    "ui": "8501/_stcore/health",
+}
+DEV_SERVICE_WHY = {
+    "api": "the api serves GET /health on 8000 inside the container "
+           "(8010/8011/8012 are only the host publishes)",
+    "ui": "streamlit serves GET /_stcore/health on 8501",
+}
 
 
 def dev_probe_sources(root: pathlib.Path = ROOT) -> dict:
@@ -245,24 +276,86 @@ def check_dev_probe_sources(root: pathlib.Path = ROOT) -> list[str]:
     return problems
 
 
+def check_dev_services(root: pathlib.Path = ROOT) -> list[str]:
+    """(5) Every dev api and ui service asks its OWN question, not postgres's.
+
+    The generator's probe (rule 3) says "is the generator generating"; these say
+    "is the api serving" and "is the ui serving". Both halves matter: probing
+    postgres on the api service would read `healthy` while uvicorn is dead, and a
+    probe pointed at the host publish (8010/8011/8012) reads `connection refused`
+    from inside the container — a permanent unhealthy that teaches people to
+    ignore the annotation.
+
+    A count per kind is asserted for the same reason `check_stacks` counts: a
+    service that disappears takes its probe with it and leaves the gate green.
+    """
+    import yaml
+
+    problems = []
+    found = {kind: [] for kind in DEV_SERVICE_QUESTION}
+    for path in compose_files(root):
+        rel = path.relative_to(root)
+        doc = yaml.safe_load(path.read_text()) or {}
+        for name, spec in (doc.get("services") or {}).items():
+            match = DEV_SERVICE.match(str(name))
+            if not match:
+                continue
+            kind = match.group(1)
+            found[kind].append(f"{rel}:{name}")
+            question = DEV_SERVICE_QUESTION[kind]
+            why = DEV_SERVICE_WHY[kind]
+            health = (spec or {}).get("healthcheck")
+            if not health:
+                problems.append(
+                    f"{rel}: service {name} declares no healthcheck — a dead {kind} "
+                    f"reads `Up` with no annotation at all, the same absence "
+                    f"t_68838050 fixed on the generator one service over")
+                continue
+            flat = _flatten_test(health)
+            if "pg_isready" in flat:
+                problems.append(
+                    f"{rel}: service {name} healthcheck `{flat.strip()}` asks postgres "
+                    f"whether it is up, not whether the {kind} is serving — {why}")
+            elif question not in flat:
+                problems.append(
+                    f"{rel}: service {name} healthcheck `{flat.strip()}` never requests "
+                    f"{question} — {why}")
+            elif "python" not in flat:
+                problems.append(
+                    f"{rel}: service {name} healthcheck `{flat.strip()}` does not run the "
+                    f"image's python — python:3.11-slim ships no curl, and this is the "
+                    f"image's own interpreter asking")
+    for kind, where in found.items():
+        if len(where) < len(INDUSTRIES):
+            problems.append(
+                f"only {len(where)} of {len(INDUSTRIES)} dev {kind} services found "
+                f"across the compose files ({', '.join(where) or 'none'}) — a dev "
+                f"stack changed shape under this check, taking its probe with it")
+    return problems
+
+
 def main(root: pathlib.Path | None = None) -> int:
     root = ROOT if root is None else pathlib.Path(root)
     problems = (check_image_probe(root) + check_stacks(root)
-                + check_dev_stacks(root) + check_dev_probe_sources(root))
+                + check_dev_stacks(root) + check_dev_probe_sources(root)
+                + check_dev_services(root))
     if problems:
         print("FAIL: a stack disagrees with its generator about what healthy means\n")
         for problem in problems:
             print(f"  - {problem}")
         print(
             "\nThe probe is the image's (`" + PROBE + "`) and the dev stack's\n"
-            "(`" + DEV_PROBE + "`): postgres reachable, a\n"
-            "control.generation_stats row inside the staleness window, supervisor not\n"
-            "reporting the generator FATAL/BACKOFF. A compose `healthcheck:` REPLACES\n"
-            "the image's, so overriding it with `pg_isready` changes the question.")
+            "(`" + DEV_PROBE + "`, or the service's own endpoint): postgres reachable,\n"
+            "a control.generation_stats row inside the staleness window, supervisor\n"
+            "not reporting the generator FATAL/BACKOFF, and the api/ui serving their\n"
+            "own routes. A compose `healthcheck:` REPLACES the image's, so overriding\n"
+            "it with `pg_isready` changes the question.")
         return 1
     print("OK: every standalone image ships the probe, every image has a stack that")
-    print("    runs it without overriding the question, and every dev generator")
-    print(f"    service runs {DEV_PROBE} ({DEV_QUESTION} inside the staleness window)")
+    print("    runs it without overriding the question, every dev generator service")
+    print(f"    runs {DEV_PROBE} ({DEV_QUESTION} inside the staleness window), and")
+    print("    every dev api/ui service requests its own endpoint")
+    print(f"    ({DEV_SERVICE_QUESTION['api']}, {DEV_SERVICE_QUESTION['ui']})")
     return 0
 
 

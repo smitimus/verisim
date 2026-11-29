@@ -406,6 +406,101 @@ def test_dev_probe_gate_catches_drift_between_the_industries(tmp_path, capsys):
     assert "no longer byte-identical" in capsys.readouterr().out
 
 
+# ── the dev api and ui services (t_a8613aed) ────────────────────────────────
+
+def test_dev_api_and_ui_services_are_probed():
+    """Every from-source dev stack asks the api and the ui *their own* question.
+
+    The generator got its probe in t_68838050 and its two neighbours stayed bare:
+    `verisim-*-dev-api` and `verisim-*-dev-ui` declared no healthcheck at all, so
+    `docker ps` printed `Up` with no annotation for both while nothing checked
+    that either was serving.
+    """
+    check = _load("check_compose_health_probe")
+    assert check.main(REPO) == 0, "the dev api/ui probe gate failed on a clean checkout"
+
+
+def test_dev_api_probe_gate_catches_a_missing_healthcheck(tmp_path, capsys):
+    """RED: drop the api block and the gate must fail — the absence was the defect."""
+    check = _load("check_compose_health_probe")
+    tree = _mini_tree(tmp_path, "repo_dev_api_no_healthcheck")
+    assert check.main(tree) == 0, "the unmutated copy must pass"
+
+    compose = tree / "grocery" / "compose.yaml"
+    doc = yaml.safe_load(compose.read_text())
+    removed = doc["services"]["verisim-grocery-dev-api"].pop("healthcheck", None)
+    assert removed, "the plant must actually remove a healthcheck"
+    compose.write_text(yaml.safe_dump(doc, sort_keys=False))
+
+    assert check.main(tree) != 0, (
+        "a dev api service with no healthcheck must fail the gate — that is "
+        "exactly the t_a8613aed defect")
+    assert "verisim-grocery-dev-api declares no healthcheck" in capsys.readouterr().out
+
+
+def test_dev_ui_probe_gate_catches_pg_isready(tmp_path, capsys):
+    """RED: `pg_isready` on the ui service covers the wrong process entirely."""
+    check = _load("check_compose_health_probe")
+    tree = _mini_tree(tmp_path, "repo_dev_ui_pg_isready")
+    assert check.main(tree) == 0
+
+    compose = tree / "support" / "compose.yaml"
+    doc = yaml.safe_load(compose.read_text())
+    doc["services"]["verisim-support-dev-ui"]["healthcheck"]["test"] = [
+        "CMD", "pg_isready", "-U", "verisim", "-d", "support"]
+    compose.write_text(yaml.safe_dump(doc, sort_keys=False))
+
+    assert check.main(tree) != 0, (
+        "probing postgres on the ui service must fail the gate: it reads healthy "
+        "while streamlit is dead")
+    assert "asks postgres whether it is up" in capsys.readouterr().out
+
+
+def test_dev_api_probe_gate_catches_the_host_publish_port(tmp_path, capsys):
+    """RED: inside the container the api is on 8000; 8010 is only the publish.
+
+    A probe pointed at the publish port reads `connection refused` forever — a
+    permanent `unhealthy` on a perfectly healthy api, which is worse than no probe
+    because it teaches people to ignore the annotation (AGENTS.md).
+    """
+    check = _load("check_compose_health_probe")
+    tree = _mini_tree(tmp_path, "repo_dev_api_host_port")
+    assert check.main(tree) == 0
+
+    compose = tree / "gas-station" / "compose.yaml"
+    doc = yaml.safe_load(compose.read_text())
+    doc["services"]["verisim-gas-station-dev-api"]["healthcheck"]["test"] = [
+        "CMD", "python", "-c",
+        "import urllib.request; urllib.request.urlopen("
+        "'http://localhost:8011/health', timeout=5)"]
+    compose.write_text(yaml.safe_dump(doc, sort_keys=False))
+
+    assert check.main(tree) != 0, (
+        "probing the host publish from inside the container must fail the gate")
+    out = capsys.readouterr().out
+    assert "never requests 8000/health" in out, out
+
+
+def test_dev_ui_probe_gate_catches_a_service_that_disappeared(tmp_path, capsys):
+    """RED: a deleted ui service takes its probe with it; the gate must count.
+
+    The count is what caught support's missing standalone stack (t_14a824f8). A
+    gate that only inspects the services it happens to find goes quiet the moment
+    one is removed.
+    """
+    check = _load("check_compose_health_probe")
+    tree = _mini_tree(tmp_path, "repo_dev_ui_missing_service")
+    assert check.main(tree) == 0
+
+    compose = tree / "gas-station" / "compose.yaml"
+    doc = yaml.safe_load(compose.read_text())
+    assert doc["services"].pop("verisim-gas-station-dev-ui"), "the plant must remove a service"
+    compose.write_text(yaml.safe_dump(doc, sort_keys=False))
+
+    assert check.main(tree) != 0, "a dev ui service that vanished must fail the gate"
+    assert "only 2 of 3 dev ui services found" in capsys.readouterr().out
+
+
 # ── a standalone image with no in-repo stack (t_14a824f8) ───────────────────
 
 def test_every_industry_image_has_a_standalone_test_stack(tmp_path, capsys):
