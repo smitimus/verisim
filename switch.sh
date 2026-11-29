@@ -1,6 +1,6 @@
 #!/bin/bash
 # Manages Verisim industry-stack dev/test/release modes.
-# Usage: ./switch.sh [dev|test|release|rebuild|status] [grocery|gas-station]
+# Usage: ./switch.sh [dev|test|release|rebuild|status] [grocery|gas-station|support]
 #
 # dev     — Build from source, start self-contained dev stack
 # test    — Build standalone image locally, run as single container
@@ -41,8 +41,21 @@ case "$INDUSTRY" in
     UI_PORT_DEFAULT=8502
     RELEASE_STACK=""   # no Docker Hub release stack yet for gas-station
     ;;
+  support)
+    IND_DIR="$VERISIM_DIR/support"
+    IMAGE=verisim-support
+    DB_ENV_NAME=VERISIM_SUPPORT_DB
+    DB_ENV_DEFAULT=support
+    POSTGRES_PORT_VAR=VERISIM_SUPPORT_POSTGRES_PORT
+    API_PORT_VAR=VERISIM_SUPPORT_API_PORT
+    UI_PORT_VAR=VERISIM_SUPPORT_UI_PORT
+    POSTGRES_PORT_DEFAULT=5501
+    API_PORT_DEFAULT=8012
+    UI_PORT_DEFAULT=8502
+    RELEASE_STACK=""   # no Docker Hub release stack yet for support
+    ;;
   *)
-    echo "Unknown industry: $INDUSTRY (expected: grocery|gas-station)"
+    echo "Unknown industry: $INDUSTRY (expected: grocery|gas-station|support)"
     exit 1
     ;;
 esac
@@ -162,8 +175,10 @@ case "$1" in
     # gas-station branch used to look for `^verisim-gas-station$`, a container
     # name no mode in this script ever creates — `./switch.sh dev gas-station`
     # brings up verisim-gas-station-dev-{postgres,api,ui,generator} — so a
-    # running gas-station dev stack was reported as "none" (t_a6ecb731).
-    for ind in grocery gas-station; do
+    # running gas-station dev stack was reported as "none" (t_a6ecb731). The
+    # list is every industry with a `case` branch above: a branch with no entry
+    # here is a stack `status` cannot see (support, t_14a824f8).
+    for ind in grocery gas-station support; do
       if docker ps --format '{{.Names}}' | grep -q "verisim-${ind}-dev"; then
         echo "  ${ind}: dev (multi-container from source)"
         RUNNING_MODE="dev"
@@ -183,7 +198,7 @@ case "$1" in
 
   *)
     echo ""
-    echo "Usage: $0 [dev|test|release|rebuild|status] [grocery|gas-station]"
+    echo "Usage: $0 [dev|test|release|rebuild|status] [grocery|gas-station|support]"
     echo ""
     echo "  dev     Build from source, start self-contained dev stack"
     echo "  test    Build standalone image locally, run as single container"

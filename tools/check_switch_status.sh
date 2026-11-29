@@ -17,7 +17,7 @@ names_for() {
         | sort -u
 }
 
-for industry in grocery gas-station; do
+for industry in grocery gas-station support; do
     names=$(names_for "$industry")
     [ -n "$names" ] || { echo "$industry: FAIL — no container_name found in $industry/*.yaml"; rc=1; continue; }
 

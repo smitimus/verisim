@@ -12,6 +12,7 @@ from disk, so a fixture that mutated the repo would be testing the wrong thing
 Run:  python -m pytest gas-station/generator/tests/test_build_checks.py -v
 """
 import importlib.util
+import os
 import pathlib
 import re
 import shutil
@@ -403,6 +404,75 @@ def test_dev_probe_gate_catches_drift_between_the_industries(tmp_path, capsys):
 
     assert check.main(tree) != 0, "a forked dev probe must fail the gate"
     assert "no longer byte-identical" in capsys.readouterr().out
+
+
+# ── a standalone image with no in-repo stack (t_14a824f8) ───────────────────
+
+def test_every_industry_image_has_a_standalone_test_stack(tmp_path, capsys):
+    """The support image's probe was exercised by no in-repo stack at all.
+
+    `check_compose_health_probe.py`'s stack half found the grocery and
+    gas-station test stacks and (before this card) nothing for support, while
+    never asserting the count — so deleting a `compose.test.yaml` left the gate
+    green and that image unverified until a deploy ran it for real.
+    """
+    check = _load("check_compose_health_probe")
+    tree = _mini_tree(tmp_path, "repo_support_stack_missing")
+    assert check.main(tree) == 0, "the unmutated copy must pass"
+
+    (tree / "support" / "compose.test.yaml").unlink()
+
+    assert check.main(tree) == 1, "a missing standalone stack must fail the gate"
+    out = capsys.readouterr().out
+    assert "only 2 of 3 compose services" in out, out
+    assert "support image's probe" in out, out
+
+
+def test_support_standalone_stack_runs_the_local_image_without_a_probe():
+    """`./switch.sh test support` starts this stack, and the image supplies the probe."""
+    doc = yaml.safe_load((REPO / "support" / "compose.test.yaml").read_text())
+    service = doc["services"]["verisim-support-test"]
+    assert service["container_name"] == "verisim-support-test"
+    assert service["image"] == "verisim-support:local"
+    assert "healthcheck" not in service, (
+        "a compose healthcheck REPLACES the image's generator-aware probe "
+        "(t_709508da); support's probe must stay the image's")
+    assert service["ports"] == [
+        "${VERISIM_SUPPORT_POSTGRES_PORT:-5501}:5432",
+        "${VERISIM_SUPPORT_API_PORT:-8012}:8000",
+        "${VERISIM_SUPPORT_UI_PORT:-8502}:8501",
+    ], service["ports"]
+
+
+def test_switch_sh_accepts_support_as_an_industry():
+    """`./switch.sh test support` exited 'Unknown industry' before t_14a824f8.
+
+    An unknown mode reaches the usage branch without touching Docker, so this
+    proves the `support)` case matched and nothing else.
+    """
+    result = subprocess.run(
+        ["bash", str(REPO / "switch.sh"), "no-such-mode", "support"],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Unknown industry" not in result.stdout + result.stderr
+
+
+def test_switch_status_reports_support_without_docker(tmp_path):
+    """`status` iterated `for ind in grocery gas-station`; support was invisible."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake = bindir / "docker"
+    fake.write_text("#!/bin/sh\n# every `docker ps` answers with one support container\necho verisim-support-test\n")
+    fake.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash", str(REPO / "switch.sh"), "status", "support"],
+        capture_output=True, text=True,
+        env={**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "support: test (local standalone image)" in result.stdout, result.stdout
 
 
 # ── an industry image with no workflow that builds it (t_72ed75f4) ──────────

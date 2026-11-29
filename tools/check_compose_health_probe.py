@@ -19,8 +19,9 @@ WHY THIS EXISTS (t_709508da)
     silently regress:
 
       1. every standalone Dockerfile declares the probe;
-      2. no compose stack that runs a standalone image overrides the question
-         (a stack may declare a healthcheck only if it runs the image's binary).
+      2. every industry's standalone image has a compose stack that runs it, and
+         no stack overrides the question (a stack may declare a healthcheck only
+         if it runs the image's binary);
 
 WHY IT ALSO COVERS THE FROM-SOURCE DEV STACKS (t_68838050)
     The same silence came back one layer over, in the mode a developer actually
@@ -55,7 +56,7 @@ INDUSTRIES = ("grocery", "gas-station", "support")
 # the from-source dev builds) is out of scope: `pg_isready` is the right question
 # for a postgres service.
 STANDALONE_IMAGE = re.compile(
-    r"^(?:smiti/)?verisim-(?:" + "|".join(INDUSTRIES) + r")(?::.+)?$")
+    r"^(?:smiti/)?verisim-(" + "|".join(INDUSTRIES) + r")(?::.+)?$")
 PROBE = "/usr/local/bin/verisim-healthcheck"
 
 # The from-source dev stacks. Their generator service is a bare `python main.py`
@@ -103,19 +104,28 @@ def check_image_probe(root: pathlib.Path = ROOT) -> list[str]:
 
 
 def check_stacks(root: pathlib.Path = ROOT) -> list[str]:
-    """(2) No stack running a standalone image may replace the image's probe."""
+    """(2) No stack running a standalone image may replace the image's probe.
+
+    The count is asserted, not just the overrides: the support image had no
+    in-repo stack at all until t_14a824f8, so its probe was exercised by nothing
+    and this check's stack half silently covered two of three images. A missing
+    stack is as much a gap as a stack that overrides the question.
+    """
     import yaml  # local import: the failure mode without PyYAML is reported below
 
     problems = []
     checked = 0
+    with_stack = set()
     for path in compose_files(root):
         doc = yaml.safe_load(path.read_text()) or {}
         services = doc.get("services") or {}
         for name, spec in services.items():
             image = str((spec or {}).get("image", ""))
-            if not STANDALONE_IMAGE.match(image):
+            match = STANDALONE_IMAGE.match(image)
+            if not match:
                 continue
             checked += 1
+            with_stack.add(match.group(1))
             health = (spec or {}).get("healthcheck")
             if not health:
                 continue                      # image probe applies — the point
@@ -126,10 +136,13 @@ def check_stacks(root: pathlib.Path = ROOT) -> list[str]:
                 f"{path.relative_to(root)}: service {name} (image {image}) "
                 f"declares healthcheck `{flat.strip()}`, which REPLACES the "
                 f"image's generator-aware probe — delete the block, or run {PROBE}")
-    if checked == 0:
+    missing = [i for i in INDUSTRIES if i not in with_stack]
+    if missing:
         problems.append(
-            "no compose service runs a verisim standalone image — the check "
-            "would be vacuous, so the file's images changed under it")
+            f"only {checked} of {len(INDUSTRIES)} compose services run a verisim "
+            f"standalone image — no in-repo stack exercises the "
+            f"{', '.join(missing)} image's probe, so it is unverified until a "
+            f"deploy runs it for real")
     return problems
 
 
@@ -247,9 +260,9 @@ def main(root: pathlib.Path | None = None) -> int:
             "reporting the generator FATAL/BACKOFF. A compose `healthcheck:` REPLACES\n"
             "the image's, so overriding it with `pg_isready` changes the question.")
         return 1
-    print("OK: every standalone image ships the probe, no stack overrides it, and")
-    print(f"    every dev generator service runs {DEV_PROBE} "
-          f"({DEV_QUESTION} inside the staleness window)")
+    print("OK: every standalone image ships the probe, every image has a stack that")
+    print("    runs it without overriding the question, and every dev generator")
+    print(f"    service runs {DEV_PROBE} ({DEV_QUESTION} inside the staleness window)")
     return 0
 
 

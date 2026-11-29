@@ -1,0 +1,43 @@
+# 261129 - added (support standalone parity, t_14a824f8)
+# Verisim Customer Support — local standalone test stack
+# Runs the locally-built standalone image (verisim-support:local) before pushing to
+# Docker Hub. Build first via ./switch.sh test support (or manually:
+#   docker build -t verisim-support:local -f support/standalone/Dockerfile .)
+# Default ports are support's own (5501/8012/8502), as in support/compose.yaml, so
+# this stack does not collide with grocery's test stack.
+#
+# NO `healthcheck:` HERE, ON PURPOSE. The image bakes a generator-aware
+# HEALTHCHECK (/usr/local/bin/verisim-healthcheck: postgres reachable, a
+# control.generation_stats row inside 300 s, and supervisord not reporting the
+# generator FATAL/BACKOFF). A `healthcheck:` block in a compose file REPLACES the
+# image's probe — it does not extend it — and the one that used to live in the
+# grocery/gas-station stacks was `pg_isready`, which answers "accepting
+# connections" whether or not anything is generating (t_709508da). Without this
+# file the support image's probe was exercised by no in-repo stack at all
+# (t_14a824f8); keeping a copy of the question here would duplicate the 300 s
+# window and drift from the image, so the question stays in one place.
+# tools/check_compose_health_probe.py fails a standalone stack that overrides it.
+
+services:
+
+  verisim-support-test:
+    container_name: verisim-support-test
+    image: verisim-support:local
+    ports:
+      - "${VERISIM_SUPPORT_POSTGRES_PORT:-5501}:5432"
+      - "${VERISIM_SUPPORT_API_PORT:-8012}:8000"
+      - "${VERISIM_SUPPORT_UI_PORT:-8502}:8501"
+    environment:
+      POSTGRES_USER: ${VERISIM_POSTGRES_USER:-verisim}
+      POSTGRES_PASSWORD: ${VERISIM_POSTGRES_PASSWORD:-verisim}
+      POSTGRES_DB: ${VERISIM_SUPPORT_DB:-support}
+      TZ: ${TZ:-America/New_York}
+    volumes:
+      - ${CONF:-/opt/conf}/verisim-support-test:/var/lib/postgresql/data
+    restart: unless-stopped
+    labels:
+      - homepage.group=${HOMEPAGE_GROUP:-Verisim}
+      - homepage.name=Verisim Support (test)
+      - homepage.icon=docker.png
+      - homepage.href=http://${IP:-localhost}:${VERISIM_SUPPORT_UI_PORT:-8502}/
+      - homepage.description=Customer support mock data generator — local standalone test
