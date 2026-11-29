@@ -22,6 +22,8 @@
 -- This file is generated from grocery/generator/tests/cross_schema_integrity.py
 -- (ASSERTIONS). Do not edit by hand — edit the module and regenerate:
 --     python3 grocery/generator/scripts/regen_integrity_sql.py
+-- A test compares this file byte for byte with this script's output, so a hand
+-- edit fails the suite instead of surviving until the next regeneration.
 -- =============================================================================
 
 
@@ -213,8 +215,17 @@ SELECT se.stockout_id, se.pos_transaction_id
                 WHERE t.transaction_id = se.pos_transaction_id)
               AND se.event_dt::date < CURRENT_DATE;
 
--- [HARD-25b] inv.stockout_events.pos_transaction_item_id → pos.transaction_items,
--- AND the rung-up line must belong to this row's OWN basket (t_09e8b318).
+-- [HARD-26] inv.stockout_events.online_order_id → online.orders (when channel='online')
+SELECT se.stockout_id, se.online_order_id
+            FROM inv.stockout_events se
+            WHERE se.channel = 'online'
+              AND se.online_order_id IS NOT NULL
+              AND NOT EXISTS (
+                SELECT 1 FROM online.orders o
+                WHERE o.order_id = se.online_order_id)
+              AND se.event_dt::date < CURRENT_DATE;
+
+-- [HARD-25b] inv.stockout_events.pos_transaction_item_id → pos.transaction_items, and that line belongs to this row's OWN basket (t_09e8b318)
 --
 -- Two distinct failures in one check, because they have opposite fixes: a
 -- dangling id is a lost parent, while a line that exists but belongs to a
@@ -228,29 +239,24 @@ SELECT se.stockout_id, se.pos_transaction_id
 -- `standalone/migrations/007_stockout_line_grain.sql`; on a volume that has never
 -- run that file this block raises `UndefinedColumn`, which is why the pytest
 -- harness registers HARD-25b in TABLE_OR_COLUMN_OPTIONAL (probe on the column).
+--
 SELECT se.stockout_id, se.pos_transaction_item_id
             FROM inv.stockout_events se
-            JOIN pos.transaction_items ti ON ti.item_id = se.pos_transaction_item_id
+            JOIN pos.transaction_items ti
+              ON ti.item_id = se.pos_transaction_item_id
             WHERE ti.transaction_id IS DISTINCT FROM se.pos_transaction_id
               AND se.event_dt::date < CURRENT_DATE;
 
--- [HARD-26] inv.stockout_events.online_order_id → online.orders (when channel='online')
-SELECT se.stockout_id, se.online_order_id
-            FROM inv.stockout_events se
-            WHERE se.channel = 'online'
-              AND se.online_order_id IS NOT NULL
-              AND NOT EXISTS (
-                SELECT 1 FROM online.orders o
-                WHERE o.order_id = se.online_order_id)
-              AND se.event_dt::date < CURRENT_DATE;
-
--- [HARD-26b] the online mirror of HARD-25b: online_order_item_id → its own order.
+-- [HARD-26b] inv.stockout_events.online_order_item_id → online.order_items, and that line belongs to this row's OWN order
+--
 -- Not symmetry for its own sake — online is the LARGER population of the
 -- basket-vs-line shape (22,233 parented rows at `fulfilled_quantity = 0` on
 -- CT107), so a POS-only check would leave the bigger channel unverified.
+--
 SELECT se.stockout_id, se.online_order_item_id
             FROM inv.stockout_events se
-            JOIN online.order_items oi ON oi.item_id = se.online_order_item_id
+            JOIN online.order_items oi
+              ON oi.item_id = se.online_order_item_id
             WHERE oi.order_id IS DISTINCT FROM se.online_order_id
               AND se.event_dt::date < CURRENT_DATE;
 
@@ -290,9 +296,11 @@ SELECT ds.schedule_id, ds.supplier_id
                 WHERE s.supplier_id = ds.supplier_id);
 
 -- [HARD-32] inv.short_ship_events.fulfillment_item_id → fulfillment.items
+--
 -- A DSD short-ship has NO fulfillment behind it (t_d74d67a3), so the column is
 -- NULL for detected_source = 'dsd_delivery' and this anti-join must skip those
 -- rows — otherwise every DSD short reads as an orphaned FK.
+--
 SELECT se.short_ship_id, se.fulfillment_item_id
             FROM inv.short_ship_events se
             WHERE se.fulfillment_item_id IS NOT NULL
@@ -353,6 +361,7 @@ SELECT d.dsd_delivery_id, d.supplier_id, s.fulfillment_model
               AND d.delivery_date < CURRENT_DATE;
 
 -- [HARD-40] pos.loyalty_point_transactions — one direction per row, and never a negative balance
+--
 -- The ledger was credit-only: 534,250 `purchase` / `tier_upgrade` / `bonus`
 -- rows, zero `redemption` rows, so every redemption metric downstream published
 -- a structural zero (t_74280120). A row that both earns and redeems is equally
@@ -360,22 +369,26 @@ SELECT d.dsd_delivery_id, d.supplier_id, s.fulfillment_model
 -- would show as a negative `balance_after`. All three are source-side facts, so
 -- they belong in the sweep rather than only in a model test. No time filter:
 -- the invariant is per row and cannot be transiently violated by a partial day.
+--
 SELECT pt_id, member_id, points_earned, points_redeemed, balance_after
             FROM pos.loyalty_point_transactions
             WHERE (points_earned > 0) = (points_redeemed > 0)
                OR balance_after < 0;
 
 -- [HARD-41] pos.coupons.max_uses — the redemption-rate denominator exists
+--
 -- `mart_promotion_redemption.redemption_rate_pct` divides `uses_count` by
 -- `max_uses`. Every coupon was seeded with a NULL cap, so the mart published
 -- 100 % NULL even where the redemption count was real (t_74280120). Seeding now
 -- writes a cap and `pos.backfill_coupon_max_uses()` repairs legacy rows at
 -- boot; this assertion is what notices if either path stops running.
+--
 SELECT coupon_id, code, uses_count
             FROM pos.coupons
             WHERE max_uses IS NULL;
 
 -- [HARD-42] pos.loyalty_point_transactions — balance_after is the member's chain up to that row
+--
 -- The ledger is a CHAIN, and HARD-40 could only see one row at a time — the
 -- sign, not the arithmetic. `balance_after` must equal the sum of
 -- `points_earned - points_redeemed` over that member's rows AT OR BEFORE it,
@@ -396,6 +409,7 @@ SELECT coupon_id, code, uses_count
 -- Completed-day filter: a row's prefix is entirely in the past, so today's
 -- rows are excluded rather than checked against a chain that realtime is still
 -- extending (the harness requires the filter on any time-bounded column).
+--
 SELECT pt_id, member_id, balance_after, chain
             FROM (
                 SELECT lpt.pt_id, lpt.member_id, lpt.balance_after,
@@ -415,6 +429,7 @@ SELECT pt_id, member_id, balance_after, chain
             WHERE balance_after <> chain;
 
 -- [HARD-43] pos.loyalty_members.points_balance is the end of the member's ledger
+--
 -- `points_balance` is a STATE column that nothing unwinds: the forced-backfill
 -- clear deletes a window's ledger rows and leaves the member row holding the
 -- points those rows earned, so the two disagree by the whole of the deleted
@@ -423,6 +438,7 @@ SELECT pt_id, member_id, balance_after, chain
 -- the column is the member's ledger total, full stop. Measured 0 offenders on
 -- a healthy data dir (815,955 rows) and 300 of 300 after a narrow replay with
 -- the old code.
+--
 SELECT lm.member_id, lm.points_balance,
                    COALESCE(l.total, 0) AS ledger_total
             FROM pos.loyalty_members lm
@@ -542,8 +558,7 @@ SELECT se.stockout_id, se.pos_transaction_id, se.fulfilled_quantity
                   AND ti.product_id = se.product_id
                   AND ti.quantity = se.fulfilled_quantity);
 
--- [SEMA-12b] a stockout's LINE parent is set exactly when the line was rung up,
--- and it names a line of exactly fulfilled_quantity (t_09e8b318).
+-- [SEMA-12b] a stockout's LINE parent is set exactly when the line was rung up, and it names a line of exactly fulfilled_quantity (t_09e8b318)
 --
 -- SEMA-12 above is the BASKET-grain arm: it passes if ANY transaction_items row
 -- of the basket matches on (product, quantity), which is the ambiguity this card
@@ -555,6 +570,7 @@ SELECT se.stockout_id, se.pos_transaction_id, se.fulfilled_quantity
 -- named the wrong parent, or no parent at all. Reads the columns that arrive
 -- through `migrations/007_stockout_line_grain.sql`, so the pytest harness
 -- registers it in TABLE_OR_COLUMN_OPTIONAL (probe on the column).
+--
 SELECT se.stockout_id, se.channel, se.fulfilled_quantity,
                    se.pos_transaction_item_id, se.online_order_item_id
             FROM inv.stockout_events se
@@ -591,7 +607,7 @@ SELECT sd.location_id, sd.product_id, sd.demand_date,
 -- re-drew the department->vendor map on every boot, so every restart re-pointed
 -- the catalogue and left the short-ships already written pointing at the vendor
 -- it had replaced. Measured on dev/106 on 2026-11-28: 17,412 of 21,627 rows
--- orphaned, and every one of them was written before that boot's re-seed
+-- orphaned, and every single one of them was written before that boot's re-seed
 -- (20:21:16); the 50 rows written since were clean. test/107 showed 0 only
 -- because its data dir had been re-created 3 minutes later.
 --
@@ -600,10 +616,11 @@ SELECT sd.location_id, sd.product_id, sd.demand_date,
 -- product cannot make them agree without falsifying the attribution they carry.
 -- The seed now keeps the stored map (it writes a product only when that
 -- product's vendor or lead time actually changes), which makes
--- `inv.products.updated_at` the instant the map last moved. This check
+-- `inv.products.updated_at` the instant the map last moved. This assertion
 -- therefore compares only short-ships WRITTEN since that instant — a live
 -- write-path bug, a short-ship recorded against the wrong vendor the moment it
 -- is written, is still caught.
+--
 SELECT se.short_ship_id, se.product_id, se.supplier_id,
                    ip.supplier_id AS product_supplier_id
             FROM inv.short_ship_events se
@@ -612,9 +629,9 @@ SELECT se.short_ship_id, se.product_id, se.supplier_id,
               AND se.event_dt::date < CURRENT_DATE
               -- Only rows written under the vendor map that is on disk now.
               -- `inv.products.updated_at` moves only when the seed actually
-              -- re-points a product, so on a stable catalogue this is the last
-              -- re-seed and older history is out of scope by design; see the
-              -- note above. A NULL map (no products) matches nothing.
+              -- re-points a product, so on a stable catalogue this is the
+              -- last re-seed and older history is out of scope by design;
+              -- see the note above. A NULL map (no products) matches nothing.
               AND se.created_at >= (SELECT max(updated_at) FROM inv.products);
 
 -- [SEMA-15] a short_ship_event's quantities must match the fulfillment line it came from
@@ -720,11 +737,13 @@ SELECT ip.product_id, ip.supplier_name, s.supplier_name AS vendor_name
             WHERE ip.supplier_name IS DISTINCT FROM s.supplier_name;
 
 -- [SEMA-28] a short-ship's fulfillment parents must match its detected_source
+--
 -- A receiving short came off one of OUR fulfillment lines (both parents NOT
 -- NULL); a DSD short came off the vendor's own truck, which has no fulfillment
 -- behind it (both parents NULL). The source CHECK short_ship_requires_its_parents
 -- is the same invariant; this restates it where the catalog cannot be trusted to
 -- have the migration yet (t_d74d67a3).
+--
 SELECT se.short_ship_id, se.detected_source,
                    se.fulfillment_item_id, se.fulfillment_id
             FROM inv.short_ship_events se
@@ -736,11 +755,13 @@ SELECT se.short_ship_id, se.detected_source,
                         OR se.fulfillment_id IS NOT NULL));
 
 -- [SEMA-29] a DSD delivery's recorded window must be the one its schedule promised
+--
 -- The drop writes the schedule's `delivery_window_start` so "did the truck arrive
 -- inside the window it promised" can be computed at all (t_120b25b0). NULL is
 -- allowed on purpose: the column is nullable and a row generated before that card
 -- has no window recorded, which is not a contradiction of the promise. A window
 -- that IS recorded, however, must be the one the schedule names.
+--
 SELECT d.dsd_delivery_id, d.scheduled_window,
                    ds.delivery_window_start AS promised_window
             FROM inv.dsd_deliveries d
@@ -751,6 +772,7 @@ SELECT d.dsd_delivery_id, d.scheduled_window,
               AND d.delivery_date < CURRENT_DATE;
 
 -- [SEMA-30] a store order must never carry a SKU a DSD vendor delivers direct
+--
 -- One shelf, ONE replenishment channel (t_d59b551f). A DSD vendor restocks the
 -- shelf with its own truck, so `ordering.check_and_create_orders` no longer
 -- raises a store order for its SKUs. Before the split, a DSD vendor's
@@ -762,6 +784,7 @@ SELECT d.dsd_delivery_id, d.scheduled_window,
 --
 -- SEMA-16 asks whether the EVENT's source matches the vendor's model; this asks
 -- the upstream question, so the defect is caught before anything reaches a dock.
+--
 SELECT soi.order_id, soi.product_id, s.fulfillment_model,
                    so.order_dt::date AS order_date
             FROM ordering.store_order_items soi
@@ -773,6 +796,7 @@ SELECT soi.order_id, soi.product_id, s.fulfillment_model,
               AND so.order_dt::date < CURRENT_DATE;
 
 -- [SEMA-31] a rejected claim must say why the vendor disputed it
+--
 -- `rejection_reason` is the only explanation the analyst deciding whether to
 -- escalate ever gets. REASON_PAY_PROFILE carried the vendor's rejection text for
 -- two of its five short reasons; `warehouse_shortage`, `out_of_stock` and
@@ -782,6 +806,7 @@ SELECT soi.order_id, soi.product_id, s.fulfillment_model,
 -- CHECK for this now (credit_rejected_requires_reason); this restates it for a
 -- slot whose data dir has not had the boot migration yet, and for the rows the
 -- old profile already wrote there.
+--
 SELECT m.credit_memo_id, m.short_reason, m.rejection_reason
             FROM inv.supplier_credit_memos m
             WHERE m.memo_status = 'rejected'
@@ -789,6 +814,7 @@ SELECT m.credit_memo_id, m.short_reason, m.rejection_reason
                    OR btrim(m.rejection_reason) = '');
 
 -- [SEMA-32] pos.transaction_items — line_total = quantity*unit_price - discount, and a coupon/deal-tagged line carries a non-zero discount
+--
 -- A coupon / deal reference used to be decoration: `transaction_items.discount`
 -- was 0 on 7.67 M rows of a normal backfill while the headers carried $5.1 M of
 -- coupon+deal savings, so `mart_product_performance.total_discounts` and three
@@ -796,6 +822,7 @@ SELECT m.credit_memo_id, m.short_reason, m.rejection_reason
 -- (t_0a72c6a5). `discount` is a LINE-LEVEL dollar amount — not a per-unit one —
 -- and the line has to balance: `line_total = quantity * unit_price - discount`.
 -- A line that names a promotion must carry some of its money.
+--
 SELECT ti.item_id, ti.transaction_id, ti.quantity, ti.unit_price,
                    ti.discount, ti.line_total, ti.coupon_id, ti.deal_id
             FROM pos.transaction_items ti
@@ -807,6 +834,7 @@ SELECT ti.item_id, ti.transaction_id, ti.quantity, ti.unit_price,
               AND t.transaction_dt::date < CURRENT_DATE;
 
 -- [SEMA-33] pos.transactions — the header and its lines agree to the cent: sum(line_total) = subtotal - coupon - deal, and sum(discount) = gross - net
+--
 -- `transactions.subtotal` deliberately keeps its old meaning: the line net
 -- BEFORE the transaction-level coupon/deal. So the two identities are
 --
@@ -817,6 +845,7 @@ SELECT ti.item_id, ti.transaction_id, ti.quantity, ti.unit_price,
 -- second one, not `sum(discount) = coupon + deal`, is the general form: a
 -- scenario-activated department promotion is a line discount with no header
 -- column of its own, and it must not make the assertion fail.
+--
 SELECT t.transaction_id, t.subtotal, t.coupon_savings, t.deal_savings,
                    ROUND(SUM(ti.line_total), 2)               AS line_net,
                    ROUND(SUM(ti.discount), 2)                 AS line_discount,
@@ -833,6 +862,7 @@ SELECT t.transaction_id, t.subtotal, t.coupon_savings, t.deal_savings,
                           - ROUND(SUM(ti.line_total), 2))) > 0.01;
 
 -- [SEMA-34] timeclock.events — every employee-day on a completed day pairs its punches and its break halves
+--
 -- This is data-lab's `assert_timeclock_pairs` (severity=error) restated at the
 -- source, so the generator's own suite catches the shape the instant it is
 -- written rather than one pipeline run later. Measured on test/107 2026-10-15:
@@ -841,6 +871,7 @@ SELECT t.transaction_id, t.subtotal, t.coupon_savings, t.deal_savings,
 -- because `run_backfill` decided a day was done from its POS rows alone
 -- (t_30410dea). Scoped to completed days for the same reason the warehouse test
 -- is: a shift still open today is legitimate.
+--
 SELECT e.employee_id, e.event_dt::date AS event_date,
                    count(*) FILTER (WHERE e.event_type = 'clock_in')    AS clock_ins,
                    count(*) FILTER (WHERE e.event_type = 'clock_out')   AS clock_outs,
@@ -855,11 +886,13 @@ SELECT e.employee_id, e.event_dt::date AS event_date,
                    <> count(*) FILTER (WHERE e.event_type = 'break_end');
 
 -- [SEMA-35] timeclock.events — a completed day with sales has a punch stream at all
+--
 -- The half of the invariant the warehouse test cannot see: `assert_timeclock_pairs`
 -- groups the rows that exist, so a day with NO rows passes it vacuously. Test/107
 -- after the 2026-11-16 reset held 2026-10-12 … 10-15 with 766–1,789 sales rows
 -- and zero punches, and nothing anywhere went red (t_30410dea). A store that
 -- traded owes its roster a clock.
+--
 SELECT d.transaction_date, d.pos_rows, coalesce(t.punch_rows, 0) AS punch_rows
             FROM (
                 SELECT transaction_dt::date AS transaction_date, count(*) AS pos_rows
@@ -875,6 +908,7 @@ SELECT d.transaction_date, d.pos_rows, coalesce(t.punch_rows, 0) AS punch_rows
             WHERE coalesce(t.punch_rows, 0) = 0;
 
 -- [SEMA-36] pos.products — current_price stays anchored to reference_price
+--
 -- `reference_price` is the demand curve's pivot and the SKU's everyday shelf
 -- price; `current_price` is the live walk around it. Before t_e58b4d3a that walk
 -- was a +1 %-mean multiplicative random walk with no anchor, driven by a
@@ -888,6 +922,7 @@ SELECT d.transaction_date, d.pos_rows, coalesce(t.punch_rows, 0) AS punch_rows
 -- ~ +/-10 %), so this assertion is a *detector*, not a calibration: 2.0x / 0.25x
 -- sit far outside the walk's band and far inside the defect, and unlike the
 -- configured `pricing.price_max_ratio` they cannot move with a config change.
+--
 SELECT product_id, sku, current_price, reference_price,
                    ROUND(current_price / reference_price, 4) AS ratio
             FROM pos.products
@@ -896,8 +931,8 @@ SELECT product_id, sku, current_price, reference_price,
               AND (current_price / reference_price > 2.0
                    OR current_price / reference_price < 0.25);
 
--- [SEMA-37] inv.sku_demand_daily — a closed day's lost_units equals the
--- stockout_events lost_quantity written for it
+-- [SEMA-37] inv.sku_demand_daily — a closed day's lost_units equals the stockout_events lost_quantity written for it
+--
 -- The demand ledger is the per-store-SKU-day accumulator that
 -- `mart_lost_sales_safety_stock` publishes lost_units / lost_value / fill_rate
 -- from; `inv.stockout_events` is the same lost demand as the events
@@ -918,6 +953,7 @@ SELECT product_id, sku, current_price, reference_price,
 -- lost units and the ledger held no row) is a half-retained day, not a
 -- disagreement. `greatest()` ignores NULLs, so an EMPTY ledger against a
 -- populated event feed still fails.
+--
 SELECT COALESCE(l.location_id, e.location_id) AS location_id,
                    COALESCE(l.product_id, e.product_id)   AS product_id,
                    COALESCE(l.demand_date, e.demand_date) AS demand_date,
@@ -972,6 +1008,7 @@ SELECT ti.item_id, ti.deal_id, t.transaction_dt::date,
               AND t.transaction_dt::date < CURRENT_DATE;
 
 -- [TIME-03] online.orders.completed_dt — an order cannot be completed before it was placed
+--
 -- `completed_dt` is the pass clock at the instant the order was completed, never
 -- a sampled duration, so a completion earlier than its placement is not a
 -- simulation of anything: it is a pass whose clock was behind the row it
@@ -982,12 +1019,14 @@ SELECT ti.item_id, ti.deal_id, t.transaction_dt::date,
 -- generator now refuses to advance a row before its own clock and the source
 -- carries `online_orders_completed_after_placed`; this restates the invariant
 -- for a slot whose data dir has not had the boot migration yet.
+--
 SELECT o.order_id, o.placed_dt, o.completed_dt
             FROM online.orders o
             WHERE o.completed_dt IS NOT NULL
               AND o.completed_dt < o.placed_dt;
 
 -- [TIME-04] online.order_events.event_dt — an event cannot precede the order it belongs to
+--
 -- The same lifecycle pass that completed the order early journalled the event at
 -- the same early instant, so `order_events` carried events dated before the order
 -- existed (12 on the test slot the day the fix landed). A terminal event belongs
@@ -996,6 +1035,7 @@ SELECT o.order_id, o.placed_dt, o.completed_dt
 -- Scoped to completed days like every other `event_dt` assertion; today is covered
 -- by the order-side CHECK `online_orders_completed_after_placed`, enforced at write
 -- time on every row.
+--
 SELECT e.event_id, e.event_type, e.event_dt, o.placed_dt
             FROM online.order_events e
             JOIN online.orders o ON o.order_id = e.order_id
@@ -1003,6 +1043,7 @@ SELECT e.event_id, e.event_type, e.event_dt, o.placed_dt
               AND o.placed_dt::date < CURRENT_DATE;
 
 -- [TIME-05] online.orders.completed_dt — an order is completed inside its own lifecycle window (<= placed_dt + 24 h)
+--
 -- The other end of the TIME-03 band (t_e1278564). `completed_dt` is the pass
 -- clock, so it is only a completion while the pass that sees the order is near
 -- the order's own time: the test slot's timeline had a 34-day hole (the source
@@ -1019,9 +1060,9 @@ SELECT e.event_id, e.event_type, e.event_dt, o.placed_dt
 -- 24 h here mirrors the config default;
 -- `test_online_order_clock.py::test_the_band_assertion_matches_the_config_ceiling`
 -- parses this SQL and fails if the two drift.
+--
 SELECT o.order_id, o.fulfillment_type, o.placed_dt, o.completed_dt,
                    o.completed_dt - o.placed_dt AS span
             FROM online.orders o
             WHERE o.completed_dt IS NOT NULL
               AND o.completed_dt > o.placed_dt + interval '24 hours';
-

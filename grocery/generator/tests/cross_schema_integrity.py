@@ -400,16 +400,21 @@ ASSERTIONS: List[AssertionSpec] = [
         id="HARD-25b",
         dimension="hard_fk",
         title=("inv.stockout_events.pos_transaction_item_id → pos.transaction_items, "
-               "and that line belongs to this row's OWN basket"),
-        # The two halves of this check fail for opposite reasons, so both belong
-        # in one assertion. A DANGLING id is a lost parent (the FK in
-        # schema.sql catches it, and this catches it again where a pre-FK data
-        # dir would silently pass). A line that EXISTS but belongs to a
-        # DIFFERENT transaction is a mismatched join — the generator handing one
-        # basket's loss to another basket's line — and NO constraint in
-        # schema.sql can see that: `stockout_line_parent_matches_basket` only
-        # checks that a basket is named, not that it is the right one. So the
-        # cross-table truth has to be verified here or not at all (t_09e8b318).
+               "and that line belongs to this row's OWN basket (t_09e8b318)"),
+        note="""
+Two distinct failures in one check, because they have opposite fixes: a
+dangling id is a lost parent, while a line that exists but belongs to a
+DIFFERENT transaction is a mismatched join — the generator handing one
+basket's loss to another's line. The DB enforces the first with an FK, and
+`stockout_line_parent_matches_basket` can only check that SOME basket is
+named, not that it is the RIGHT one; a CHECK cannot join. So this is the only
+place the cross-table half is verified.
+
+The two LINE-grain columns arrive on an existing data dir through
+`standalone/migrations/007_stockout_line_grain.sql`; on a volume that has never
+run that file this block raises `UndefinedColumn`, which is why the pytest
+harness registers HARD-25b in TABLE_OR_COLUMN_OPTIONAL (probe on the column).
+        """,
         sql="""
             SELECT se.stockout_id, se.pos_transaction_item_id
             FROM inv.stockout_events se
@@ -424,10 +429,11 @@ ASSERTIONS: List[AssertionSpec] = [
         dimension="hard_fk",
         title=("inv.stockout_events.online_order_item_id → online.order_items, "
                "and that line belongs to this row's OWN order"),
-        # The online mirror of HARD-25b, and not for symmetry's sake: online is
-        # the LARGER population of the basket-vs-line shape (22,233 parented
-        # rows at `fulfilled_quantity = 0` against 22,844 parented on CT107),
-        # so a POS-only line check would leave the bigger channel unverified.
+        note="""
+Not symmetry for its own sake — online is the LARGER population of the
+basket-vs-line shape (22,233 parented rows at `fulfilled_quantity = 0` on
+CT107), so a POS-only check would leave the bigger channel unverified.
+        """,
         sql="""
             SELECT se.stockout_id, se.online_order_item_id
             FROM inv.stockout_events se
@@ -506,6 +512,11 @@ ASSERTIONS: List[AssertionSpec] = [
         id="HARD-32",
         dimension="hard_fk",
         title="inv.short_ship_events.fulfillment_item_id → fulfillment.items",
+        note="""
+A DSD short-ship has NO fulfillment behind it (t_d74d67a3), so the column is
+NULL for detected_source = 'dsd_delivery' and this anti-join must skip those
+rows — otherwise every DSD short reads as an orphaned FK.
+        """,
         sql="""
             SELECT se.short_ship_id, se.fulfillment_item_id
             FROM inv.short_ship_events se
@@ -607,6 +618,15 @@ ASSERTIONS: List[AssertionSpec] = [
         id="HARD-40",
         dimension="semantic_type",
         title="pos.loyalty_point_transactions — one direction per row, and never a negative balance",
+        note="""
+The ledger was credit-only: 534,250 `purchase` / `tier_upgrade` / `bonus`
+rows, zero `redemption` rows, so every redemption metric downstream published
+a structural zero (t_74280120). A row that both earns and redeems is equally
+wrong — it double-counts the event — and a redemption larger than the balance
+would show as a negative `balance_after`. All three are source-side facts, so
+they belong in the sweep rather than only in a model test. No time filter:
+the invariant is per row and cannot be transiently violated by a partial day.
+        """,
         sql="""
             SELECT pt_id, member_id, points_earned, points_redeemed, balance_after
             FROM pos.loyalty_point_transactions
@@ -618,6 +638,13 @@ ASSERTIONS: List[AssertionSpec] = [
         id="HARD-41",
         dimension="semantic_type",
         title="pos.coupons.max_uses — the redemption-rate denominator exists",
+        note="""
+`mart_promotion_redemption.redemption_rate_pct` divides `uses_count` by
+`max_uses`. Every coupon was seeded with a NULL cap, so the mart published
+100 % NULL even where the redemption count was real (t_74280120). Seeding now
+writes a cap and `pos.backfill_coupon_max_uses()` repairs legacy rows at
+boot; this assertion is what notices if either path stops running.
+        """,
         sql="""
             SELECT coupon_id, code, uses_count
             FROM pos.coupons
@@ -628,6 +655,28 @@ ASSERTIONS: List[AssertionSpec] = [
         id="HARD-42",
         dimension="semantic_type",
         title="pos.loyalty_point_transactions — balance_after is the member's chain up to that row",
+        note="""
+The ledger is a CHAIN, and HARD-40 could only see one row at a time — the
+sign, not the arithmetic. `balance_after` must equal the sum of
+`points_earned - points_redeemed` over that member's rows AT OR BEFORE it,
+in the ledger's canonical order: `(transaction_dt, pt_id)`, with an opening
+`bonus` row (no transaction) ahead of everything (hence `-infinity`).
+
+The order is not incidental. `_record_loyalty_points` used to derive
+`balance_after` from a whole-ledger SUM, so a forced backfill of a window
+narrower than a member's history re-derived the replayed rows against rows
+that came later and were funded by the rows the clear had just deleted: 0
+offenders on one pass over 14..16, **11** after a one-day replay (one member
+at -399), on the supported force-backfill path (t_4df9f782). The writer now
+anchors on "rows strictly before this instant" and `settle_loyalty_ledger`
+re-derives everything from a pass's start, so this holds by construction;
+it is asserted because "by construction" is exactly what the next writer
+will break.
+
+Completed-day filter: a row's prefix is entirely in the past, so today's
+rows are excluded rather than checked against a chain that realtime is still
+extending (the harness requires the filter on any time-bounded column).
+        """,
         sql="""
             SELECT pt_id, member_id, balance_after, chain
             FROM (
@@ -652,6 +701,16 @@ ASSERTIONS: List[AssertionSpec] = [
         id="HARD-43",
         dimension="semantic_type",
         title="pos.loyalty_members.points_balance is the end of the member's ledger",
+        note="""
+`points_balance` is a STATE column that nothing unwinds: the forced-backfill
+clear deletes a window's ledger rows and leaves the member row holding the
+points those rows earned, so the two disagree by the whole of the deleted
+window (t_4df9f782). It is now DERIVED — recomputed from the ledger at the
+end of every backfill pass and after every batch — so the invariant is that
+the column is the member's ledger total, full stop. Measured 0 offenders on
+a healthy data dir (815,955 rows) and 300 of 300 after a narrow replay with
+the old code.
+        """,
         sql="""
             SELECT lm.member_id, lm.points_balance,
                    COALESCE(l.total, 0) AS ledger_total
@@ -841,21 +900,19 @@ ASSERTIONS: List[AssertionSpec] = [
         id="SEMA-12b",
         dimension="semantic_type",
         title=("a stockout's LINE parent is set exactly when the line was rung "
-               "up, and it names a line of exactly fulfilled_quantity"),
-        # The contract t_09e8b318 exists to make provable. SEMA-12 above is the
-        # BASKET-grain arm: it passes if ANY transaction_items row of the basket
-        # matches on (product, quantity), which is the ambiguity this card
-        # removed — `choose_products` draws with replacement, so a basket can
-        # hold the same product twice and the pair is not a key.
-        #
-        # At line grain there is no ambiguity: the stockout names ONE line, so
-        # "the till rang up less than the feed claims" becomes falsifiable. Both
-        # halves live in one assertion because they fail for the same reason —
-        # the writer picked the wrong parent, or no parent at all.
-        #
-        # Registered in TABLE_OR_COLUMN_OPTIONAL: a data dir that has not yet run
-        # `migrations/007_stockout_line_grain.sql` has no such column, and this
-        # reads it in the projection.
+               "up, and it names a line of exactly fulfilled_quantity (t_09e8b318)"),
+        note="""
+SEMA-12 above is the BASKET-grain arm: it passes if ANY transaction_items row
+of the basket matches on (product, quantity), which is the ambiguity this card
+removed — `choose_products` draws with replacement, so a basket can hold the
+same product twice and that pair is not a key. At line grain the stockout names
+ONE line, so "the till rang up less than the feed claims" becomes falsifiable.
+
+Both halves live in one assertion because they fail for one reason: the writer
+named the wrong parent, or no parent at all. Reads the columns that arrive
+through `migrations/007_stockout_line_grain.sql`, so the pytest harness
+registers it in TABLE_OR_COLUMN_OPTIONAL (probe on the column).
+        """,
         sql="""
             SELECT se.stockout_id, se.channel, se.fulfilled_quantity,
                    se.pos_transaction_item_id, se.online_order_item_id
@@ -1114,6 +1171,13 @@ is written, is still caught.
         id="SEMA-28",
         dimension="semantic_type",
         title="a short-ship's fulfillment parents must match its detected_source",
+        note="""
+A receiving short came off one of OUR fulfillment lines (both parents NOT
+NULL); a DSD short came off the vendor's own truck, which has no fulfillment
+behind it (both parents NULL). The source CHECK short_ship_requires_its_parents
+is the same invariant; this restates it where the catalog cannot be trusted to
+have the migration yet (t_d74d67a3).
+        """,
         sql="""
             SELECT se.short_ship_id, se.detected_source,
                    se.fulfillment_item_id, se.fulfillment_id
@@ -1130,6 +1194,13 @@ is written, is still caught.
         id="SEMA-29",
         dimension="semantic_type",
         title="a DSD delivery's recorded window must be the one its schedule promised",
+        note="""
+The drop writes the schedule's `delivery_window_start` so "did the truck arrive
+inside the window it promised" can be computed at all (t_120b25b0). NULL is
+allowed on purpose: the column is nullable and a row generated before that card
+has no window recorded, which is not a contradiction of the promise. A window
+that IS recorded, however, must be the one the schedule names.
+        """,
         sql="""
             SELECT d.dsd_delivery_id, d.scheduled_window,
                    ds.delivery_window_start AS promised_window
@@ -1154,6 +1225,19 @@ is written, is still caught.
         id="SEMA-30",
         dimension="semantic_type",
         title="a store order must never carry a SKU a DSD vendor delivers direct",
+        note="""
+One shelf, ONE replenishment channel (t_d59b551f). A DSD vendor restocks the
+shelf with its own truck, so `ordering.check_and_create_orders` no longer
+raises a store order for its SKUs. Before the split, a DSD vendor's
+perishables were ordered from our warehouse, rode one of our trucks, and a
+pick short at the dock was recorded `detected_source = 'receiving'` against a
+vendor that delivers direct — which is SEMA-16 red on a fresh seed (20-37
+rows), and a vendor-performance mart attributing one vendor's failures to two
+channels, one of which it does not use.
+
+SEMA-16 asks whether the EVENT's source matches the vendor's model; this asks
+the upstream question, so the defect is caught before anything reaches a dock.
+        """,
         sql="""
             SELECT soi.order_id, soi.product_id, s.fulfillment_model,
                    so.order_dt::date AS order_date
@@ -1180,6 +1264,17 @@ is written, is still caught.
         id="SEMA-31",
         dimension="semantic_type",
         title="a rejected claim must say why the vendor disputed it",
+        note="""
+`rejection_reason` is the only explanation the analyst deciding whether to
+escalate ever gets. REASON_PAY_PROFILE carried the vendor's rejection text for
+two of its five short reasons; `warehouse_shortage`, `out_of_stock` and
+`weather_carrier_delay` were `(pay_rate, None)` and advance_credit_memos
+writes that straight into the reject UPDATE — 60 of 119 rejected memos on the
+CT107 reseed, all three of the broken reasons (t_ec78f608). The source has a
+CHECK for this now (credit_rejected_requires_reason); this restates it for a
+slot whose data dir has not had the boot migration yet, and for the rows the
+old profile already wrote there.
+        """,
         sql="""
             SELECT m.credit_memo_id, m.short_reason, m.rejection_reason
             FROM inv.supplier_credit_memos m
@@ -1206,6 +1301,15 @@ is written, is still caught.
         dimension="semantic_type",
         title="pos.transaction_items — line_total = quantity*unit_price - discount, "
               "and a coupon/deal-tagged line carries a non-zero discount",
+        note="""
+A coupon / deal reference used to be decoration: `transaction_items.discount`
+was 0 on 7.67 M rows of a normal backfill while the headers carried $5.1 M of
+coupon+deal savings, so `mart_product_performance.total_discounts` and three
+other data-lab marts published a structural zero as if it were a measurement
+(t_0a72c6a5). `discount` is a LINE-LEVEL dollar amount — not a per-unit one —
+and the line has to balance: `line_total = quantity * unit_price - discount`.
+A line that names a promotion must carry some of its money.
+        """,
         sql="""
             SELECT ti.item_id, ti.transaction_id, ti.quantity, ti.unit_price,
                    ti.discount, ti.line_total, ti.coupon_id, ti.deal_id
@@ -1223,6 +1327,18 @@ is written, is still caught.
         dimension="semantic_type",
         title="pos.transactions — the header and its lines agree to the cent: "
               "sum(line_total) = subtotal - coupon - deal, and sum(discount) = gross - net",
+        note="""
+`transactions.subtotal` deliberately keeps its old meaning: the line net
+BEFORE the transaction-level coupon/deal. So the two identities are
+
+    sum(line_total) = subtotal - coupon_savings - deal_savings
+    sum(discount)   = sum(quantity * unit_price) - sum(line_total)
+
+and together they mean no discount money exists only on the header. Note the
+second one, not `sum(discount) = coupon + deal`, is the general form: a
+scenario-activated department promotion is a line discount with no header
+column of its own, and it must not make the assertion fail.
+        """,
         sql="""
             SELECT t.transaction_id, t.subtotal, t.coupon_savings, t.deal_savings,
                    ROUND(SUM(ti.line_total), 2)               AS line_net,
@@ -1245,6 +1361,16 @@ is written, is still caught.
         dimension="semantic_type",
         title="timeclock.events — every employee-day on a completed day pairs its "
               "punches and its break halves",
+        note="""
+This is data-lab's `assert_timeclock_pairs` (severity=error) restated at the
+source, so the generator's own suite catches the shape the instant it is
+written rather than one pipeline run later. Measured on test/107 2026-10-15:
+16 `clock_in` against 63 `clock_out`, 47 employee-days carrying a clock-out
+whose clock-in did not exist — and no later backfill pass could reach them,
+because `run_backfill` decided a day was done from its POS rows alone
+(t_30410dea). Scoped to completed days for the same reason the warehouse test
+is: a shift still open today is legitimate.
+        """,
         sql="""
             SELECT e.employee_id, e.event_dt::date AS event_date,
                    count(*) FILTER (WHERE e.event_type = 'clock_in')    AS clock_ins,
@@ -1264,6 +1390,13 @@ is written, is still caught.
         id="SEMA-35",
         dimension="semantic_type",
         title="timeclock.events — a completed day with sales has a punch stream at all",
+        note="""
+The half of the invariant the warehouse test cannot see: `assert_timeclock_pairs`
+groups the rows that exist, so a day with NO rows passes it vacuously. Test/107
+after the 2026-11-16 reset held 2026-10-12 … 10-15 with 766–1,789 sales rows
+and zero punches, and nothing anywhere went red (t_30410dea). A store that
+traded owes its roster a clock.
+        """,
         sql="""
             SELECT d.transaction_date, d.pos_rows, coalesce(t.punch_rows, 0) AS punch_rows
             FROM (
@@ -1295,6 +1428,21 @@ is written, is still caught.
         id="SEMA-36",
         dimension="semantic_type",
         title="pos.products — current_price stays anchored to reference_price",
+        note="""
+`reference_price` is the demand curve's pivot and the SKU's everyday shelf
+price; `current_price` is the live walk around it. Before t_e58b4d3a that walk
+was a +1 %-mean multiplicative random walk with no anchor, driven by a
+96-ticks/day frequency law nothing actually ran at, so it compounded: test/107
+(22 days of realtime) held a median ratio of 7.27x and a worst SKU at 60.52x,
+and once the ratio left `elasticity.DEMAND_WEIGHT_CLIP` the price stopped
+moving demand at all. Nothing went red — the elasticity and promotion marts
+simply published nonsense for three weeks.
+
+The fix anchors the walk (mean reversion toward the pivot, stationary spread
+~ +/-10 %), so this assertion is a *detector*, not a calibration: 2.0x / 0.25x
+sit far outside the walk's band and far inside the defect, and unlike the
+configured `pricing.price_max_ratio` they cannot move with a config change.
+        """,
         sql="""
             SELECT product_id, sku, current_price, reference_price,
                    ROUND(current_price / reference_price, 4) AS ratio
@@ -1344,6 +1492,28 @@ is written, is still caught.
         dimension="semantic_type",
         title="inv.sku_demand_daily — a closed day's lost_units equals the "
               "stockout_events lost_quantity written for it",
+        note="""
+The demand ledger is the per-store-SKU-day accumulator that
+`mart_lost_sales_safety_stock` publishes lost_units / lost_value / fill_rate
+from; `inv.stockout_events` is the same lost demand as the events
+`inventory.flush_sales` wrote it from. On a day written ONCE they are
+identical — test/107 read 279,515.2 lost units on both sides, exactly 1:1 at
+(location, product, day) grain for every closed day above the retention floor.
+A day that is RE-GENERATED breaks it, because the ledger is written with
+`lost_units = lost_units + EXCLUDED.lost_units`: a replay adds to the day it
+replaced. dev/106, 30-day window force-backfilled twice, held 308,882.6 lost
+units against the event feed's 112,041.8 (2.76x; 13,356 store-SKU-days on the
+inflated side, none on the other). The forced-backfill clear now deletes the
+ledger for the window it regenerates and `run_backfill` resets a day it
+writes from hour 0 (t_7e719944).
+
+CLOSED days only, and only days at or after the first day BOTH feeds cover:
+retention trims the front of each table independently, so its boundary day
+(2026-10-16 on test/107: 625 pairs where the event feed still held 6,891.9
+lost units and the ledger held no row) is a half-retained day, not a
+disagreement. `greatest()` ignores NULLs, so an EMPTY ledger against a
+populated event feed still fails.
+        """,
         sql="""
             SELECT COALESCE(l.location_id, e.location_id) AS location_id,
                    COALESCE(l.product_id, e.product_id)   AS product_id,
@@ -1430,6 +1600,18 @@ is written, is still caught.
         id="TIME-03",
         dimension="temporal",
         title="online.orders.completed_dt — an order cannot be completed before it was placed",
+        note="""
+`completed_dt` is the pass clock at the instant the order was completed, never
+a sampled duration, so a completion earlier than its placement is not a
+simulation of anything: it is a pass whose clock was behind the row it
+advanced, and it makes every duration / SLA / on-time metric for that order
+read negative. 988 rows on dev (worst -20 h 46 m) reached the EDW this way
+because `advance_online_lifecycle` selected open orders with no bound on
+`placed_dt` and completed them on a bare dice roll (t_c9ea180f). The
+generator now refuses to advance a row before its own clock and the source
+carries `online_orders_completed_after_placed`; this restates the invariant
+for a slot whose data dir has not had the boot migration yet.
+        """,
         sql="""
             SELECT o.order_id, o.placed_dt, o.completed_dt
             FROM online.orders o
@@ -1452,6 +1634,16 @@ is written, is still caught.
         id="TIME-04",
         dimension="temporal",
         title="online.order_events.event_dt — an event cannot precede the order it belongs to",
+        note="""
+The same lifecycle pass that completed the order early journalled the event at
+the same early instant, so `order_events` carried events dated before the order
+existed (12 on the test slot the day the fix landed). A terminal event belongs
+at the completion it recorded; `migrations/005_online_order_clock.sql` moves the
+historical ones and the generator can no longer write one (t_c9ea180f).
+Scoped to completed days like every other `event_dt` assertion; today is covered
+by the order-side CHECK `online_orders_completed_after_placed`, enforced at write
+time on every row.
+        """,
         sql="""
             SELECT e.event_id, e.event_type, e.event_dt, o.placed_dt
             FROM online.order_events e
@@ -1485,6 +1677,24 @@ is written, is still caught.
         id="TIME-05",
         dimension="temporal",
         title="online.orders.completed_dt — an order is completed inside its own lifecycle window (<= placed_dt + 24 h)",
+        note="""
+The other end of the TIME-03 band (t_e1278564). `completed_dt` is the pass
+clock, so it is only a completion while the pass that sees the order is near
+the order's own time: the test slot's timeline had a 34-day hole (the source
+retention window, partly re-created by a backfill), so its first pass over a
+2026-10-08 order was 2026-11-15 and that became the completion — 37 days 02 h,
+56 rows over 24 h, and the only reason `mart_online_fulfillment`'s two
+duration bounds were red. The generator now bounds every instant it writes for
+an order to `placed_dt + online.max_fulfillment_hours` (24 h by default) and
+derives a late one from the order; `migrations/006_online_order_ceiling.sql`
+clamps the rows earlier images wrote.
+Not scoped to completed days, like TIME-03: `completed_dt` is not a
+time-bounded column of a partial day and the band cannot be transiently
+violated (an order placed today cannot yet be 24 h past its placement). The
+24 h here mirrors the config default;
+`test_online_order_clock.py::test_the_band_assertion_matches_the_config_ceiling`
+parses this SQL and fails if the two drift.
+        """,
         sql="""
             SELECT o.order_id, o.fulfillment_type, o.placed_dt, o.completed_dt,
                    o.completed_dt - o.placed_dt AS span

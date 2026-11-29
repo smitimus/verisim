@@ -5,7 +5,7 @@ Two kinds of tests:
 
 1. DB-free contract tests — always run, no live database required:
      * every assertion spec is well-formed (id / dimension / title / sql)
-     * the committed SQL spec file documents every assertion id
+     * the committed SQL spec file is byte-for-byte what the generator emits
    These guarantee the harness itself stays correct and in sync even in a
    CI environment with no Postgres.
 
@@ -23,6 +23,7 @@ Two kinds of tests:
 """
 from __future__ import annotations
 
+import importlib.util
 import os
 import pytest
 
@@ -35,6 +36,9 @@ from .cross_schema_integrity import (
 
 SQL_SPEC_PATH = os.path.join(
     os.path.dirname(__file__), "..", "sql", "check_cross_schema_integrity.sql"
+)
+REGEN_SCRIPT_PATH = os.path.join(
+    os.path.dirname(__file__), "..", "scripts", "regen_integrity_sql.py"
 )
 
 VALID_DIMENSIONS = {"hard_fk", "semantic_type", "temporal"}
@@ -93,14 +97,82 @@ def test_dimension_counts_nonzero():
     assert len(by_dimension("temporal")) >= 1
 
 
-def test_sql_spec_file_documents_every_assertion():
-    """The committed .sql spec must list every assertion id (stays in sync)."""
+def _regen_module():
+    """Import the generator script by path — `scripts/` is not a package."""
+    spec = importlib.util.spec_from_file_location(
+        "_regen_integrity_sql", REGEN_SCRIPT_PATH
+    )
+    assert spec is not None and spec.loader is not None, (
+        f"cannot load the SQL generator at {REGEN_SCRIPT_PATH}"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _first_difference(committed: str, expected: str):
+    """(1-based line number, committed line, rendered line) of the first drift."""
+    committed_lines = committed.split("\n")
+    expected_lines = expected.split("\n")
+    for n in range(max(len(committed_lines), len(expected_lines))):
+        left = committed_lines[n] if n < len(committed_lines) else "<end of file>"
+        right = expected_lines[n] if n < len(expected_lines) else "<end of file>"
+        if left != right:
+            return n + 1, left, right
+    return None
+
+
+def test_committed_sql_spec_is_exactly_what_the_generator_emits():
+    """Regenerating must be a no-op — comments and blank lines included.
+
+    The previous check only asserted that every assertion *id* appeared in the
+    file, so a regeneration deleted ~200 hand-written comment lines — the prose
+    a human reads during an incident — and stayed green (t_2c90619c). Drift was
+    invisible in both directions, which is why the file was hand-maintained while
+    its header claimed it was not. Comparing the whole text is what makes that
+    header true.
+    """
     if not os.path.exists(SQL_SPEC_PATH):
         pytest.skip(f"SQL spec not present at {SQL_SPEC_PATH}")
+    expected = _regen_module().render()
     with open(SQL_SPEC_PATH, "r", encoding="utf-8") as fh:
-        contents = fh.read()
-    missing = [spec.id for spec in ASSERTIONS if spec.id not in contents]
-    assert not missing, f"SQL spec missing assertion ids: {missing}"
+        committed = fh.read()
+
+    difference = _first_difference(committed, expected)
+    if difference is not None:
+        line_no, committed_line, expected_line = difference
+        pytest.fail(
+            f"the committed SQL spec is not what ASSERTIONS renders "
+            f"(first difference at line {line_no}):\n"
+            f"  committed: {committed_line!r}\n"
+            f"  generated: {expected_line!r}\n"
+            "Regenerate it: python3 grocery/generator/scripts/regen_integrity_sql.py"
+        )
+
+
+def test_the_byte_for_byte_guard_notices_a_deleted_comment_line():
+    """Watch the guard fail on the drift the id-only check could not see.
+
+    Every hand-written prose line in the file was invisible to the old sync test,
+    so deleting one cost nothing. Delete one from the rendered text here and the
+    comparison must report it — otherwise the test above cannot notice a
+    regeneration that drops a block's reasoning.
+    """
+    expected = _regen_module().render()
+    spec = next(s for s in ASSERTIONS if s.note.strip())
+    prose_line = "-- " + spec.note.strip().split("\n")[0]
+    assert prose_line in expected, (
+        f"{spec.id}'s note never reaches the .sql — the reason a human runs this "
+        "block would not be printed beside it"
+    )
+    tampered = expected.replace(prose_line + "\n", "", 1)
+
+    difference = _first_difference(tampered, expected)
+    assert difference is not None, (
+        "deleting a comment line from the rendered text produced no difference — "
+        "the byte-for-byte guard is blind to exactly the drift t_2c90619c is about"
+    )
+    assert difference[1] == tampered.split("\n")[difference[0] - 1]
 
 
 # ---------------------------------------------------------------------------

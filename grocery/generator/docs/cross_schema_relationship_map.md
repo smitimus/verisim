@@ -1004,23 +1004,29 @@ No further serializer changes are required for #26–#31.
 **Location:** `grocery/generator/tests/`
 
 - `cross_schema_integrity.py` — the single source of truth: a list of
-  `AssertionSpec` objects (id, dimension, title, SQL) plus `run_all()` /
-  `summarize()` and a CLI entry point.
+  `AssertionSpec` objects (id, dimension, title, sql, and an optional `note`)
+  plus `run_all()` / `summarize()` and a CLI entry point. `note` is where the
+  reason a check is shaped the way it is lives: the generator prints it into the
+  `.sql` directly under the check's title, so the published copy carries its own
+  explanation (t_2c90619c).
 - `test_cross_schema_integrity.py` — pytest runner:
   - **DB-free contract tests** (always run, no DB): every assertion is
-    well-formed; the committed `.sql` spec documents every assertion id.
+    well-formed, and the committed `.sql` is **byte for byte** what
+    `scripts/regen_integrity_sql.py` renders from the specs — so a hand edit, a
+    stale regeneration and a deleted comment all fail the suite (t_2c90619c;
+    the old check only asserted that every assertion *id* appeared).
   - **Live assertions** — parametrized over all specs, run against a real
     grocery DB. Skipped automatically when no DB is reachable (set
     `GROCERY_TEST_DB` to enable).
 - `sql/check_cross_schema_integrity.sql` — generated, human-readable copy of all
   assertions for manual `psql` runs / DBAs. Regenerate with
-  `python -m grocery.generator.tests.cross_schema_integrity <dsn>` (no, that runs
-  them — regenerate via the module's generator snippet, or just re-run the
-  pytest which reuses the module).
+  `python3 grocery/generator/scripts/regen_integrity_sql.py`. Do not edit it:
+  anything typed in by hand is deleted by the next regeneration and fails the
+  byte-for-byte test in the meantime.
 
-**Assertion inventory:** 39 hard-FK checks + 38 semantic-type checks + 5
-temporal = 82 (t_2ffb43a0 added `HARD-29`, `SEMA-14`, `SEMA-15`; t_30410dea
-added `SEMA-34`, `SEMA-35`; t_7e719944 added `SEMA-37`).
+**Assertion inventory:** 88 checks — 41 hard-FK, 42 semantic-type, 5 temporal
+(ids `HARD-*`, `SEMA-*`, `TIME-*`). 22 of them carry a `note` explaining the
+failure they exist for.
 
 ### A re-generated day must not accumulate its own ledger (t_7e719944)
 
