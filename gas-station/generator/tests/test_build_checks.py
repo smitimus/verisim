@@ -19,6 +19,7 @@ import subprocess
 import sys
 
 import pytest
+import yaml
 
 REPO = pathlib.Path(__file__).resolve().parents[3]
 TOOLS = REPO / "tools"
@@ -319,6 +320,89 @@ def test_workflows_gate_publish_on_both_test_jobs():
     credential guard ungated (the t_44f5663e regression)."""
     check = _load("check_workflows")
     assert check.main() == 0
+
+
+# ── the dev generator probe (t_68838050) ────────────────────────────────────
+
+def test_dev_generator_services_are_probed():
+    """Every from-source dev stack asks the generator question on its generator.
+
+    In dev mode the generator service declared no healthcheck at all, so a
+    generator that crashed or wedged read `Up` with no annotation while nothing
+    was generated — while postgres, one service over, answered `healthy`.
+    """
+    check = _load("check_compose_health_probe")
+    assert check.main(REPO) == 0, "the dev generator probe gate failed on a clean checkout"
+
+
+def test_dev_probe_gate_catches_a_missing_healthcheck(tmp_path, capsys):
+    """RED: drop the block and the gate must fail — the absence was the defect."""
+    check = _load("check_compose_health_probe")
+    tree = _mini_tree(tmp_path, "repo_dev_no_healthcheck")
+    assert check.main(tree) == 0, "the unmutated copy must pass"
+
+    compose = tree / "grocery" / "compose.yaml"
+    doc = yaml.safe_load(compose.read_text())
+    removed = doc["services"]["verisim-grocery-dev-generator"].pop("healthcheck", None)
+    assert removed, "the plant must actually remove a healthcheck"
+    compose.write_text(yaml.safe_dump(doc, sort_keys=False))
+
+    assert check.main(tree) != 0, (
+        "a dev generator service with no healthcheck must fail the gate — that is "
+        "exactly the t_68838050 defect")
+    assert "verisim-grocery-dev-generator declares no healthcheck" in capsys.readouterr().out
+
+
+def test_dev_probe_gate_catches_pg_isready(tmp_path, capsys):
+    """RED: `pg_isready` covers the wrong process in a dev stack too."""
+    check = _load("check_compose_health_probe")
+    tree = _mini_tree(tmp_path, "repo_dev_pg_isready")
+    assert check.main(tree) == 0
+
+    compose = tree / "support" / "compose.yaml"
+    doc = yaml.safe_load(compose.read_text())
+    doc["services"]["verisim-support-dev-generator"]["healthcheck"]["test"] = [
+        "CMD", "pg_isready", "-U", "verisim", "-d", "support"]
+    compose.write_text(yaml.safe_dump(doc, sort_keys=False))
+
+    assert check.main(tree) != 0, (
+        "probing postgres on the generator service must fail the gate: it reads "
+        "healthy while the generator is dead")
+    assert "asks postgres whether it is up" in capsys.readouterr().out
+
+
+def test_dev_probe_gate_catches_a_probe_that_stopped_asking(tmp_path, capsys):
+    """RED: a probe that no longer reads control.generation_stats is not the question."""
+    check = _load("check_compose_health_probe")
+    tree = _mini_tree(tmp_path, "repo_dev_wrong_question")
+    assert check.main(tree) == 0
+
+    probe = tree / "gas-station" / "generator" / "dev_healthcheck.py"
+    original = probe.read_text()
+    mutated = original.replace("from control.generation_stats", "from pg_stat_activity", 1)
+    assert mutated != original, "the plant must actually change the query"
+    probe.write_text(mutated)
+
+    assert check.main(tree) != 0, (
+        "a dev probe that stopped asking about control.generation_stats must fail")
+    assert "STALE_SQL never reads control.generation_stats" in capsys.readouterr().out
+
+
+def test_dev_probe_gate_catches_drift_between_the_industries(tmp_path, capsys):
+    """RED: the three copies are one question; a difference is drift.
+
+    Nothing in the probe is industry-specific (the DB name comes from the env),
+    so a copy that diverges means two stacks disagree about what healthy means.
+    """
+    check = _load("check_compose_health_probe")
+    tree = _mini_tree(tmp_path, "repo_dev_probe_drift")
+    assert check.main(tree) == 0
+
+    probe = tree / "support" / "generator" / "dev_healthcheck.py"
+    probe.write_text(probe.read_text() + "\n# a local edit nobody carried across\n")
+
+    assert check.main(tree) != 0, "a forked dev probe must fail the gate"
+    assert "no longer byte-identical" in capsys.readouterr().out
 
 
 # ── an industry image with no workflow that builds it (t_72ed75f4) ──────────

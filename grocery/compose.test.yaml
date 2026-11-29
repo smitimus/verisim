@@ -1,8 +1,25 @@
 # 260620 - added health check
+# 260620 - replaced the pg_isready health check with the image's own probe (t_709508da)
 # Verisim Grocery — local standalone test stack
 # Runs the locally-built standalone image (verisim-grocery:local) before pushing to Docker Hub.
 # Build the image first via: ./switch.sh test  (or manually: docker build -t verisim-grocery:local -f grocery/standalone/Dockerfile .)
 # 260405 - initial setup
+#
+# NO `healthcheck:` HERE, ON PURPOSE. The image bakes a generator-aware
+# HEALTHCHECK (/usr/local/bin/verisim-healthcheck: postgres reachable, a
+# control.generation_stats row inside 300 s, and supervisord not reporting the
+# generator FATAL/BACKOFF). A `healthcheck:` block in a compose file REPLACES the
+# image's probe — it does not extend it — and the one that used to live here was
+# `pg_isready`, which answers "accepting connections" whether or not anything is
+# generating. Measured on a poisoned /config: the container read `healthy` for as
+# long as anyone watched it while `supervisorctl status generator` said FATAL
+# (t_709508da, the same lie t_59aff4a9/t_03d2f5c1 fixed in the image).
+#
+# Keeping a copy here also duplicates the 300 s window, which is 10 ticks at the
+# shipped `generator.tick_interval_seconds: 30`; two copies drift. The question
+# belongs in one place — the image. If a stack ever needs its own interval, run
+# the image's own binary rather than restating the question:
+#   test: ["CMD", "/usr/local/bin/verisim-healthcheck"]
 
 services:
 
@@ -18,12 +35,6 @@ services:
       POSTGRES_PASSWORD: ${VERISIM_POSTGRES_PASSWORD:-verisim}
       POSTGRES_DB: ${VERISIM_GROCERY_DB:-grocery}
       TZ: ${TZ}
-    healthcheck:
-      test: ["CMD", "pg_isready", "-U", "${VERISIM_POSTGRES_USER:-verisim}", "-d", "${VERISIM_GROCERY_DB:-grocery}"]
-      interval: 15s
-      timeout: 5s
-      retries: 10
-      start_period: 30s
     volumes:
       - ${CONF}/verisim-grocery-test:/var/lib/postgresql/data
     restart: unless-stopped

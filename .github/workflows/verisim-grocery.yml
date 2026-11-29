@@ -63,6 +63,15 @@ jobs:
       - name: Run gas-station + support generator tests (blocking)
         run: python -m pytest gas-station/generator/tests/ support/generator/tests/ -v
 
+      # Static, no Docker needed. Every standalone image must ship its
+      # generator-aware HEALTHCHECK, and no compose stack that runs one may
+      # REPLACE it with a weaker question: the test stacks read `healthy` on
+      # `pg_isready` for as long as anyone watched while the generator was FATAL
+      # (t_709508da). One job is enough — the files are static, so this guards
+      # grocery, gas-station and support alike.
+      - name: Compose health-probe check (blocking)
+        run: python tools/check_compose_health_probe.py
+
   integration:
     name: Build standalone image + smoke + API contract tests
     runs-on: ubuntu-latest

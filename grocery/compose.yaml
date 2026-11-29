@@ -99,6 +99,23 @@ services:
     depends_on:
       verisim-grocery-dev-postgres:
         condition: service_healthy
+    healthcheck:
+      # A generator FATAL in dev mode used to be invisible: this service declared no
+      # probe, so `docker ps` printed `Up` with NO health annotation while nothing was
+      # generated (t_68838050). The postgres service above IS probed, which made the
+      # stack look covered — it covered the wrong process. The standalone probe cannot
+      # be reused here (it needs supervisord's socket, a local postgres and psql), so
+      # /app/dev_healthcheck.py asks the same question with psycopg2, the driver the
+      # generator itself uses: a control.generation_stats row inside the staleness
+      # window (VERISIM_HEALTH_MAX_STALE_SECONDS, default 300 s = 10 ticks).
+      test: ["CMD", "python", "/app/dev_healthcheck.py"]
+      interval: 30s          # one tick
+      timeout: 10s
+      retries: 3
+      # A fresh slot bootstraps the schema, seeds reference data and backfills before the
+      # first realtime tick, and a backfill writes one row per simulated day/hour — give
+      # the boot room before failures count.
+      start_period: 300s
     restart: unless-stopped
     networks:
       - verisim_grocery_dev
