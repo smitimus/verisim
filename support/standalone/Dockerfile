@@ -15,7 +15,7 @@
 #
 # Run:
 #   docker run -d \
-#     -p 8012:8000 -p 8502:8501 -p 5501:5432 \
+#     -p 8012:8000 -p 8503:8501 -p 5501:5432 \
 #     -v verisim_support_data:/var/lib/postgresql/data \
 #     smiti/verisim-support:latest
 # =============================================================================

@@ -33,6 +33,14 @@ WHY THIS EXISTS (t_09b6db23)
     grocery port by design; the invariant here is about the three stacks
     `switch.sh` starts side by side.
 
+    The hand-written `docker run` examples in each `*/standalone/Dockerfile`
+    header are out of scope too, and deliberately so: this gate compares the
+    *defaults* a stack starts with, and a prose example is not one. Those
+    headers are not read here, so do not assume a green run means they are
+    current — when you move an industry's port, grep its Dockerfile header by
+    hand (support's example published 8502, gas-station's port, until
+    t_58b1d189).
+
     Run from the repo root: ``python tools/check_dev_ports.py``.
     Exit 0 = clean, 1 = two stacks claim one port or a copy of a default drifted.
 """
