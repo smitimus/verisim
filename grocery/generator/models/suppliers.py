@@ -712,9 +712,17 @@ def seed_supplier_assignments(conn, cfg: Config, vendors: List[Dict],
         """)
     conn.commit()
     if assignments:
-        log.info("Supplier assignment: %d product(s) re-pointed across %d vendor(s), "
-                 "%d unchanged",
-                 len(assignments), len({a[0] for a in assignments}),
+        # A rewritten row is not always a MOVED vendor: the promise
+        # (`lead_time_days`) is drawn per product, so the first boot on this
+        # code restates it for every product whose draw differs — which on
+        # dev/106 was 283 rows across the same five vendors, no department
+        # re-pointed. Saying "re-pointed" for that would mislead exactly the
+        # person reading this line to find a vendor change.
+        moved = sum(1 for supplier_id, _, _, product_id in assignments
+                    if (current.get(product_id) or (None,))[0] != supplier_id)
+        log.info("Supplier assignment: %d product(s) rewritten — %d vendor "
+                 "change(s), %d promise restatement(s); %d already correct",
+                 len(assignments), moved, len(assignments) - moved,
                  len(planned) - len(assignments))
     else:
         log.info("Supplier assignment: %d product(s) already at their vendor — "
