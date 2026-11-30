@@ -50,7 +50,9 @@
 #     2. $VERISIM_SNAPSHOT_ROOT
 #     3. a `<slot> <snapshot-root>` row in $VERISIM_SLOTS_CONF, else in
 #        slots.conf beside this checkout (gitignored: it names host directories,
-#        so it must never be published)
+#        so it must never be published). The row is keyed by the slot exactly as
+#        it is typed on the command line — `106`, `dev` and `root@<host>` are
+#        three different keys, so give the alias you actually use.
 #
 #   With none of those the script stops BEFORE staging anything and says which
 #   three it looked at. That is deliberate rather than unhelpful: a default baked
