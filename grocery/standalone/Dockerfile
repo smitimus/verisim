@@ -15,7 +15,7 @@
 #
 # Run:
 #   docker run -d \
-#     -p 8010:8000 -p 8501:8501 -p 5432:5432 \
+#     -p 8010:8000 -p 8501:8501 -p 5499:5432 \
 #     -v verisim_data:/var/lib/postgresql/data \
 #     [-e POSTGRES_USER=verisim] \
 #     [-e POSTGRES_PASSWORD=verisim] \
