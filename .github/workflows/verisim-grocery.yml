@@ -226,28 +226,36 @@ jobs:
       # first-boot 30-day backfill has finished writing. The contract tests compare
       # row counts between two calls, so starting them mid-backfill makes a moving
       # row count look like pagination loss (that is exactly how main went red on
-      # 2026-09-21: 3 failures, all "the count changed between two reads"). Wait for
-      # the generator to leave backfill mode; the suite's quiesced_generator fixture
-      # then pauses realtime generation for each walk.
+      # 2026-09-21: 3 failures, all "the count changed between two reads").
+      #
+      # Being out of backfill is NOT enough (t_4bb9593e). `control.generator_state.mode`
+      # is seeded `stopped`, so a container whose backfill thread has not started yet
+      # reports mode=stopped with pos.transactions=0 about 6 s after `docker run` — the
+      # old `mode=realtime || mode=stopped` condition released the suite against an empty
+      # database (job 1870 / run 696: released at pos.transactions=0, the suite then took
+      # 283 s instead of 78 s while quiesced_generator waited for the backfill it had just
+      # paused). The release decision lives in `.github/scripts/backfill-gate.sh` — mode
+      # out of backfill AND a non-zero row count — so it can be pinned by a truth table
+      # (tools/check_backfill_gate.py) rather than by reading a shell conditional.
       #
       # The address comes from the Smoke test step (VERISIM_API_BASE_URL), which is
       # the only place that knows where the container is reachable (t_19eb986e).
       - name: Wait for the initial 30-day backfill to finish
         run: |
           API="${VERISIM_API_BASE_URL:?the smoke test step must resolve this}"
+          GATE=.github/scripts/backfill-gate.sh
           for i in $(seq 1 180); do
             MODE=$(curl -s "${API}/grocery/status" \
               | sed -n 's/.*"mode":"\([a-z]*\)".*/\1/p' | head -1)
             TOTAL=$(curl -s "${API}/grocery/pos/transactions?limit=1" \
               | sed -n 's/.*"total":\([0-9]*\).*/\1/p' | head -1)
             echo "[$i] ${API} mode=${MODE:-unknown} pos.transactions=${TOTAL:-unknown}"
-            if [ "$MODE" = "realtime" ] || [ "$MODE" = "stopped" ]; then
-              echo "Generator is out of backfill (mode=$MODE) — contract tests can run."
+            if bash "$GATE" "$MODE" "$TOTAL"; then
               exit 0
             fi
             sleep 5
           done
-          echo "::error title=Backfill never finished::The generator was still in backfill mode after 15 minutes, so the contract tests could not run against a settled dataset."
+          echo "::error title=Backfill never finished::The generator did not report mode=realtime (or a stopped generator with data) and a non-zero pos.transactions within 15 minutes, so the contract tests could not run against a settled dataset. The last poll above says which condition failed; the generator's own log is in \`docker logs verisim-test\`."
           exit 1
 
       # Hard-fail: image API regressions block the build. If the container's API

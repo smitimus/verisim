@@ -805,8 +805,106 @@ def test_workflows_checker_catches_the_runner_disk_regressions(tmp_path, capsys)
     assert "reclaim-runner-disk.sh after" in out, out
 
 
+# ── the backfill gate: out of backfill is not evidence the generator ran ─────
+# t_4bb9593e. `control.generator_state.mode` is seeded `stopped`, so a container
+# whose backfill thread has not started yet reports mode=stopped with
+# pos.transactions=0 about 6 s after `docker run`. The gate released on the mode
+# alone, and the contract suite then started against the pre-bootstrap empty
+# database (job 1870: 283 s instead of 78 s, while quiesced_generator waited for
+# the backfill it had just paused).
+
+_PRE_FIX_GATE = """#!/usr/bin/env bash
+# The pre-t_4bb9593e release condition: the mode alone.
+set -uo pipefail
+MODE="${1:-}"
+if [ "$MODE" = "realtime" ] || [ "$MODE" = "stopped" ]; then
+  echo "Generator is out of backfill (mode=$MODE) — contract tests can run."
+  exit 0
+fi
+exit 1
+"""
+
+
+def test_backfill_gate_requires_evidence_the_generator_ran():
+    """The shipped gate passes its truth table and the workflow delegates to it."""
+    check = _load("check_backfill_gate")
+    assert check.main() == 0, "check_backfill_gate failed on a clean checkout"
+
+
+def test_backfill_gate_does_not_release_a_stopped_container_with_no_rows():
+    """The exact acceptance clause, run against the real script (no API needed).
+
+    job 1870 / run 696 released at `mode=stopped pos.transactions=0`. That must
+    now keep waiting, and releasing must still be possible both ways the card
+    allows: realtime, or a deliberately stopped generator that has written data.
+    """
+    gate = REPO / ".github" / "scripts" / "backfill-gate.sh"
+
+    def run(mode, rows):
+        return subprocess.run(["bash", str(gate), mode, rows],
+                              capture_output=True, text=True)
+
+    pre_bootstrap = run("stopped", "0")
+    assert pre_bootstrap.returncode != 0, (
+        "mode=stopped with zero rows released the gate — that is the t_4bb9593e "
+        "defect (a container that has not started its backfill reports it)")
+    assert "rows=0" in pre_bootstrap.stdout, pre_bootstrap.stdout
+
+    assert run("realtime", "105432").returncode == 0
+    assert run("stopped", "10031").returncode == 0, (
+        "a generator stopped on purpose AFTER it ran must still release")
+    assert run("backfill", "250000").returncode != 0, (
+        "rows written during a running backfill are a moving dataset, not a settled one")
+
+
+def test_backfill_gate_checker_catches_the_mode_only_script(tmp_path, capsys):
+    """RED: put the pre-fix script back and the checker must fail by name.
+
+    A gate nobody has watched fail is a gate that does not work, and this one is
+    a shell conditional — the defect is invisible to anyone reading the workflow
+    casually. The mutated copy holds the REAL workflow (so only the script is
+    under test) beside the historical release condition.
+    """
+    check = _load("check_backfill_gate")
+    gate_dir = tmp_path / ".github" / "scripts"
+    gate_dir.mkdir(parents=True)
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    shutil.copy2(REPO / ".github" / "workflows" / "verisim-grocery.yml", wf_dir)
+    (gate_dir / "backfill-gate.sh").write_text(_PRE_FIX_GATE)
+
+    assert check.main(tmp_path) == 1, "the mode-only gate must fail"
+    out = capsys.readouterr().out
+    assert "'stopped'" in out and "'0'" in out, out
+    assert "t_4bb9593e" in out, out
+
+
+def test_backfill_gate_checker_catches_a_mode_only_workflow_step(tmp_path, capsys):
+    """RED: reinline the old condition in the wait step and the checker must fail."""
+    check = _load("check_backfill_gate")
+    gate_dir = tmp_path / ".github" / "scripts"
+    gate_dir.mkdir(parents=True)
+    shutil.copy2(REPO / ".github" / "scripts" / "backfill-gate.sh", gate_dir)
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+
+    real = (REPO / ".github" / "workflows" / "verisim-grocery.yml").read_text()
+    regressed = real.replace(
+        'if bash "$GATE" "$MODE" "$TOTAL"; then',
+        'if [ "$MODE" = "realtime" ] || [ "$MODE" = "stopped" ]; then',
+    )
+    assert regressed != real, "the step body this test mutates has changed shape"
+    (wf_dir / "verisim-grocery.yml").write_text(regressed)
+
+    assert check.main(tmp_path) == 1, "an inline mode-only release must fail"
+    out = capsys.readouterr().out
+    assert "mode=stopped alone" in out, out
+    assert 'BOTH the mode and the row' in out, out
+
+
 @pytest.mark.parametrize(
-    "name", ["check_strip_scripts", "check_api_schema_agreement", "check_workflows"]
+    "name", ["check_strip_scripts", "check_api_schema_agreement", "check_workflows",
+             "check_backfill_gate"]
 )
 def test_checkers_do_not_read_sys_argv_at_import(name):
     """A checker must find the repo from its own location, not from argv.
