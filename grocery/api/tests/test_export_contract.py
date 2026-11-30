@@ -113,15 +113,18 @@ def _check_csv_route(path, fetch):
     # the table holds at least one full page — which the CSV's own X-Total, read after the
     # fact, tells us — a full page of exactly `limit` rows is the only correct answer. A
     # table with fewer rows bounds the page itself, and a batch landing between the reads can
-    # lengthen it, so that case asserts the page size only: `X-Rows-Exported` above is the
-    # exact, race-free count of what the serialiser actually saw.
+    # lengthen it — but it can never SHORTEN it, because nothing in this suite deletes rows
+    # and these totals are non-decreasing (see `_assert_csv_total_bracketed`). So the JSON
+    # page we already hold is a valid lower bound even in the short-table branch; relaxing it
+    # to zero would turn row parity into a no-op for every route with fewer than `limit` rows.
     if csv_total >= page["limit"]:
         assert len(rows) - 1 == page["limit"], \
             f"{path}: CSV has {len(rows) - 1} data rows, expected a full page " \
             f"of {page['limit']} (X-Total={csv_total})"
     else:
-        assert 0 <= len(rows) - 1 <= page["limit"], \
-            f"{path}: CSV has {len(rows) - 1} data rows for a {page['limit']}-row page"
+        assert len(body) <= len(rows) - 1 <= page["limit"], \
+            f"{path}: CSV has {len(rows) - 1} data rows for a {page['limit']}-row page, " \
+            f"but the JSON page carried {len(body)}"
 
     # `X-Rows-Exported` is the middleware's own count of the page it just serialised, so it
     # is race-proof: it must agree with the body it describes, whatever the table does.
@@ -276,6 +279,25 @@ def test_a_short_table_is_not_a_false_red():
     ])
 
     _check_csv_route("/grocery/online/orders", fetch)
+
+
+def test_a_short_page_from_a_short_table_still_fails():
+    """Teeth: a short table does not license a CSV page shorter than the JSON page.
+
+    `csv_total < page["limit"]` is the branch where the table bounds the page itself, so
+    the page size is not pinned to `limit` — but the read is still of a table that only
+    grows, so it can never hold FEWER rows than the JSON page the CSV wraps. The pre-fix
+    else-branch (`0 <= rows <= limit`) passed this silently; the JSON page is the lower
+    bound.
+    """
+    fetch = _ScriptedFetch([
+        _json_response(_json_page(3, ["a", "b", "c"])),
+        _csv_response(3, ["a"]),
+        _json_response(_json_page(3, ["a", "b", "c"])),
+    ])
+
+    with pytest.raises(AssertionError, match="the JSON page carried 3"):
+        _check_csv_route("/grocery/online/orders", fetch)
 
 
 @pytest.mark.usefixtures("ensure_api_reachable", "quiesced_generator")
