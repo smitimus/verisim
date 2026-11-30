@@ -208,20 +208,39 @@ jobs:
       # look like pagination loss. The address is the smoke step's
       # VERISIM_GAS_API_BASE_URL, which is the only thing that knows where the
       # container is reachable (t_19eb986e).
+      #
+      # Being out of backfill is NOT enough (t_4bb9593e, and t_9c2a6190 for this
+      # job). `control.generator_state.mode` is seeded `stopped`
+      # (gas-station/generator/schema.sql), so a container whose backfill thread
+      # has not started yet reports mode=stopped with an empty database about 6 s
+      # after `docker run` — the old `mode=realtime || mode=stopped` condition
+      # released the suite against it. The decision now lives in the shared
+      # `.github/scripts/backfill-gate.sh`: mode out of backfill AND a non-zero
+      # row count.
+      #
+      # The row count comes from `/gas-station/fuel/transactions`, the one
+      # paginated fact route this image serves — the same canary the contract
+      # suite's own settle fixture watches (gas-station/api/tests/conftest.py
+      # SETTLE_CANARY). Its `start_dt`/`end_dt` are `Query(...)`, so a bare
+      # request is a 422 with no `total` at all; the window below is the suite's
+      # own SETTLE_WINDOW, wide enough to hold everything a 30-day backfill
+      # writes. Dropping it would make the gate wait until the job timeout.
       - name: Wait for the initial 30-day backfill to finish
         run: |
           API="${VERISIM_GAS_API_BASE_URL:?the smoke test step must resolve this}"
+          GATE=.github/scripts/backfill-gate.sh
           for i in $(seq 1 180); do
             MODE=$(curl -s "${API}/gas-station/status" \
               | sed -n 's/.*"mode":"\([a-z]*\)".*/\1/p' | head -1)
-            echo "[$i] ${API} mode=${MODE:-unknown}"
-            if [ "$MODE" = "realtime" ] || [ "$MODE" = "stopped" ]; then
-              echo "Generator is out of backfill (mode=$MODE) — contract tests can run."
+            TOTAL=$(curl -s "${API}/gas-station/fuel/transactions?start_dt=2000-01-01T00:00:00&end_dt=2100-01-01T00:00:00&limit=1" \
+              | sed -n 's/.*"total":\([0-9]*\).*/\1/p' | head -1)
+            echo "[$i] ${API} mode=${MODE:-unknown} fuel.transactions=${TOTAL:-unknown}"
+            if bash "$GATE" "$MODE" "$TOTAL"; then
               exit 0
             fi
             sleep 5
           done
-          echo "::error title=Backfill never finished::The generator was still in backfill mode after 15 minutes, so the contract tests could not run against a settled dataset."
+          echo "::error title=Backfill never finished::The generator did not report mode=realtime (or a stopped generator with data) and a non-zero fuel.transactions within 15 minutes, so the contract tests could not run against a settled dataset. The last poll above says which condition failed; the generator's own log is in \`docker logs verisim-gas-test\`."
           exit 1
 
       - name: API contract tests (blocking)

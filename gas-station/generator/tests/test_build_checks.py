@@ -939,11 +939,57 @@ fi
 exit 1
 """
 
+# The three workflows whose integration job carries the wait step (t_9c2a6190).
+_GATE_WORKFLOWS = (
+    "verisim-grocery.yml",
+    "verisim-gas-station.yml",
+    "verisim-support.yml",
+)
+_GATE_CALL = 'if bash "$GATE" "$MODE" "$TOTAL"; then'
+_MODE_ONLY_CONDITION = 'if [ "$MODE" = "realtime" ] || [ "$MODE" = "stopped" ]; then'
 
-def test_backfill_gate_requires_evidence_the_generator_ran():
-    """The shipped gate passes its truth table and the workflow delegates to it."""
+
+def _gate_tree(tmp_path, mutate=None):
+    """A checkout copy holding the real gate script and ALL three workflows.
+
+    The checker audits every industry's step; a mutated copy with only one
+    workflow in it would report the other two missing, which is a failure for
+    the wrong reason.
+    """
+    gate_dir = tmp_path / ".github" / "scripts"
+    gate_dir.mkdir(parents=True)
+    shutil.copy2(REPO / ".github" / "scripts" / "backfill-gate.sh", gate_dir)
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    for name in _GATE_WORKFLOWS:
+        text = (REPO / ".github" / "workflows" / name).read_text()
+        if mutate is not None:
+            text = mutate(name, text)
+        (wf_dir / name).write_text(text)
+    return tmp_path
+
+
+def _mutating(target, replace):
+    """A `_gate_tree` mutator that rewrites only `target` and proves it changed."""
+    def mutate(name, text):
+        if name != target:
+            return text
+        new = replace(text)
+        assert new != text, f"the {name} step body this test mutates has changed shape"
+        return new
+    return mutate
+
+
+def test_backfill_gate_requires_evidence_the_generator_ran(capsys):
+    """The shipped gate passes its truth table and EVERY workflow delegates to it."""
     check = _load("check_backfill_gate")
     assert check.main() == 0, "check_backfill_gate failed on a clean checkout"
+    out = capsys.readouterr().out
+    for name in _GATE_WORKFLOWS:
+        assert f".github/workflows/{name}" in out, (
+            f"the checker did not audit {name} — a mode-only regression in that "
+            f"step would be invisible (t_9c2a6190)"
+        )
 
 
 def test_backfill_gate_does_not_release_a_stopped_container_with_no_rows():
@@ -977,44 +1023,101 @@ def test_backfill_gate_checker_catches_the_mode_only_script(tmp_path, capsys):
 
     A gate nobody has watched fail is a gate that does not work, and this one is
     a shell conditional — the defect is invisible to anyone reading the workflow
-    casually. The mutated copy holds the REAL workflow (so only the script is
+    casually. The mutated copy holds the REAL workflows (so only the script is
     under test) beside the historical release condition.
     """
     check = _load("check_backfill_gate")
-    gate_dir = tmp_path / ".github" / "scripts"
-    gate_dir.mkdir(parents=True)
-    wf_dir = tmp_path / ".github" / "workflows"
-    wf_dir.mkdir(parents=True)
-    shutil.copy2(REPO / ".github" / "workflows" / "verisim-grocery.yml", wf_dir)
-    (gate_dir / "backfill-gate.sh").write_text(_PRE_FIX_GATE)
+    tree = _gate_tree(tmp_path)
+    (tree / ".github" / "scripts" / "backfill-gate.sh").write_text(_PRE_FIX_GATE)
 
-    assert check.main(tmp_path) == 1, "the mode-only gate must fail"
+    assert check.main(tree) == 1, "the mode-only gate must fail"
     out = capsys.readouterr().out
     assert "'stopped'" in out and "'0'" in out, out
     assert "t_4bb9593e" in out, out
 
 
-def test_backfill_gate_checker_catches_a_mode_only_workflow_step(tmp_path, capsys):
-    """RED: reinline the old condition in the wait step and the checker must fail."""
+@pytest.mark.parametrize("workflow", _GATE_WORKFLOWS)
+def test_backfill_gate_checker_catches_a_mode_only_workflow_step(
+    tmp_path, capsys, workflow
+):
+    """RED: reinline the old condition in ANY industry's wait step.
+
+    t_9c2a6190 is exactly this: grocery was fixed and the two siblings kept the
+    mode-only condition verbatim. The checker has to see each of them.
+    """
     check = _load("check_backfill_gate")
-    gate_dir = tmp_path / ".github" / "scripts"
-    gate_dir.mkdir(parents=True)
-    shutil.copy2(REPO / ".github" / "scripts" / "backfill-gate.sh", gate_dir)
-    wf_dir = tmp_path / ".github" / "workflows"
-    wf_dir.mkdir(parents=True)
+    tree = _gate_tree(tmp_path, _mutating(
+        workflow, lambda text: text.replace(_GATE_CALL, _MODE_ONLY_CONDITION, 1)))
 
-    real = (REPO / ".github" / "workflows" / "verisim-grocery.yml").read_text()
-    regressed = real.replace(
-        'if bash "$GATE" "$MODE" "$TOTAL"; then',
-        'if [ "$MODE" = "realtime" ] || [ "$MODE" = "stopped" ]; then',
-    )
-    assert regressed != real, "the step body this test mutates has changed shape"
-    (wf_dir / "verisim-grocery.yml").write_text(regressed)
-
-    assert check.main(tmp_path) == 1, "an inline mode-only release must fail"
+    assert check.main(tree) == 1, f"an inline mode-only release in {workflow} must fail"
     out = capsys.readouterr().out
+    assert f".github/workflows/{workflow}: " in out, out
     assert "mode=stopped alone" in out, out
     assert 'BOTH the mode and the row' in out, out
+
+
+def test_backfill_gate_checker_catches_a_wrong_canary_route(tmp_path, capsys):
+    """RED: gas-station borrowing a route its image does not serve.
+
+    `/gas-station/pos/transactions` is the obvious copy-paste from grocery and it
+    is a 404 on this image, so the sed would yield nothing and the gate would wait
+    out the job. The checker pins the route per industry (t_9c2a6190).
+    """
+    check = _load("check_backfill_gate")
+    tree = _gate_tree(tmp_path, _mutating(
+        "verisim-gas-station.yml",
+        lambda text: text.replace("/gas-station/fuel/transactions",
+                                  "/gas-station/pos/transactions"),
+    ))
+
+    assert check.main(tree) == 1, "a canary route the image does not serve must fail"
+    out = capsys.readouterr().out
+    assert "does not read this industry's canary route" in out, out
+    assert "/gas-station/fuel/transactions" in out, out
+
+
+def test_backfill_gate_checker_catches_a_canary_missing_its_required_window(
+    tmp_path, capsys
+):
+    """RED: gas-station's fuel route without start_dt/end_dt.
+
+    Both are `Query(...)`, so a bare request answers 422 with no `total` — the
+    gate would read "no data" until the job timeout, which is a deadlock, not a
+    slow start. The window is therefore part of the contract this checker pins.
+    """
+    check = _load("check_backfill_gate")
+    tree = _gate_tree(tmp_path, _mutating(
+        "verisim-gas-station.yml",
+        lambda text: text.replace(
+            "/gas-station/fuel/transactions?start_dt=2000-01-01T00:00:00"
+            "&end_dt=2100-01-01T00:00:00&limit=1",
+            "/gas-station/fuel/transactions?limit=1",
+        ),
+    ))
+
+    assert check.main(tree) == 1, "a canary missing its required window must fail"
+    out = capsys.readouterr().out
+    assert "start_dt" in out and "422" in out, out
+
+
+def test_backfill_gate_checker_catches_a_row_count_that_is_not_read(tmp_path, capsys):
+    """RED: a TOTAL that no longer comes from the canary is a stale number.
+
+    The gate cannot tell a hard-coded (or leftover) count from a real one, so the
+    checker has to insist the count is fetched on every poll.
+    """
+    check = _load("check_backfill_gate")
+    tree = _gate_tree(tmp_path, _mutating(
+        "verisim-support.yml",
+        lambda text: text.replace(
+            'TOTAL=$(curl -s "${API}/support/tickets?limit=1"',
+            'TOTAL=0; _IGNORED=$(curl -s "${API}/support/tickets?limit=1"',
+        ),
+    ))
+
+    assert check.main(tree) == 1, "a row count not read from the canary must fail"
+    out = capsys.readouterr().out
+    assert "does not take the row count from a curl of it" in out, out
 
 
 @pytest.mark.parametrize(
