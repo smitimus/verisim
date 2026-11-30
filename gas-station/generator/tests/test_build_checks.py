@@ -1082,3 +1082,107 @@ def test_build_push_usage_check_catches_a_dropped_industry():
 
     assert _undocumented_industries(pre_fix) == ["support"], (
         "the comparison must catch the exact header this card fixed")
+
+
+# ── the push prompt must read EOF as a decline (t_43ecdd41) ────────────────
+#
+# The script ends with `read -r -p "Push to Docker Hub? [y/N]" confirm`. `read`
+# returns 1 at end-of-input, and under `set -e` that killed the script with
+# status 1 *after* `docker build` and `docker tag` had succeeded and without the
+# "Skipped push" line — so a caller with a non-tty stdin saw a green build as a
+# failed run. EOF is a decline; only y/Y pushes.
+
+FIXED_READ = 'read -r -p "Push to Docker Hub? [y/N] " confirm || confirm=n'
+PRE_FIX_READ = 'read -r -p "Push to Docker Hub? [y/N] " confirm'
+
+
+def _stub_docker(tmp_path):
+    """PATH prefix with docker + sleep stubs: no image builds, no poll waits.
+
+    `docker run -d` must answer a container id and the health probe (`... curl`)
+    must answer 200, or the script exits at the smoke test before the prompt.
+    The log records every call, so a test can tell a push from a skip.
+    """
+    bindir = tmp_path / "stub-bin"
+    bindir.mkdir()
+    log = tmp_path / "docker.log"
+    docker = bindir / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        f'printf \'%s\\n\' "$*" >> "{log}"\n'
+        'case "$*" in\n'
+        "  *curl*) printf '200' ;;\n"
+        "  *'run -d'*) printf 'fake_container_id\\n' ;;\n"
+        "esac\n"
+        "exit 0\n")
+    docker.chmod(0o755)
+    sleep = bindir / "sleep"
+    sleep.write_text("#!/bin/sh\nexit 0\n")
+    sleep.chmod(0o755)
+    return bindir, log
+
+
+def _run_build_push(script, bindir, stdin_text=None):
+    """Run the script against the stubs; stdin_text=None means /dev/null (EOF)."""
+    argv = ["bash", str(script), "support", "1.3.4"]
+    env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
+    if stdin_text is None:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, env=env)
+    return subprocess.run(argv, input=stdin_text,
+                          capture_output=True, text=True, env=env)
+
+
+def test_build_push_eof_at_the_push_prompt_declines_and_exits_zero(tmp_path):
+    """RED on the pre-fix script: rc=1, no "Skipped push", after a green build."""
+    bindir, log = _stub_docker(tmp_path)
+    result = _run_build_push(BUILD_PUSH, bindir)  # stdin=DEVNULL → read hits EOF
+
+    assert result.returncode == 0, (
+        "an empty stdin must mean 'skip', not a failed run:\n"
+        + result.stdout + result.stderr)
+    assert ("Skipped push. Image available locally as "
+            "smiti/verisim-support:1.3.4") in result.stdout, result.stdout
+    assert "-f support/standalone/Dockerfile" in log.read_text()
+    assert "-t smiti/verisim-support:1.3.4" in log.read_text()
+    assert "tag smiti/verisim-support:1.3.4 smiti/verisim-support:latest" in log.read_text()
+    assert "push " not in log.read_text(), "EOF must never push"
+
+
+@pytest.mark.parametrize("answer", ["y\n", "Y\n"])
+def test_build_push_pushes_only_on_y(tmp_path, answer):
+    bindir, log = _stub_docker(tmp_path)
+    result = _run_build_push(BUILD_PUSH, bindir, answer)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = log.read_text()
+    assert "push smiti/verisim-support:1.3.4" in calls, calls
+    assert "push smiti/verisim-support:latest" in calls, calls
+    assert "Pushed smiti/verisim-support:1.3.4 and smiti/verisim-support:latest" in result.stdout
+
+
+@pytest.mark.parametrize("answer", ["\n", "n\n", "N\n", "no\n", "yes\n"])
+def test_build_push_skips_on_anything_other_than_y(tmp_path, answer):
+    """Only y/Y pushes. (`read` strips leading whitespace, so " y" is a y.)"""
+    bindir, log = _stub_docker(tmp_path)
+    result = _run_build_push(BUILD_PUSH, bindir, answer)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Skipped push. Image available locally as smiti/verisim-support:1.3.4" in result.stdout
+    assert "push " not in log.read_text(), f"{answer!r} must not push"
+
+
+def test_build_push_teeth_the_unhandled_read_still_fails(tmp_path):
+    """The fix is the `|| confirm=n`: the same script without it exits 1 at EOF."""
+    bindir, _ = _stub_docker(tmp_path)
+    text = BUILD_PUSH.read_text()
+    assert FIXED_READ in text, "the EOF-handling read is gone — update this test"
+
+    pre_fix = tmp_path / "build-and-push-prefix.sh"
+    pre_fix.write_text(text.replace(FIXED_READ, PRE_FIX_READ))
+    result = _run_build_push(pre_fix, bindir)
+
+    assert result.returncode == 1, (
+        "the pre-fix `read` must still fail at EOF, or this test proves nothing:\n"
+        + result.stdout + result.stderr)
+    assert "Skipped push" not in result.stdout

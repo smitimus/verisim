@@ -106,7 +106,12 @@ docker tag "${IMAGE}:${VERSION}" "${IMAGE}:latest"
 echo "Tagged ${IMAGE}:${VERSION} → ${IMAGE}:latest"
 
 echo ""
-read -r -p "Push to Docker Hub? [y/N] " confirm
+# EOF means DECLINE, not failure. `read` returns 1 at end-of-input, and under
+# `set -e` that ended the script with status 1 *after* a successful build and
+# tag — a green build that any caller piping stdin read as a failed run, with
+# no "Skipped push" line (t_43ecdd41). Handling the failure keeps y/Y as the
+# only thing that pushes and everything else (including no input) a skip.
+read -r -p "Push to Docker Hub? [y/N] " confirm || confirm=n
 if [[ "$confirm" =~ ^[Yy]$ ]]; then
   docker push "${IMAGE}:${VERSION}"
   docker push "${IMAGE}:latest"
