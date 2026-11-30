@@ -34,7 +34,7 @@ case "$raw" in
   *)
     # Fail the SETUP, not the next step. ::error:: makes this the annotation on
     # the run in the Gitea/Actions UI, so the red is attributed correctly.
-    echo "::error title=Python 3.11 unavailable::actions/setup-python did not provide CPython 3.11 — 'python --version' is '${raw:-nothing}'. The 3.11 interpreter was neither in the runner's tool cache nor downloadable from github.com/actions/python-versions (transient network or a manifest miss). This is a RUNNER/SETUP failure, not a test failure; without this gate the next step's pip reported it as PEP 668 'externally-managed-environment' (t_e5f25a7c). Fix: pre-seed /opt/hostedtoolcache/Python/3.11.* on bench/108 — see .github/CI-RUNNER.md."
+    echo "::error title=Python 3.11 unavailable::actions/setup-python did not provide CPython 3.11 — 'python --version' is '${raw:-nothing}'. The 3.11 interpreter was neither in the runner's tool cache nor downloadable from github.com/actions/python-versions (transient network or a manifest miss). This is a RUNNER/SETUP failure, not a test failure; without this gate the next step's pip reported it as PEP 668 'externally-managed-environment' (t_e5f25a7c). Re-run the job: a transient fetch from github.com is the usual cause. If it recurs, see .github/CI-RUNNER.md §3 — pre-seeding the interpreter is NOT supported by this runner build (measured), so the gate is the remedy, not a cache."
     exit 1
     ;;
 esac
