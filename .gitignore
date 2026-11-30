@@ -11,3 +11,7 @@ __pycache__/
 *.pyo
 .DS_Store
 .coverage
+
+# Deployment-local slot registry for scripts/deploy-slot-snapshot.sh: it maps a
+# slot to a host directory, so it must never be published.
+slots.conf
