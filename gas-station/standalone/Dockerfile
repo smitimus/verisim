@@ -18,7 +18,7 @@
 #     -p 8011:8000 -p 8502:8501 -p 5500:5432 \
 #     -v verisim_gas_data:/var/lib/postgresql/data \
 #     [-e POSTGRES_USER=verisim] \
-#     [-e POSTGRES_PASSWORD=*** \
+#     [-e POSTGRES_PASSWORD=verisim] \
 #     [-e POSTGRES_DB=gas_station] \
 #     smiti/verisim-gas-station:latest
 # =============================================================================
