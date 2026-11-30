@@ -2,16 +2,16 @@
 # Verisim Customer Support — Standalone Image
 # =============================================================================
 # All-in-one container: PostgreSQL 18 + FastAPI + Streamlit + Generator.
-# Managed by supervisord. Build context: /opt/verisim/
+# Managed by supervisord. Build context: the repo root.
 #
-# Build (from /opt/verisim/):
+# Build (from the repo root):
 #   docker build --platform linux/amd64 \
 #     -t smiti/verisim-support:latest \
 #     -f support/standalone/Dockerfile \
 #     .
 #
-# Or use the helper script:
-#   bash /opt/verisim/build-and-push.sh support
+# Or use the publish helper from the repo root (builds, then pushes):
+#   bash build-and-push.sh support [<version>]
 #
 # Run:
 #   docker run -d \
