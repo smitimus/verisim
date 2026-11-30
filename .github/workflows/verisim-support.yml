@@ -49,6 +49,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          check-latest: false
+
+      # Fail on a missing/silent 3.11 HERE, naming the interpreter, and build the
+      # job's virtualenv. Without this gate a failed setup-python download left the
+      # image's system 3.12 as `python`, and the next step's pip reported it as
+      # PEP 668 "externally-managed-environment" in a job that never ran a test
+      # (t_e5f25a7c). The venv keeps the system interpreter untouched.
+      - name: Set up Python 3.11 (fail here, not in pip)
+        run: bash .github/scripts/setup-python311.sh
 
       # fastapi/uvicorn/pydantic are here for the same reason as in the
       # gas-station workflow: tools/check_strip_scripts (exercised by the
@@ -56,12 +65,12 @@ jobs:
       # loadable, and reports the route set as unverified when those are missing.
       - name: Install test deps
         run: |
-          pip install pytest pytest-cov httpx \
+          .venv/bin/python -m pip install pytest pytest-cov httpx \
             "psycopg2-binary==2.9.10" "faker==24.0.0" "pyyaml==6.0.1" \
             "fastapi==0.115.6" "uvicorn[standard]==0.34.0" "pydantic==2.10.4"
 
       - name: Run support generator tests (blocking)
-        run: python -m pytest support/generator/tests/ -v
+        run: .venv/bin/python -m pytest support/generator/tests/ -v
 
       # The workflow is only syntax-checked when the runner executes it, so a
       # misnamed job or a value-gated credential guard shows up as a red run
@@ -69,7 +78,7 @@ jobs:
       # every industry shipping a standalone Dockerfile has a workflow that builds
       # it — the gap this file closes — so this step is the file's own gate.
       - name: Workflow self-check (blocking)
-        run: python tools/check_workflows.py
+        run: .venv/bin/python tools/check_workflows.py
 
   integration:
     name: Build standalone image + smoke + API contract tests
@@ -87,9 +96,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          check-latest: false
+
+      # Same gate as the test job: fail here if 3.11 did not materialise, and put
+      # every pip/pytest call inside .venv so PEP 668 is never the first error
+      # (t_e5f25a7c).
+      - name: Set up Python 3.11 (fail here, not in pip)
+        run: bash .github/scripts/setup-python311.sh
 
       - name: Install test deps
-        run: pip install pytest httpx
+        run: .venv/bin/python -m pip install pytest httpx
 
       # DISK FIRST, BUILD SECOND (t_66c9f612). Three image jobs now run in one
       # push window; the reclaim removes only what the next build rebuilds —
@@ -217,7 +233,7 @@ jobs:
           exit 1
 
       - name: API contract tests (blocking)
-        run: python -m pytest support/api/tests/ -v
+        run: .venv/bin/python -m pytest support/api/tests/ -v
 
       - name: Tear down test container
         if: always()

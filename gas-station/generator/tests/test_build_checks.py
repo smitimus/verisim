@@ -323,6 +323,121 @@ def test_workflows_gate_publish_on_both_test_jobs():
     assert check.main() == 0
 
 
+# ── the CI Python toolchain gate (t_e5f25a7c) ───────────────────────────────
+# A setup-python@v5 3.11 download that silently failed left the runner image's
+# system Python 3.12 as `python`, and the next step's `pip install` died with
+# `error: externally-managed-environment` in a job that never collected a test.
+# The checker now refuses that shape; these cases prove it has teeth.
+
+def _grocery_workflow(tree: pathlib.Path) -> pathlib.Path:
+    return tree / ".github" / "workflows" / "verisim-grocery.yml"
+
+
+@pytest.mark.parametrize("before, after, why", [
+    ("run: bash .github/scripts/setup-python311.sh",
+     "run: 'true'",
+     "the 3.11 assertion/venv gate was removed"),
+    ("run: .venv/bin/python -m pip install pytest httpx",
+     "run: pip install pytest httpx",
+     "a bare `pip install` runs on the PEP 668 system interpreter"),
+    ("run: .venv/bin/python -m pytest grocery/api/tests/ -v",
+     "run: python -m pytest grocery/api/tests/ -v",
+     "pytest runs on the system interpreter, not the venv"),
+    ("run: .venv/bin/python -m pip install pytest httpx",
+     "run: .venv/bin/python -m pip install --break-system-packages pytest httpx",
+     "the system Python is widened with --break-system-packages"),
+])
+def test_python_toolchain_gate_has_teeth(tmp_path, capsys, before, after, why):
+    """RED: each re-introduction of the PEP 668 defect must fail the checker."""
+    check = _load("check_workflows")
+    tree = _mini_tree(tmp_path, "repo_python_gate")
+    assert check.main(tree) == 0, "the unmutated copy must pass"
+    wf = _grocery_workflow(tree)
+    text = wf.read_text()
+    assert before in text, f"plant target not found ({why}): {before!r}"
+    wf.write_text(text.replace(before, after, 1))
+    assert check.main(tree) == 1, f"the gate must fail when {why}"
+    capsys.readouterr()
+
+
+def test_python_version_pin_is_required(tmp_path, capsys):
+    """RED: a job that stops pinning 3.11 must fail the check."""
+    check = _load("check_workflows")
+    tree = _mini_tree(tmp_path, "repo_python_pin")
+    assert check.main(tree) == 0
+    wf = _grocery_workflow(tree)
+    text = wf.read_text()
+    assert "python-version: '3.11'" in text
+    wf.write_text(text.replace("python-version: '3.11'", "python-version: '3.12'", 1))
+    assert check.main(tree) == 1
+    capsys.readouterr()
+
+
+def test_setup_python311_script_fails_loudly_on_the_wrong_interpreter(tmp_path):
+    """The shared gate must fail the SETUP step and NAME 3.11 when the interpreter
+    is the image's 3.12 — never let a later pip report PEP 668 instead.
+
+    This executes the real script against a `python` shim that answers like the
+    runner image's system 3.12, which is exactly the failure state run 711 hit.
+    """
+    script = REPO / ".github" / "scripts" / "setup-python311.sh"
+    shim_dir = tmp_path / "bin"
+    shim_dir.mkdir()
+    shim = shim_dir / "python"
+    shim.write_text("#!/bin/sh\necho 'Python 3.12.3'\n")
+    shim.chmod(0o755)
+    work = tmp_path / "job"
+    work.mkdir()
+    env = dict(os.environ, PATH=f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    result = subprocess.run(
+        ["bash", str(script), ".venv"],
+        cwd=work, env=env, capture_output=True, text=True,
+    )
+    out = result.stdout + result.stderr
+    assert result.returncode == 1, out
+    assert "::error" in out, f"the failure must be an ::error:: annotation: {out}"
+    assert "Python 3.11 unavailable" in out, out
+    assert "3.12.3" in out, f"the message must name the actual interpreter: {out}"
+    assert not (work / ".venv").exists(), "must not build a venv from the wrong interpreter"
+
+
+@pytest.mark.parametrize("before, after, why", [
+    ("GITHUB_PATH", "NOT_ON_PATH",
+     "the venv is built but never put on PATH, so a step that shells out to "
+     "bare python3 gets the system interpreter without PyYAML"),
+    ('echo "::error title=Python 3.11 unavailable', 'echo "',
+     "the gate stops emitting the ::error:: annotation that names 3.11"),
+])
+def test_python_gate_script_invariants_have_teeth(tmp_path, capsys, before, after, why):
+    """RED: each way of hollowing out the gate script must fail the checker.
+
+    The PATH half is not hypothetical: with the deps only inside `.venv`, the
+    suite's own `reconciliation-tests.sh` (which runs bare `python3`) lost PyYAML
+    and reported seven workflow claims as broken — gas-station job 1944.
+    """
+    check = _load("check_workflows")
+    tree = _mini_tree(tmp_path, "repo_gate_invariants")
+    assert check.main(tree) == 0, "the unmutated copy must pass"
+    script = tree / ".github" / "scripts" / "setup-python311.sh"
+    text = script.read_text()
+    assert before in text, f"plant target not found ({why}): {before!r}"
+    script.write_text(text.replace(before, after))
+    assert check.main(tree) == 1, f"the gate must fail when {why}"
+    capsys.readouterr()
+
+
+def test_missing_gate_script_fails_the_checker(tmp_path, capsys):
+    """RED: workflows invoking a gate script that is not in the checkout."""
+    check = _load("check_workflows")
+    tree = _mini_tree(tmp_path, "repo_gate_missing")
+    assert check.main(tree) == 0
+    (tree / ".github" / "scripts" / "setup-python311.sh").unlink()
+    assert check.main(tree) == 1
+    out = capsys.readouterr().out
+    assert "missing" in out
+
+
 # ── the dev generator probe (t_68838050) ────────────────────────────────────
 
 def test_dev_generator_services_are_probed():

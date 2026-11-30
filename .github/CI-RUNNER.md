@@ -165,3 +165,87 @@ without an `if:` naming `pull_request`, an integration step whose `run:` contain
 `http://localhost:`, and `outputs: type=docker,dest=…`. The negative cases live in
 `gas-station/generator/tests/test_build_checks.py`, so a checker that stops checking
 is itself a red test.
+
+
+## 3. The Python 3.11 toolchain: fail at setup, not in pip (t_e5f25a7c)
+
+The runner image (`docker.gitea.com/runner-images:ubuntu-latest`) ships **only the
+system Python 3.12**, and it is PEP 668 "externally managed". `actions/setup-python@v5`
+normally downloads CPython 3.11 from
+`github.com/actions/python-versions`; on this act runner a failed download did **not**
+error the step — it silently left the system 3.12 as `python`, and the next step's
+`pip install` was the first thing to notice:
+
+```
+::group::Run pip install pytest pytest-cov httpx …
+error: externally-managed-environment
+… See /usr/share/doc/python3.12/README.venv for more information.
+```
+
+That is run 711 / job 1914: red in **4 seconds with no test collected**, and an error
+that blamed `pip` for a *toolchain* problem. Re-running the push (attempts 2 and 3)
+went green, which is how the flake was worked around, not fixed.
+
+Two things now prevent that shape: the setup gate below, and `tools/check_workflows.py`,
+which fails the build if any of it is removed.
+
+* **Every Python job runs `bash .github/scripts/setup-python311.sh`.** It asserts
+  `python --version` is `Python 3.11.*`; if it is not, the step fails with
+  `::error title=Python 3.11 unavailable::…` naming the interpreter and calling it a
+  RUNNER/SETUP failure, then builds `.venv`. Every later `pip install` / `pytest` /
+  `python tools/…` call uses `.venv/bin/python`, so the system interpreter's PEP 668
+  lock can never be the first error and its packages are never touched. No
+  `--break-system-packages` anywhere (the checker refuses it by name).
+  The script also appends `.venv/bin` to `$GITHUB_PATH`, so **bare `python`/`python3`
+  in every later step resolve to the venv** — not just the call sites that spell out
+  `.venv/bin/python`. That matters for subprocesses: `reconciliation-tests.sh` and
+  `credential-gate-tests.sh` shell out to `python3` and import PyYAML, and with the
+  deps installed only inside the venv they died on `ModuleNotFoundError: yaml` and
+  reported seven workflow claims as broken (job 1944, the first cut of this fix).
+  `check_workflows.py` therefore also refuses a gate script without the
+  `$GITHUB_PATH` export, and one without an `::error::` annotation.
+* **Pre-seeding the interpreter does NOT work on this runner build — measured, don't
+  retry.** The idea was to keep CPython 3.11 at `RUNNER_TOOL_CACHE` so `setup-python`
+  resolves it locally and the job never touches github.com. Two mechanisms look right
+  in the docs and neither produced a mount on the job container on gitea-runner
+  **v4.1.0**:
+
+  ```yaml
+  # 1. a bind mount from config.yaml
+  container:
+    options: "--volume /opt/gitea-runner/hostedtoolcache:/opt/hostedtoolcache"
+    valid_volumes:
+      - /opt/gitea-runner/hostedtoolcache
+  # 2. the first-class switch
+  runner:
+    tool_cache_mode: shared          # capacity is 1, so sharing is safe
+  ```
+
+  Evidence: `docker inspect` on the job container shows only the docker socket,
+  `/var/run/act` and `/workspace` — no `/opt/hostedtoolcache` — and the job still
+  logs `Download from https://github.com/actions/python-versions/…` (jobs 1953 with
+  `valid_volumes: []`, 1962 with both keys, 1980 with `tool_cache_mode: shared`).
+  Both keys **parse** (`gitea-runner config get container.options` echoes the value),
+  so there is no error to read: the mount is simply dropped, silently, in both
+  modes. The seeded tree is left on the host at
+  `/opt/gitea-runner/hostedtoolcache/Python/3.11.18/{x64,x64.complete}` — if a future
+  runner build does mount `RUNNER_TOOL_CACHE`, pointing it there is all that is
+  needed and nothing in the workflows changes.
+
+  What that means in practice: **the gate is the fix, not the cache.** Every job still
+  downloads 3.11 from github.com once (that is what `check-latest: false` keeps it to
+  — no tag-list lookup and no re-download when the version is already in the job's
+  cache); when the download is unavailable, the setup step fails by name instead of
+  letting `pip` blame PEP 668.
+
+Restarting `gitea-runner` is only needed for a **config** change. Check
+`docker ps` for a running `GITEA-ACTIONS-…` job before restarting: `capacity: 1`, so a
+restart kills whatever is in flight.
+
+
+`gas-station/generator/tests/test_build_checks.py` pins both halves: it plants a bare
+`pip install`, a bare `python -m pytest`, a `--break-system-packages`, a dropped gate
+step and a non-`3.11` pin and requires the checker to fail on each; and it runs the
+gate script against a `python` shim that answers `Python 3.12.3` and requires the
+`::error::` that names 3.11.
+

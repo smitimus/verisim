@@ -47,10 +47,19 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          check-latest: false
+
+      # Fail on a missing/silent 3.11 HERE, naming the interpreter, and build the
+      # job's virtualenv. Without this gate a failed setup-python download left the
+      # image's system 3.12 as `python`, and the next step's pip reported it as
+      # PEP 668 "externally-managed-environment" in a job that never ran a test
+      # (t_e5f25a7c). The venv keeps the system interpreter untouched.
+      - name: Set up Python 3.11 (fail here, not in pip)
+        run: bash .github/scripts/setup-python311.sh
 
       - name: Install test deps
         run: |
-          pip install pytest pytest-cov httpx \
+          .venv/bin/python -m pip install pytest pytest-cov httpx \
             "psycopg2-binary==2.9.10" "faker==24.0.0" "pyyaml==6.0.1"
 
       # Hard-fail: any generator test failure or coverage regression blocks the build.
@@ -58,10 +67,10 @@ jobs:
       # Grocery suite carries the coverage gate; gas-station + support suites
       # run blocking without their own coverage floor.
       - name: Run grocery generator tests (blocking, with coverage floor)
-        run: python -m pytest grocery/generator/tests/ -v --cov=grocery/generator --cov-report=term
+        run: .venv/bin/python -m pytest grocery/generator/tests/ -v --cov=grocery/generator --cov-report=term
 
       - name: Run gas-station + support generator tests (blocking)
-        run: python -m pytest gas-station/generator/tests/ support/generator/tests/ -v
+        run: .venv/bin/python -m pytest gas-station/generator/tests/ support/generator/tests/ -v
 
       # Static, no Docker needed. Every standalone image must ship its
       # generator-aware HEALTHCHECK, and no compose stack that runs one may
@@ -70,7 +79,7 @@ jobs:
       # (t_709508da). One job is enough — the files are static, so this guards
       # grocery, gas-station and support alike.
       - name: Compose health-probe check (blocking)
-        run: python tools/check_compose_health_probe.py
+        run: .venv/bin/python tools/check_compose_health_probe.py
 
   integration:
     name: Build standalone image + smoke + API contract tests
@@ -100,9 +109,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          check-latest: false
+
+      # Same gate as the test job: fail here if 3.11 did not materialise, and put
+      # every pip/pytest call inside .venv so PEP 668 is never the first error
+      # (t_e5f25a7c).
+      - name: Set up Python 3.11 (fail here, not in pip)
+        run: bash .github/scripts/setup-python311.sh
 
       - name: Install test deps
-        run: pip install pytest httpx
+        run: .venv/bin/python -m pip install pytest httpx
 
       # DISK FIRST, BUILD SECOND (t_66c9f612). This job shares ONE 40 G volume with
       # the monitoring pane and with the gas-station workflow's image job, and it is
@@ -264,7 +280,7 @@ jobs:
       # The suite reads VERISIM_API_BASE_URL (grocery/api/tests/conftest.py, which
       # defaults to http://localhost:8010 for local runs), set by the smoke step.
       - name: API contract tests (blocking)
-        run: python -m pytest grocery/api/tests/ -v
+        run: .venv/bin/python -m pytest grocery/api/tests/ -v
 
       - name: Tear down test container
         if: always()

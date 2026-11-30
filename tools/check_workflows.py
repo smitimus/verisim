@@ -246,6 +246,98 @@ def main(root: pathlib.Path | None = None) -> int:
                           f"does not exist in the checkout")
                     rc = 1
 
+    # ── the Python toolchain is a venv built from an asserted 3.11 (t_e5f25a7c) ─
+    # The runner image ships ONLY the system Python 3.12, which is PEP 668
+    # "externally managed". A setup-python@v5 3.11 download that silently failed
+    # left 3.12 as `python`, and the NEXT step's `pip install` died with
+    # `error: externally-managed-environment` in a job that never collected a test
+    # (run 711 / job 1914). Two invariants now hold in every job that runs Python:
+    # the interpreter is asserted to be 3.11 by the shared gate script (which fails
+    # the SETUP step, named, if the download is unavailable), and every pip/pytest
+    # call runs inside `.venv` so the system interpreter's lock can never be the
+    # first error and its packages are never touched.
+    SETUP_GATE = ".github/scripts/setup-python311.sh"
+    gate_script = checkout / SETUP_GATE
+    gate_referenced = False
+    for path in files:
+        doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        for job_name, job in (doc.get("jobs") or {}).items():
+            steps = [s for s in (job.get("steps") or []) if isinstance(s, dict)]
+            bodies = [str(s.get("run") or "") for s in steps]
+            wants_python = any(
+                ("pip install" in b or "pytest" in b or "python tools/" in b)
+                for b in bodies
+            )
+            if not wants_python:
+                continue
+
+            if not any(SETUP_GATE in b for b in bodies):
+                print(f"{path.name}: FAIL — job {job_name!r} runs Python but never "
+                      f"invokes {SETUP_GATE}; a silent setup-python 3.11 miss then "
+                      f"surfaces as a pip PEP 668 error in a job that never runs a "
+                      f"test (t_e5f25a7c)")
+                rc = 1
+            else:
+                gate_referenced = True
+
+            pins = [
+                str((s.get("with") or {}).get("python-version") or "").strip().strip("'\"")
+                for s in steps
+                if "setup-python" in str(s.get("uses") or "")
+            ]
+            if "3.11" not in pins:
+                print(f"{path.name}: FAIL — job {job_name!r} does not pin "
+                      f"python-version '3.11' on actions/setup-python (got {pins})")
+                rc = 1
+
+            for body in bodies:
+                for line in body.splitlines():
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    if "--break-system-packages" in stripped:
+                        print(f"{path.name}: FAIL — job {job_name!r} widens the "
+                              f"system Python with --break-system-packages; install "
+                              f"into .venv instead (t_e5f25a7c)")
+                        rc = 1
+                        continue
+                    if "pip install" in stripped and ".venv/bin/python -m pip" not in stripped:
+                        print(f"{path.name}: FAIL — job {job_name!r} runs a bare "
+                              f"`pip install` outside .venv: {stripped!r} (t_e5f25a7c)")
+                        rc = 1
+                    if ("-m pytest" in stripped or "python tools/" in stripped) \
+                            and ".venv/bin/python" not in stripped:
+                        print(f"{path.name}: FAIL — job {job_name!r} runs the system "
+                              f"interpreter instead of .venv/bin/python: {stripped!r} "
+                              f"(t_e5f25a7c)")
+                        rc = 1
+
+    if gate_referenced and not gate_script.exists():
+        print(f"{SETUP_GATE}: FAIL — the workflows invoke the shared Python 3.11 "
+              f"assertion/venv gate, but the script is missing (t_e5f25a7c)")
+        rc = 1
+    elif gate_script.exists():
+        body = gate_script.read_text(encoding="utf-8")
+        # The venv must go on PATH, not only into `.venv/bin/python …` call sites.
+        # The suite shells out to `python3` (reconciliation-tests.sh parses the
+        # workflow with PyYAML, credential-gate-tests.sh does the same), and a
+        # subprocess inherits PATH, not the step's command line — so with the deps
+        # installed only inside the venv those harnesses fail with a bare
+        # `ModuleNotFoundError: yaml` that reads as a broken test (t_e5f25a7c,
+        # gas-station job 1944).
+        if "GITHUB_PATH" not in body:
+            print(f"{SETUP_GATE}: FAIL — the gate builds .venv but never puts it on "
+                  f"$GITHUB_PATH, so a step that shells out to bare `python3` gets "
+                  f"the system interpreter without the job's dependencies "
+                  f"(t_e5f25a7c)")
+            rc = 1
+        # The whole point of the gate: fail the SETUP step with a named ::error::.
+        if 'echo "::error' not in body:
+            print(f"{SETUP_GATE}: FAIL — the gate fails without an ::error:: "
+                  f"annotation, so a missing 3.11 is not attributed to the setup "
+                  f"step (t_e5f25a7c)")
+            rc = 1
+
     return rc
 
 

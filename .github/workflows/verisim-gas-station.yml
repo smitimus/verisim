@@ -41,6 +41,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          check-latest: false
+
+      # Fail on a missing/silent 3.11 HERE, naming the interpreter, and build the
+      # job's virtualenv. Without this gate a failed setup-python download left the
+      # image's system 3.12 as `python`, and the next step's pip reported it as
+      # PEP 668 "externally-managed-environment" in a job that never ran a test
+      # (t_e5f25a7c). The venv keeps the system interpreter untouched.
+      - name: Set up Python 3.11 (fail here, not in pip)
+        run: bash .github/scripts/setup-python311.sh
 
       # fastapi/uvicorn/pydantic are here for one reason: tools/check_strip_scripts
       # imports each stripped API to prove the output is loadable, and reports the
@@ -49,7 +58,7 @@ jobs:
       # the check at full strength instead of half-skipped.
       - name: Install test deps
         run: |
-          pip install pytest pytest-cov httpx \
+          .venv/bin/python -m pip install pytest pytest-cov httpx \
             "psycopg2-binary==2.9.10" "faker==24.0.0" "pyyaml==6.0.1" \
             "fastapi==0.115.6" "uvicorn[standard]==0.34.0" "pydantic==2.10.4"
 
@@ -57,7 +66,7 @@ jobs:
       # consistency checks (tools/check_*.py) as tests of its own — the strip
       # scripts and the config-fork gate that used to fail silently.
       - name: Run gas-station generator tests (blocking)
-        run: python -m pytest gas-station/generator/tests/ -v
+        run: .venv/bin/python -m pytest gas-station/generator/tests/ -v
 
   integration:
     name: Build standalone image + smoke + API contract tests
@@ -75,9 +84,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          check-latest: false
+
+      # Same gate as the test job: fail here if 3.11 did not materialise, and put
+      # every pip/pytest call inside .venv so PEP 668 is never the first error
+      # (t_e5f25a7c).
+      - name: Set up Python 3.11 (fail here, not in pip)
+        run: bash .github/scripts/setup-python311.sh
 
       - name: Install test deps
-        run: pip install pytest httpx
+        run: .venv/bin/python -m pip install pytest httpx
 
       # DISK FIRST, BUILD SECOND (t_66c9f612). This job shares ONE 40 G volume with
       # the monitoring pane and with the other workflow's image job, and on
@@ -209,7 +225,7 @@ jobs:
           exit 1
 
       - name: API contract tests (blocking)
-        run: python -m pytest gas-station/api/tests/ -v
+        run: .venv/bin/python -m pytest gas-station/api/tests/ -v
 
       - name: Tear down test container
         if: always()
