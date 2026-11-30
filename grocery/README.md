@@ -53,8 +53,9 @@ verisim/grocery/
 
 ## Development
 
+From the repo root:
+
 ```bash
-cd /opt/verisim
 ./switch.sh dev      # start self-contained dev stack (build from source)
 ./switch.sh test     # build standalone image, run as single container
 ./switch.sh release  # pull and run Docker Hub image
@@ -102,10 +103,9 @@ docker pull smiti/verisim-grocery
 
 This image includes PostgreSQL, the FastAPI, the Streamlit UI, and the generator — everything in one container.
 
-To build and push a new version:
+To build and push a new version, from the repo root:
 
 ```bash
-cd /opt/verisim
 bash build-and-push.sh grocery            # latest
 bash build-and-push.sh grocery 1.2.0      # versioned (also tags latest)
 ```
@@ -123,9 +123,9 @@ bash build-and-push.sh grocery 1.2.0      # versioned (also tags latest)
 
 ## Crash Simulation (testing backfill gap recovery)
 
-```bash
-cd /opt/verisim
+From the repo root:
 
+```bash
 # 1. Switch to test mode (builds verisim-grocery:local, starts as verisim-grocery-test)
 ./switch.sh test
 
@@ -133,7 +133,7 @@ cd /opt/verisim
 sleep 60 && docker kill verisim-grocery-test
 
 # 3. Restart — the backfill should detect incomplete days and fill them
-cd /opt/verisim && ./switch.sh test
+./switch.sh test
 
 # 4. Wait for recovery, then verify zero incomplete days
 sleep 120

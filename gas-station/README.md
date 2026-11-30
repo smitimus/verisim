@@ -28,7 +28,7 @@ own postgres + API + UI, exactly like the grocery industry.
 | API | 8011 | 8010 |
 | UI | 8502 | 8501 |
 
-## Modes (from /opt/verisim/)
+## Modes (from the repo root)
 
 ```bash
 ./switch.sh dev gas-station        # multi-container from source

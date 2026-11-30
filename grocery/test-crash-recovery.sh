@@ -4,31 +4,65 @@ set -euo pipefail
 # Crash/Recovery test runner for Verisim grocery (T11)
 # - Executes 3 crash/recovery cycles using the local stand-alone grocery image
 # - Follows protocol from test-cycles-final-report.md without modifying compose or entrypoints
+#
+# Usage:  bash grocery/test-crash-recovery.sh
+#         VERISIM_REPO_ROOT=/path/to/verisim bash grocery/test-crash-recovery.sh
+#
+# Paths are derived from this script's own location, never hardcoded: the script
+# lives in <repo root>/grocery/, so its parent directory IS the repo root. Point
+# VERISIM_REPO_ROOT at another checkout to run it from there; that directory must
+# contain switch.sh or the script stops with the usage error below (t_e1e05a8f).
+#
+# Optional overrides: VERISIM_CRASH_LOG / VERISIM_CRASH_CSV choose where the log
+# and the summary CSV are written (they default next to this script).
 
-REPO_DIR="/opt/verisim/grocery"
+usage() {
+  cat >&2 <<'USAGE'
+usage: bash grocery/test-crash-recovery.sh
+       VERISIM_REPO_ROOT=/path/to/verisim bash grocery/test-crash-recovery.sh
+
+Searches for the repo root in this order:
+  1. $VERISIM_REPO_ROOT, if set — it must contain switch.sh
+  2. the parent of the directory holding this script
+USAGE
+  exit 64
+}
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="${VERISIM_REPO_ROOT:-$(cd -- "$SCRIPT_DIR/.." && pwd)}"
+GROCERY_DIR="$REPO_ROOT/grocery"
+
+if [[ ! -f "$REPO_ROOT/switch.sh" ]]; then
+  echo "ERROR: $REPO_ROOT is not a Verisim checkout (no switch.sh at its root)." >&2
+  usage
+fi
+
 DOCKER_YAML="compose.test.yaml"
 CONTAINER_NAME="verisim-grocery-test"
-LOG_FILE="/opt/verisim/grocery/test-crash-recovery.log"
-SUMMARY_CSV="/opt/verisim/grocery/test-crash-recovery.csv"
+LOG_FILE="${VERISIM_CRASH_LOG:-$GROCERY_DIR/test-crash-recovery.log}"
+SUMMARY_CSV="${VERISIM_CRASH_CSV:-$GROCERY_DIR/test-crash-recovery.csv}"
 
-if [[ ! -d "$REPO_DIR" ]]; then
-  echo "ERROR: expected repo at $REPO_DIR" >&2
+if [[ ! -d "$GROCERY_DIR" ]]; then
+  echo "ERROR: expected the grocery industry directory at $GROCERY_DIR" >&2
   exit 1
 fi
-if [[ ! -f "$REPO_DIR/test-cycles-final-report.md" ]]; then
-  echo "ERROR: missing $REPO_DIR/test-cycles-final-report.md" >&2
+if [[ ! -f "$GROCERY_DIR/test-cycles-final-report.md" ]]; then
+  echo "ERROR: missing $GROCERY_DIR/test-cycles-final-report.md" >&2
   exit 2
 fi
-if [[ ! -f "$REPO_DIR/compose.test.yaml" ]]; then
-  echo "ERROR: missing $REPO_DIR/compose.test.yaml" >&2
+if [[ ! -f "$GROCERY_DIR/compose.test.yaml" ]]; then
+  echo "ERROR: missing $GROCERY_DIR/compose.test.yaml" >&2
   exit 3
 fi
-if [[ ! -f "$REPO_DIR/api/main.py" ]]; then
-  echo "ERROR: missing $REPO_DIR/api/main.py" >&2
+# The API source is shared platform code (base/api/main.py); grocery/api/ holds
+# only this industry's Dockerfile and contract tests, so the old
+# "$REPO_DIR/api/main.py" check could never pass on any checkout.
+if [[ ! -f "$REPO_ROOT/base/api/main.py" ]]; then
+  echo "ERROR: missing $REPO_ROOT/base/api/main.py" >&2
   exit 4
 fi
 
-cd "$REPO_DIR"
+cd "$GROCERY_DIR"
 
 echo "[$(date -u +"%Y-%m-%d %H:%M:%S UTC%z")] Crash/recovery test started" | tee -a "$LOG_FILE"
 
@@ -60,20 +94,24 @@ get_status_ticks() {
     echo "0 0"  # mode and ticks; 0 indicates not ready
     return 0
   fi
-  local mode
-  mode=$(python3 - <<'PY'
+  # The JSON travels as an argv, not on stdin: `python3 -` reads its PROGRAM
+  # from stdin, so a here-doc followed by `<<< "$status_json"` fed the script
+  # and left the JSON unread (the `<<<` had no command to apply to). That made
+  # this function always answer `0`, so the readiness loop never saw realtime
+  # and the runner exited 11 on every host (t_e1e05a8f).
+  local mode ticks
+  read -r mode ticks <<< "$(python3 - "$status_json" <<'PY'
 import json,sys
 try:
-  j=json.loads(sys.stdin.read())
+  j=json.loads(sys.argv[1])
   m=j.get('state',{}).get('mode','')
   t=j.get('today',{}).get('ticks_today',0)
   print(m, t)
 except Exception:
-  print('','0')
+  print('', 0)
 PY
- <<< "$status_json")
-  local mode_ticks=($mode)
-  echo "${mode_ticks[0]} ${mode_ticks[1]}"  # mode ticks_today
+)"
+  echo "$mode $ticks"  # mode ticks_today
 }
 
 get_tick_count() {
@@ -81,16 +119,13 @@ get_tick_count() {
   local status_json
   status_json=$(curl -s http://localhost:"$port"/grocery/generator/status || true)
   if [[ -n "$status_json" ]]; then
-    python3 - <<'PY'
+    python3 - "$status_json" <<'PY'
 import json,sys
 try:
-  j=json.loads(sys.stdin.read())
-  t=j.get('today',{}).get('ticks_today',0)
-  print(t)
+  print(json.loads(sys.argv[1]).get('today',{}).get('ticks_today',0))
 except Exception:
   print(0)
 PY
-    <<< "$status_json"
   else
     echo 0
   fi
