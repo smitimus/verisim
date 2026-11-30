@@ -99,10 +99,13 @@ case "$cmd" in
     case "$sub" in
       config)
         conf=$(grep '^CONF=' "$envf" | cut -d= -f2-)
+        root=$(dirname "$conf")
         port=$(grep -o 'VERISIM_SUPPORT_UI_PORT:-[0-9]*' "$file" | head -1 | sed 's/.*:-//')
-        printf 'services:\n  postgres:\n    volumes:\n      - type: bind\n'
+        printf 'services:\n  verisim-support-dev-postgres:\n    volumes:\n      - type: bind\n'
         printf '        source: %s/verisim-support-dev\n        target: /var/lib/postgresql\n' "$conf"
         printf '    ports:\n      - published: "%s"\n' "${port:-8503}"
+        printf '  verisim-support-dev-generator:\n    volumes:\n      - type: bind\n'
+        printf '        source: %s/support/config.yaml\n        target: /config/config.yaml\n' "$root"
         ;;
       up)
         [ -f "$STUB_DIR/fail_up" ] && exit 1
@@ -244,6 +247,11 @@ def test_refresh_lands_the_commit_and_never_touches_the_data_dir(slot, repo, stu
     calls = _calls(stub)
     assert "compose --env-file" in calls
     assert "up -d --build" in calls
+    # The swap installs a new inode for every file, so a service that bind-mounts
+    # one (the generator mounts support/config.yaml) must be recreated or it keeps
+    # reading the deleted file. Only that service, never postgres.
+    assert "up -d --build --force-recreate --no-deps verisim-support-dev-generator" in calls
+    assert "postgres" not in calls.split("--force-recreate --no-deps", 1)[1].splitlines()[0]
     # CONF travelled through a file (sudo drops exported variables) and was
     # deleted afterwards; the run only reaches `up` because the rendered config
     # named this slot's own data dir.

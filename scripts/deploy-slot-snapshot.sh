@@ -574,12 +574,33 @@ EOF
   fi
   say "rendered  postgres <- $PGDATA"
 
+  # The swap installs a NEW inode for every file, and a single-file bind mount
+  # (`./config.yaml:/config/config.yaml`) keeps pointing at the old, deleted
+  # one. compose only recreates a container when it thinks the service changed,
+  # so a config file that changed in the repo could otherwise be ignored by a
+  # container that keeps reporting healthy. Recreate exactly the services that
+  # bind-mount something inside the snapshot.
+  local mount_services
+  mount_services=$(printf '%s\n' "$rendered" | awk -v root="$DEST/support/" '
+    /^  [a-zA-Z0-9_.-]+:$/ { svc=$1; sub(":$", "", svc) }
+    $1 == "source:" && index($2, root) == 1 { print svc }
+  ' | sort -u)
+
   # ---- build + start ------------------------------------------------------
   if [ "$BUILD" = 1 ]; then
     note "docker compose up -d --build"
     ( cd "$DEST/support" && "${DOCKER[@]}" compose --env-file "$ENVFILE" -f compose.yaml up -d --build ) \
       || die "docker compose up failed — the previous tree is being restored"
     SWAPPED=0   # the tree is coherent and built; no rollback past this point
+
+    while IFS= read -r svc; do
+      [ -n "$svc" ] || continue
+      note "recreating $svc (it bind-mounts a file inside the snapshot)"
+      ( cd "$DEST/support" && "${DOCKER[@]}" compose --env-file "$ENVFILE" -f compose.yaml \
+          up -d --build --force-recreate --no-deps "$svc" ) \
+        || die "could not recreate $svc against the new tree"
+    done <<< "$mount_services"
+
     if [ "$WAIT" = 1 ]; then _wait_healthy; fi
 
     ( cd "$DEST/support" && "${DOCKER[@]}" compose --env-file "$ENVFILE" -f compose.yaml ps ) || true
