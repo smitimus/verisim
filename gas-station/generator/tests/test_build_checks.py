@@ -1029,3 +1029,56 @@ def test_dev_ui_port_gate_catches_switch_sh_drift(tmp_path, capsys):
     out = capsys.readouterr().out
     assert ("switch.sh UI_PORT_DEFAULT=8502 disagrees with support/compose.yaml's "
             "UI default 8503") in out, out
+
+
+# ── the build-and-push usage header (t_c563d2e1) ────────────────────────────
+
+BUILD_PUSH = REPO / "build-and-push.sh"
+
+
+def _build_push_case_arms(script_text):
+    """The industries the script actually publishes, read from its case block."""
+    block = re.search(r'case "\$INDUSTRY" in\n(.*?)\nesac', script_text, re.S)
+    assert block, "build-and-push.sh has no INDUSTRY case block"
+    arms = re.findall(r"^  ([a-z][a-z-]*)\)$", block.group(1), re.M)
+    assert arms, "the INDUSTRY case block names no industries"
+    return arms
+
+
+def _build_push_usage_header(script_text):
+    """The industries the usage header tells a reader it can publish."""
+    header = re.search(r"^# Usage:\n(.*?)^# ==", script_text, re.S | re.M)
+    assert header, "build-and-push.sh has no usage header"
+    return re.findall(r"^#   bash build-and-push\.sh ([a-z][a-z-]*)",
+                      header.group(1), re.M)
+
+
+def _undocumented_industries(script_text):
+    documented = set(_build_push_usage_header(script_text))
+    return [i for i in _build_push_case_arms(script_text) if i not in documented]
+
+
+def test_build_push_usage_header_offers_every_publishable_industry():
+    """The header is the only place a reader learns what this script publishes.
+
+    support was a live case arm (smiti/verisim-support, support/standalone) from
+    the initial import while the header listed two industries — so a developer
+    reading it concluded support is not publishable.
+    """
+    script = BUILD_PUSH.read_text()
+    arms = _build_push_case_arms(script)
+    assert "support" in arms, "support is no longer a case arm — update this test"
+    assert _undocumented_industries(script) == [], (
+        "build-and-push.sh publishes these industries with no usage line: "
+        f"{_undocumented_industries(script)}")
+
+
+def test_build_push_usage_check_catches_a_dropped_industry():
+    """RED: the pre-fix header — support publishable, support undocumented — fails."""
+    script = BUILD_PUSH.read_text()
+    support_lines = re.findall(r"^#   bash build-and-push\.sh support.*\n", script, re.M)
+    assert len(support_lines) == 2, support_lines
+    pre_fix = script.replace("".join(support_lines), "")
+
+    assert _undocumented_industries(pre_fix) == ["support"], (
+        "the comparison must catch the exact header this card fixed")

@@ -12,6 +12,8 @@
 #   bash build-and-push.sh grocery 1.3.4      # grocery, that version
 #   bash build-and-push.sh gas-station        # gas station, version from VERSION
 #   bash build-and-push.sh gas-station 1.3.4  # gas station, that version
+#   bash build-and-push.sh support            # support, version from VERSION
+#   bash build-and-push.sh support 1.3.4      # support, that version
 # =============================================================================
 set -e
 
