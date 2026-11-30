@@ -3,6 +3,15 @@
 # Build and push Verisim standalone images to Docker Hub.
 # Run from the repo root (or anywhere — script is self-relocating).
 #
+# This is the only publish script in the tree: one case arm per industry, each
+# naming its Dockerfile relative to the repo root (the build context). A
+# per-industry copy is drift by construction — `grocery/build-and-push.sh` was
+# one, and it still named the old /opt/stacks layout (`-f
+# verisim-grocery/standalone/Dockerfile`), so a run from where it was committed
+# died in `docker build` on a missing Dockerfile. It was deleted (t_92afdd95)
+# and `test_build_checks.py` fails if a sibling reappears or if a case arm
+# names a Dockerfile that does not resolve from the repo root.
+#
 # The version tag comes from the VERSION file at the repo root unless you name
 # one explicitly, and it must be MAJOR.MINOR.PATCH — a commit SHA is refused
 # (t_4b05829c). `latest` is always retagged alongside it.

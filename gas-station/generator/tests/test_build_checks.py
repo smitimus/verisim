@@ -1186,3 +1186,86 @@ def test_build_push_teeth_the_unhandled_read_still_fails(tmp_path):
         "the pre-fix `read` must still fail at EOF, or this test proves nothing:\n"
         + result.stdout + result.stderr)
     assert "Skipped push" not in result.stdout
+
+
+# ── one publish script, and every arm's Dockerfile must resolve (t_92afdd95) ─
+#
+# `grocery/build-and-push.sh` was a stale second copy of the root script. It kept
+# its own `cd "$SCRIPT_DIR/.."` and its own `-f verisim-grocery/standalone/
+# Dockerfile` — a path that only exists under the /opt/stacks layout no host has
+# (measured on the brain host and the dev slot, 2026-11-29). From where the file
+# was committed that resolves to <repo>/verisim-grocery/…, which does not exist,
+# so `docker build` failed before building anything and bash exited 1; and it
+# never received the EOF fix the root script did (t_6f4fa895). Nothing in the
+# repo called it, so it was deleted rather than repaired. These cases keep it
+# deleted and keep the surviving script's arm→Dockerfile mapping resolvable from
+# the build context — the defect class, not one path.
+
+def _publish_scripts(root):
+    """Every build-and-push.sh in a checkout, ignoring VCS/worktree dirs."""
+    ignore = {".git", ".worktrees", "__pycache__"}
+    found = []
+    for path in root.rglob("build-and-push.sh"):
+        rel = path.relative_to(root)
+        if not ignore & set(rel.parts):
+            found.append(rel)
+    return sorted(found)
+
+
+def test_the_repo_has_exactly_one_build_push_script():
+    """One publish script. A per-industry copy is drift by construction."""
+    assert _publish_scripts(REPO) == [pathlib.Path("build-and-push.sh")], (
+        "a second build-and-push.sh has reappeared — the root script publishes "
+        "every industry, so wire yours into its case block instead of copying it")
+
+
+def test_build_push_script_scan_catches_a_reintroduced_sibling(tmp_path):
+    """RED: the scan must find the exact file this card deleted."""
+    root = tmp_path / "repo"
+    (root / "grocery").mkdir(parents=True)
+    (root / "build-and-push.sh").write_text("#!/bin/bash\n")
+    assert _publish_scripts(root) == [pathlib.Path("build-and-push.sh")]
+
+    (root / "grocery" / "build-and-push.sh").write_text("#!/bin/bash\n")
+    assert pathlib.Path("grocery/build-and-push.sh") in _publish_scripts(root)
+
+    hooks = root / ".git" / "hooks"
+    hooks.mkdir(parents=True)
+    (hooks / "build-and-push.sh").write_text("#!/bin/bash\n")
+    assert pathlib.Path(".git/hooks/build-and-push.sh") not in _publish_scripts(root)
+
+
+def _dockerfile_arms(script_text):
+    """(industry, image, dockerfile) for every case arm that builds an image."""
+    arms = re.findall(r"^  ([a-z][a-z-]*)\)\n    IMAGE=(\S+)\n    DOCKERFILE=(\S+)$",
+                      script_text, re.M)
+    assert arms, "build-and-push.sh has no IMAGE/DOCKERFILE case arm"
+    return arms
+
+
+def _bad_dockerfile_arms(root, arms):
+    """Arms whose Dockerfile is absent from the build context, or belongs to another industry."""
+    bad = []
+    for industry, _image, dockerfile in arms:
+        if not (root / dockerfile).is_file():
+            bad.append(f"{industry} -> {dockerfile} (no such file)")
+        elif dockerfile.split("/")[0] != industry:
+            bad.append(f"{industry} -> {dockerfile} (outside {industry}/)")
+    return bad
+
+
+def test_every_publishable_arm_names_a_dockerfile_that_resolves():
+    arms = _dockerfile_arms(BUILD_PUSH.read_text())
+    assert {i for i, _, _ in arms} >= {"grocery", "gas-station", "support"}, arms
+    assert _bad_dockerfile_arms(REPO, arms) == [], (
+        "these case arms name a Dockerfile the repo-root build context cannot "
+        f"resolve: {_bad_dockerfile_arms(REPO, arms)}")
+
+
+def test_dockerfile_arm_check_catches_the_legacy_stacks_path():
+    """RED: the deleted sibling's `-f verisim-grocery/standalone/Dockerfile`."""
+    legacy = [("grocery", "smiti/verisim-grocery",
+               "verisim-grocery/standalone/Dockerfile")]
+    assert _bad_dockerfile_arms(REPO, legacy) == [
+        "grocery -> verisim-grocery/standalone/Dockerfile (no such file)"]
+    assert _bad_dockerfile_arms(REPO, _dockerfile_arms(BUILD_PUSH.read_text())) == []
