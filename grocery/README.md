@@ -114,12 +114,12 @@ bash build-and-push.sh grocery 1.2.0      # versioned (also tags latest)
 
 | Tool | Connection |
 |------|------------|
-| Meltano | `tap-postgres-grocery` — `${IP}:5499`, DB `grocery` |
-| Airflow | `grocery_pipeline` DAG — runs Meltano extract + dbt |
-| dbt | `/opt/stacks/airflow/dbt/grocery/` — 27 staging + 14 mart models |
+| Ingestion (Airflow) | `grocery_ingest_api` DAG — paginated reads from the Verisim API and the source DB (`verisim-grocery:8000` / `:5432` on data-lab's `datalab_shared` network); this replaced Meltano |
+| Airflow | `grocery_complete_pipeline` — triggers `grocery_ingest_api` → `grocery_dbt` |
+| dbt | `data-lab/airflow/dbt/grocery/` — 97 models (41 staging + 9 intermediate + 47 marts) |
 | Superset | "Grocery Overview" dashboard — mart tables in EDW |
 | CloudBeaver | Pre-configured as "Verisim — Grocery Source" |
-| OpenMetadata | "VerisimGrocery" database service |
+| dbt Docs | `http://${IP}:8082` — model lineage and column docs; this replaced OpenMetadata |
 
 ## Crash Simulation (testing backfill gap recovery)
 
