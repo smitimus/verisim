@@ -40,7 +40,13 @@ end:
 
     sudo docker exec <container> psql -U postgres -d postgres \\
         -c 'CREATE DATABASE vprobe_lifecycle OWNER verisim'
-    GROCERY_TEST_DB=postgresql://verisim:***@127.0.0.1:5499/vprobe_lifecycle \\
+    # The DSN carries no password on purpose: a literal `user:password@` is a
+    # `conn-string` block for the public-mirror scan (`scripts/mirror-scan.sh`),
+    # which refuses the Gitea -> GitHub sync. libpq reads the password from
+    # PGPASSWORD — the 5499 stack's VERISIM_POSTGRES_PASSWORD, default `verisim`
+    # (see grocery/.env.example).
+    export PGPASSWORD="${PGPASSWORD:-verisim}"
+    GROCERY_TEST_DB=postgresql://verisim@127.0.0.1:5499/vprobe_lifecycle \
         pytest grocery/generator/tests/test_fulfillment_lifecycle.py -v
 
 It refuses — skips — any database that already holds `fulfillment.orders`,

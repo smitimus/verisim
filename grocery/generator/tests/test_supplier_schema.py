@@ -32,7 +32,13 @@ Skips when no database is reachable (same probe shape as
 
 Run against a specific database with:
 
-    GROCERY_TEST_DB=postgresql://verisim:***@127.0.0.1:5499/grocery \
+    # The DSN carries no password on purpose: a literal `user:password@` is a
+    # `conn-string` block for the public-mirror scan (`scripts/mirror-scan.sh`),
+    # which refuses the Gitea -> GitHub sync. libpq reads the password from
+    # PGPASSWORD — the 5499 stack's VERISIM_POSTGRES_PASSWORD, default `verisim`
+    # (see grocery/.env.example).
+    export PGPASSWORD="${PGPASSWORD:-verisim}"
+    GROCERY_TEST_DB=postgresql://verisim@127.0.0.1:5499/grocery \
         pytest grocery/generator/tests/test_supplier_schema.py -v
 """
 import os

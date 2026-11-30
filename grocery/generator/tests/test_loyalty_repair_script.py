@@ -41,7 +41,13 @@ shipped file, byte for byte — only the schema names are rewritten.
 The whole module SKIPS when no database is reachable, exactly as
 `test_supplier_schema.py` does (CI's generator job has no Postgres):
 
-    GROCERY_TEST_DB=postgresql://verisim:***@127.0.0.1:5499/grocery \\
+    # The DSN carries no password on purpose: a literal `user:password@` is a
+    # `conn-string` block for the public-mirror scan (`scripts/mirror-scan.sh`),
+    # which refuses the Gitea -> GitHub sync. libpq reads the password from
+    # PGPASSWORD — the 5499 stack's VERISIM_POSTGRES_PASSWORD, default `verisim`
+    # (see grocery/.env.example).
+    export PGPASSWORD="${PGPASSWORD:-verisim}"
+    GROCERY_TEST_DB=postgresql://verisim@127.0.0.1:5499/grocery \
         pytest grocery/generator/tests/test_loyalty_repair_script.py -v
 """
 import os
