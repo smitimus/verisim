@@ -1,7 +1,7 @@
 #!/bin/bash
 # =============================================================================
 # Build and push Verisim standalone images to Docker Hub.
-# Run from the verisim/ directory (or anywhere — script is self-relocating).
+# Run from the repo root (or anywhere — script is self-relocating).
 #
 # The version tag comes from the VERSION file at the repo root unless you name
 # one explicitly, and it must be MAJOR.MINOR.PATCH — a commit SHA is refused
@@ -60,7 +60,7 @@ case "$INDUSTRY" in
     ;;
 esac
 
-# Build context is verisim/ — both base/ and industry dirs must be accessible
+# Build context is the repo root — both base/ and industry dirs must be accessible
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
