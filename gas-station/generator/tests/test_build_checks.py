@@ -1613,6 +1613,12 @@ _LAN_IP = re.compile(
     r"(?:^|[^0-9.])("
     + r"192[.]168[.]" + _OCTET + r"[.]" + _OCTET
     + r"|172[.](?:1[6-9]|2[0-9]|3[01])[.]" + _OCTET + r"[.]" + _OCTET
+    # Carrier-grade NAT (RFC 6598) is the fourth `lan-ip` alternative in the
+    # scanner's table; a tailnet address is the same disclosure as a private
+    # one, so porting only three arms left a hole a CGNAT address could pass
+    # through (t_90ed67ab review round 1). No network literal here — this file
+    # ships in the tree the scanner reads.
+    + r"|100[.](?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])[.]" + _OCTET + r"[.]" + _OCTET
     + r"|10[.]" + _OCTET + r"[.]" + _OCTET + r"[.]" + _OCTET
     + r")(?:[^0-9]|$)"
 )
@@ -1705,18 +1711,23 @@ def test_disclosure_guard_fails_on_the_pre_fix_body(tmp_path):
     """RED CONTROL: a copy of the body that shipped must be named `file:line`.
 
     Assembled here rather than committed, and not the author's fixture: the
-    three shapes below are the pre-fix body's own lines (a host-root default, a
-    LAN address in the usage text, a docker host alias from the workflow), so a
-    guard that passes this copy is the defect, not the fix.
+    four shapes below are the pre-fix body's own lines (a host-root default, a
+    LAN address, a CGNAT address and a docker host alias), so a guard that
+    passes this copy is the defect, not the fix.
     """
     host_default = "/opt/" + "verisim" + "-support-src"
     lan_address = ".".join(("192", "168", "3", "6"))
+    # The scanner's lan-ip row also covers the CGNAT range (RFC 6598); a guard
+    # that ports only the RFC1918 arms is green over a tailnet address
+    # (t_90ed67ab).
+    cgnat_address = ".".join(("100", "64", "12", "7"))
     docker_alias = ".".join(("host", "docker", "internal"))
     body = "\n".join([
         "#!/usr/bin/env bash",
         "set -euo pipefail",
         "DEST_DEFAULT=" + host_default,
         "#   <slot>   ssh target (`dev`, `106`, `root@" + lan_address + "`), or `local`",
+        "#   cgnat    " + cgnat_address + " (carrier-grade NAT)",
         'CANDIDATE_URLS="http://' + docker_alias + ':8010"',
         "",
     ])
@@ -1728,7 +1739,8 @@ def test_disclosure_guard_fails_on_the_pre_fix_body(tmp_path):
     named = {f.split(": ")[0] for f in findings}
     assert "scripts/deploy-slot-snapshot.sh:3" in named, findings  # the default root
     assert "scripts/deploy-slot-snapshot.sh:4" in named, findings  # the LAN address
-    assert "scripts/deploy-slot-snapshot.sh:5" in named, findings  # the docker alias
+    assert "scripts/deploy-slot-snapshot.sh:5" in named, findings  # the CGNAT address
+    assert "scripts/deploy-slot-snapshot.sh:6" in named, findings  # the docker alias
 
 
 def test_snapshot_refuses_when_the_deployment_names_no_root(tmp_path):
