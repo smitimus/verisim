@@ -114,7 +114,7 @@ bash build-and-push.sh grocery 1.2.0      # versioned (also tags latest)
 
 | Tool | Connection |
 |------|------------|
-| Ingestion (Airflow) | `grocery_ingest_api` DAG — paginated reads from the Verisim API and the source DB (`verisim-grocery:8000` / `:5432` on data-lab's `datalab_shared` network); this replaced Meltano |
+| Ingestion (Airflow) | `grocery_ingest_api` DAG — paginated reads from the Verisim API (`verisim-grocery:8000`) into the EDW raw schemas; the source DB is opened read-only to verify the load (reach guard, shortfall scan, contract read, raw-vs-source), on `:5432` over data-lab's `datalab_shared` network; this replaced Meltano |
 | Airflow | `grocery_complete_pipeline` — triggers `grocery_ingest_api` → `grocery_dbt` → `grocery_semantic_serve` |
 | dbt | `data-lab/airflow/dbt/grocery/` — 97 models (41 staging + 9 intermediate + 47 marts) |
 | Superset | "Grocery Overview" dashboard — mart tables in EDW |
