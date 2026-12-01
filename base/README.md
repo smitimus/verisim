@@ -82,7 +82,7 @@ docker compose build && docker compose up -d
 
 The industry dev stacks (`grocery/`, `gas-station/`, `support/`) are self-contained and do not attach to `verisim_network`; start one from its own directory, or with `./switch.sh dev <industry>` from the repo root. The shared base stack is only involved if you deliberately point an industry stack at `verisim-base-postgres`.
 
-On first start, postgres runs `db/init.sql` (creates `gas_station`) and then `db/02_grocery.sh` → `db/03_grocery_schema.sql` (creates `grocery`). A standalone industry dev stack self-bootstraps its own database on first start.
+On first start, `db/02_grocery.sh` creates the `grocery` database and applies `db/03_grocery_schema.sql` to it; `db/init.sql` populates the default (`gas_station`) database. A standalone industry dev stack self-bootstraps its own database on first start.
 
 To reset an industry: drop the database and restart the generator. To full reset: stop all stacks, delete `${CONF}/verisim-base/postgres/data/`, restart.
 
