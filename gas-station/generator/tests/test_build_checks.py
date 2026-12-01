@@ -1585,3 +1585,79 @@ def test_dockerfile_arm_check_catches_the_legacy_stacks_path():
     assert _bad_dockerfile_arms(REPO, legacy) == [
         "grocery -> verisim-grocery/standalone/Dockerfile (no such file)"]
     assert _bad_dockerfile_arms(REPO, _dockerfile_arms(BUILD_PUSH.read_text())) == []
+
+
+# ── deploy-slot-snapshot.sh: where the snapshot root comes from (t_2511b438) ──
+# The root used to be a literal in the script, so a host directory travelled in a
+# tree bound for the public mirror and every publish needed a human to re-accept
+# it. It now comes from the deployment. These cases pin both halves: the file
+# names no host path, and the three ways a deployment may state one all work.
+
+SNAPSHOT = REPO / "scripts" / "deploy-slot-snapshot.sh"
+
+
+def _run_snapshot(args, env_extra, cwd):
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("VERISIM_SNAPSHOT_ROOT", "VERISIM_SLOTS_CONF")}
+    env.update(env_extra)
+    return subprocess.run(["bash", str(SNAPSHOT), *args],
+                          capture_output=True, text=True, env=env, cwd=str(cwd))
+
+
+def _snapshot_dry_run(tmp_path, env_extra):
+    return _run_snapshot(["local", "HEAD", "--dry-run", "--repo", str(REPO)],
+                         env_extra, tmp_path)
+
+
+def test_snapshot_usage_documents_no_host_directory(tmp_path):
+    """`--help` must not print a default root: the default is the deployment's."""
+    result = _run_snapshot(["--help"], {}, tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "/opt/" not in result.stdout, (
+        "--help names a host directory; the root comes from --dest, "
+        "VERISIM_SNAPSHOT_ROOT or slots.conf, never from this file:\n" + result.stdout)
+
+
+def test_snapshot_refuses_when_the_deployment_names_no_root(tmp_path):
+    """No --dest, no env, an empty registry -> stop before staging anything."""
+    conf = tmp_path / "slots.conf"
+    conf.write_text("# slot  snapshot-root\n")
+    result = _snapshot_dry_run(tmp_path, {"VERISIM_SLOTS_CONF": str(conf)})
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "--dest" in result.stderr and "slots.conf" in result.stderr, result.stderr
+    assert "dry run" not in result.stdout, (
+        "it planned a deploy with no root — the refusal must come first:\n"
+        + result.stdout)
+
+
+def test_snapshot_takes_its_root_from_the_slot_registry(tmp_path):
+    dest = tmp_path / "snapshot"
+    conf = tmp_path / "slots.conf"
+    conf.write_text(f"# slot  snapshot-root\nlocal  {dest}\n")
+    result = _snapshot_dry_run(tmp_path, {"VERISIM_SLOTS_CONF": str(conf)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"local:{dest}" in result.stdout, result.stdout
+    assert "dry run — nothing was written" in result.stdout, result.stdout
+
+
+def test_snapshot_takes_its_root_from_the_environment(tmp_path):
+    dest = tmp_path / "from-env"
+    result = _snapshot_dry_run(tmp_path, {
+        "VERISIM_SNAPSHOT_ROOT": str(dest),
+        "VERISIM_SLOTS_CONF": str(tmp_path / "absent.conf"),
+    })
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"local:{dest}" in result.stdout, result.stdout
+
+
+def test_snapshot_dest_still_wins_over_the_registry(tmp_path):
+    conf = tmp_path / "slots.conf"
+    conf.write_text(f"local  {tmp_path / 'from-registry'}\n")
+    dest = tmp_path / "explicit"
+    result = _run_snapshot(["local", "HEAD", "--dry-run", "--repo", str(REPO),
+                            "--dest", str(dest)],
+                           {"VERISIM_SLOTS_CONF": str(conf),
+                            "VERISIM_SNAPSHOT_ROOT": str(tmp_path / "from-env")},
+                           tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"local:{dest}" in result.stdout, result.stdout

@@ -3,7 +3,7 @@
 # deploy-slot-snapshot.sh — materialise base/ + support/ from a commit into a
 # dev slot's support snapshot and rebuild the support dev stack on it.
 #
-# The dev slot (/opt/verisim-support-src on CT106) is a SNAPSHOT, not a git
+# The dev slot's snapshot root (see --dest) is a SNAPSHOT, not a git
 # checkout: support/compose.yaml is the compose file the running containers are
 # labelled with, and its build contexts are ./generator, ../base/ui and ../ (the
 # snapshot root). Nothing pulls a repo fix in by itself, so the tree drifted 14
@@ -15,14 +15,18 @@
 # Usage
 #   scripts/deploy-slot-snapshot.sh <slot> <ref> [options]
 #
-#   <slot>   ssh target of the dev slot (`dev`, `106`, `root@192.168.3.6`), or
-#            `local` to deploy into --dest on this host.
+#   <slot>   ssh target of the dev slot (`<user>@<host>`, or an ssh alias the
+#            operator's own ssh config already resolves), or `local` to deploy
+#            into --dest on this host.
 #   <ref>    commit-ish in this checkout (sha, tag, branch, origin/main). It is
 #            resolved to a full sha up front; an unknown ref is a hard failure
 #            with a `git fetch` hint, never a silent fallback to the worktree.
 #
 # Options
-#   --dest DIR         snapshot root on the slot (default /opt/verisim-support-src)
+#   --dest DIR         snapshot root on the slot. Deliberately NOT defaulted in
+#                      this file — it is a host directory that may already hold
+#                      a live database, so the deployment states it (see "WHERE
+#                      THE SNAPSHOT ROOT COMES FROM" below).
 #   --repo DIR         checkout to archive from (default: this script's parent)
 #   --backup-dir DIR   where the pre-refresh tarball lands (default /opt/backups)
 #   --ssh-opt OPT      extra option for every ssh call (e.g. -i /path/to/key,
@@ -35,6 +39,26 @@
 #   --allow-port-8502  accept a UI host port of 8502 (gas-station's default)
 #   --allow-empty-db   accept a data dir with no PG_VERSION on a fresh slot
 #   -h | --help
+#
+# WHERE THE SNAPSHOT ROOT COMES FROM
+#
+#   The snapshot root is a fact about the MACHINE the stack runs on — a directory
+#   that may already hold that machine's live PostgreSQL data dir — so it is not
+#   built into this script. Resolution order, first match wins:
+#
+#     1. --dest DIR
+#     2. $VERISIM_SNAPSHOT_ROOT
+#     3. a `<slot> <snapshot-root>` row in $VERISIM_SLOTS_CONF, else in
+#        slots.conf beside this checkout (gitignored: it names host directories,
+#        so it must never be published). The row is keyed by the slot exactly as
+#        it is typed on the command line — `106`, `dev` and `root@<host>` are
+#        three different keys, so give the alias you actually use.
+#
+#   With none of those the script stops BEFORE staging anything and says which
+#   three it looked at. That is deliberate rather than unhelpful: a default baked
+#   in here would be wrong on every host laid out differently, and a wrong root
+#   either fails the bind-mount guard below or, on a fresh slot, boots a second,
+#   empty database — the failure this whole script exists to prevent.
 #
 # The three failure modes this script exists to make impossible
 #
@@ -65,7 +89,6 @@ set -euo pipefail
 
 PROG=${0##*/}
 SELF=$(cd "$(dirname "$0")" && pwd)/${0##*/}
-DEST_DEFAULT=/opt/verisim-support-src
 BACKUP_DEFAULT=/opt/backups
 WAIT_DEFAULT=600
 
@@ -89,13 +112,16 @@ usage() {
   cat <<'USAGE'
 Usage: scripts/deploy-slot-snapshot.sh <slot> <ref> [options]
 
-  <slot>   ssh target of the dev slot (dev, 106, root@192.168.3.6), or `local`
-           to deploy into --dest on this host.
+  <slot>   ssh target of the dev slot (<user>@<host> or an ssh alias), or
+           `local` to deploy into --dest on this host.
   <ref>    commit-ish in this checkout (sha, tag, branch, origin/main).
 
 Options: --dest DIR, --repo DIR, --backup-dir DIR, --ssh-opt OPT, --no-backup, --no-build,
          --no-wait, --wait-seconds N, --dry-run, --allow-port-8502,
-         --allow-empty-db.  See the header of this file for the reasoning.
+         --allow-empty-db.  --dest defaults to the deployment's slots.conf row
+         ($VERISIM_SLOTS_CONF, else slots.conf beside this checkout) or
+         $VERISIM_SNAPSHOT_ROOT — never to a path baked into this file.
+         See the header of this file for the reasoning.
 USAGE
 }
 
@@ -151,12 +177,38 @@ parse_args() {
 # driver mode — runs where the git checkout lives
 # --------------------------------------------------------------------------
 
+# The snapshot root as the DEPLOYMENT defines it. Empty means "this deployment
+# has not said", which is a refusal, not a guess — see the header.
+_snapshot_root_for() {
+  local slot=$1 conf
+  if [ -n "${VERISIM_SNAPSHOT_ROOT:-}" ]; then
+    printf '%s\n' "$VERISIM_SNAPSHOT_ROOT"
+    return 0
+  fi
+  conf=${VERISIM_SLOTS_CONF:-$(cd "$(dirname "$SELF")/.." && pwd)/slots.conf}
+  [ -r "$conf" ] || return 0
+  awk -v slot="$slot" '
+    /^[[:space:]]*($|#)/ { next }
+    $1 == slot          { print $2; exit }
+  ' "$conf"
+}
+
 driver_mode() {
   local repo=${REPO:-}
   if [ -z "$repo" ]; then
     repo=$(cd "$(dirname "$0")/.." && pwd)
   fi
-  local dest=${DEST:-$DEST_DEFAULT}
+  local dest=${DEST:-}
+  if [ -z "$dest" ]; then
+    dest=$(_snapshot_root_for "$SLOT")
+  fi
+  if [ -z "$dest" ]; then
+    die "no snapshot root for slot '$SLOT'.
+       Pass --dest DIR, set VERISIM_SNAPSHOT_ROOT, or add a
+       '<slot> <snapshot-root>' row to ${VERISIM_SLOTS_CONF:-<checkout>/slots.conf}.
+       The root is not defaulted here on purpose: it may already hold a live
+       database, and a wrong guess is how a stack boots a second, empty one."
+  fi
 
   [ -e "$repo/.git" ] || die "$repo is not a git checkout (use --repo DIR)"
 

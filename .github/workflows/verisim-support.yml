@@ -38,6 +38,15 @@ on:
 
 env:
   IMAGE_NAME: smiti/verisim-support
+  # Docker's alias for "the machine the container runs on", if the runner's
+  # Docker installation has one: Docker Desktop resolves an alias, a bare Linux
+  # engine does not. That is a property of the RUNNER, not of this repository, so
+  # it arrives as a repository variable and this public workflow names no host.
+  # Empty is normal and expected — the smoke step then tries the published port
+  # on 127.0.0.1 and the default gateway, which are the two paths that work on a
+  # Linux runner (t_19eb986e). Set vars.VERISIM_DOCKER_HOST_ALIAS where a
+  # desktop-style Docker provides the alias.
+  DOCKER_HOST_ALIAS: ${{ vars.VERISIM_DOCKER_HOST_ALIAS }}
 
 jobs:
   test:
@@ -175,7 +184,13 @@ jobs:
             if [ -n "${GW}" ]; then
               CANDIDATE_URLS="${CANDIDATE_URLS} http://${GW}:${API_PORT_DEFAULT}"
             fi
-            CANDIDATE_URLS="${CANDIDATE_URLS} http://host.docker.internal:${API_PORT_DEFAULT}"
+            # The runner's Docker host alias is supplied by the environment (see
+            # the workflow `env:` block): it belongs to the runner's Docker
+            # installation, and hard-coding it here put a host name in a tree
+            # bound for the public mirror.
+            if [ -n "${DOCKER_HOST_ALIAS:-}" ]; then
+              CANDIDATE_URLS="${CANDIDATE_URLS} http://${DOCKER_HOST_ALIAS}:${API_PORT_DEFAULT}"
+            fi
           fi
 
           # --rm plus an anonymous data volume: no half-initialised PG data dir
