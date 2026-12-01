@@ -2937,9 +2937,9 @@ def inventory_receipts(
     total = query(f"SELECT COUNT(*) AS n FROM inv.receipts r WHERE {where}",
                   params, industry)[0]["n"]
     # `r.load_id` is the receipt → `transport.loads` edge, and only grocery's
-    # schema declares it: `gas-station/generator/schema.sql`,
-    # `base/db/init.sql` and `base/db/03_grocery_schema.sql` define
-    # `inv.receipts` without it (gas-station has no `transport` schema at all).
+    # schema declares it: `gas-station/generator/schema.sql` and
+    # `base/db/init.sql` define `inv.receipts` without it (gas-station has no
+    # `transport` schema at all).
     # This SQL is shared, so naming it unconditionally was a parse-time `42703`
     # — HTTP 500 on every gas-station data dir, not an empty column
     # (t_04e1e8be). Absent columns are omitted from the payload rather than
@@ -2972,7 +2972,7 @@ def inventory_products(industry: str, limit: int = Query(500, le=2000), offset: 
     #
     # ...but only where the data dir HAS the vendor layer. `inv.suppliers` and
     # `inv.products.supplier_id` are grocery's: `gas-station/generator/schema.sql`,
-    # `base/db/init.sql` and `base/db/03_grocery_schema.sql` define the same table
+    # `base/db/init.sql` and `base/db/grocery/03_grocery_schema.sql` define the same table
     # without either, and this SQL is shared by every industry, so naming the column
     # unconditionally answered HTTP 500 `42703` on a gas-station data dir
     # (kanban t_04e1e8be). The key is omitted there, not NULLed — data-lab builds

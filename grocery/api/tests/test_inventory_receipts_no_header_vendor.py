@@ -23,7 +23,7 @@ hold, and nothing writes the column:
 Projecting the column would therefore add a landzone column that is NULL on every row
 and, worse, would 500 the other industries: the route SQL in `base/api/main.py` is
 shared, and `gas-station/generator/schema.sql`, `base/db/init.sql` and
-`base/db/03_grocery_schema.sql` all define `inv.receipts` WITHOUT `supplier_id`.
+`base/db/grocery/03_grocery_schema.sql` all define `inv.receipts` WITHOUT `supplier_id`.
 
 `supplier_name` stays in the projection: gas-station's `inventory.check_and_restock`
 populates it (one receipt per vendor per location), and grocery leaving it NULL is the
@@ -98,7 +98,7 @@ def test_the_receipts_route_does_not_project_a_header_vendor():
         "`/grocery/inventory/receipts` projects a `supplier_id`, but no grocery writer "
         "populates `inv.receipts.supplier_id` (0 of 78 rows on a fresh 30-day "
         "backfill) and `gas-station/generator/schema.sql`, `base/db/init.sql` and "
-        "`base/db/03_grocery_schema.sql` define the table without that column — the "
+        "`base/db/grocery/03_grocery_schema.sql` define the table without that column — the "
         "shared route would 500 those data dirs. Vendor attribution is per LINE "
         "(`inv.receipt_items -> inv.products.supplier_id`); see kanban t_7d966a37.\n"
         f"Projection was:\n{projection}")
@@ -109,17 +109,17 @@ def test_the_receipts_route_keeps_the_supplier_name_display_copy():
     `supplier_name` is populated by gas-station's restock path (one receipt per vendor
     per location), so it must survive even though grocery leaves it NULL. `load_id` is
     the receipt → `transport.loads` edge; it is GUARDED rather than bare, because
-    `gas-station/generator/schema.sql`, `base/db/init.sql` and
-    `base/db/03_grocery_schema.sql` define `inv.receipts` without it and this SQL is
-    shared (t_04e1e8be) — an unguarded `r.load_id` was a parse-time `42703`, HTTP 500,
-    on every gas-station data dir.
+    `gas-station/generator/schema.sql` and `base/db/init.sql` define `inv.receipts`
+    without it and this SQL is shared (t_04e1e8be) — an unguarded `r.load_id` was a
+    parse-time `42703`, HTTP 500, on every gas-station data dir.
     """
     body = _route_source(RECEIPTS_SOURCE_PATH)
     projection = _page_projection(body)
     assert "_has_column(industry, \"inv\", \"receipts\", \"load_id\")" in body, (
-        "`/inventory/receipts` projects `r.load_id` without probing for it; the three "
-        "non-grocery schemas declare `inv.receipts` without that column, so the shared "
-        f"route would 500 them (t_04e1e8be). Route source was:\n{body}")
+        "`/inventory/receipts` projects `r.load_id` without probing for it; the "
+        "gas-station schema and `base/db/init.sql` declare `inv.receipts` without "
+        f"that column, so the shared route would 500 them (t_04e1e8be). Route source "
+        f"was:\n{body}")
     assert "r.load_id" in body, (
         "`/inventory/receipts` stopped projecting `r.load_id`, the receipt → "
         "`transport.loads` join grocery data dirs carry")

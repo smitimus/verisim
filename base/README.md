@@ -20,7 +20,7 @@ Each industry has its own database on the shared postgres instance:
 | Database | Industry | Created by |
 |----------|----------|-----------|
 | `gas_station` | Gas station / convenience store | `db/init.sql` (postgres init script) |
-| `grocery` | Grocery store | `db/02_grocery.sh` → `db/03_grocery_schema.sql` (postgres init scripts) |
+| `grocery` | Grocery store | `db/02_grocery.sh` → `db/grocery/03_grocery_schema.sql` (postgres init scripts) |
 
 ## API
 
@@ -66,8 +66,11 @@ base/
 ├── ui/             # Streamlit app + Dockerfile
 └── db/
     ├── init.sql            # gas_station DB schema + seed data
-    ├── 02_grocery.sh       # creates the grocery DB on first init
-    └── 03_grocery_schema.sql  # grocery schemas and tables
+    ├── 02_grocery.sh       # creates the grocery DB, applies grocery/03_grocery_schema.sql
+    └── grocery/
+        └── 03_grocery_schema.sql  # grocery schemas and tables (subdirectory: the
+                                   # entrypoint never recurses, so it is never
+                                   # applied to $POSTGRES_DB)
 ```
 
 Runtime data: `${CONF}/verisim-base/postgres/data/`
@@ -82,7 +85,7 @@ docker compose build && docker compose up -d
 
 The industry dev stacks (`grocery/`, `gas-station/`, `support/`) are self-contained and do not attach to `verisim_network`; start one from its own directory, or with `./switch.sh dev <industry>` from the repo root. The shared base stack is only involved if you deliberately point an industry stack at `verisim-base-postgres`.
 
-On first start, `db/02_grocery.sh` creates the `grocery` database and applies `db/03_grocery_schema.sql` to it; `db/init.sql` populates the default (`gas_station`) database. A standalone industry dev stack self-bootstraps its own database on first start.
+On first start, `db/02_grocery.sh` creates the `grocery` database and applies `db/grocery/03_grocery_schema.sql` to it; `db/init.sql` populates the default (`gas_station`) database. A standalone industry dev stack self-bootstraps its own database on first start.
 
 To reset an industry: drop the database and restart the generator. To full reset: stop all stacks, delete `${CONF}/verisim-base/postgres/data/`, restart.
 

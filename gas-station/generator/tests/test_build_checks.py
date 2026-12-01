@@ -1786,3 +1786,136 @@ def test_snapshot_dest_still_wins_over_the_registry(tmp_path):
                            tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"local:{dest}" in result.stdout, result.stdout
+
+
+# ── the postgres initdb directory (t_66c4819b) ──────────────────────────────
+
+def test_initdb_check_passes_on_the_repo():
+    """base/db applies grocery's schema only to `grocery`.
+
+    The entrypoint applies every TOP-LEVEL *.sql in /docker-entrypoint-initdb.d
+    to $POSTGRES_DB and does not recurse, so the grocery schema has to live in a
+    subdirectory that 02_grocery.sh names.
+    """
+    check = _load("check_postgres_initdb")
+    assert check.main(REPO) == 0, "the initdb guard failed on a clean checkout"
+
+
+def test_initdb_guard_catches_the_grocery_schema_applied_to_gas_station(tmp_path, capsys):
+    """RED: the pre-fix layout, exactly as it shipped.
+
+    `03_grocery_schema.sql` sat next to `init.sql`, so the entrypoint applied
+    grocery's schema to gas_station; init.sql then died on its first
+    `CREATE TABLE hr.locations` ("relation already exists"), `restart: always`
+    came back onto a non-empty data dir and printed "Skipping initialization".
+    The volume stays wrong forever and /health still says healthy.
+    """
+    check = _load("check_postgres_initdb")
+    tree = _mini_tree(tmp_path, "repo_initdb_prefix")
+    assert check.main(tree) == 0, "the unmutated copy must pass"
+
+    db = tree / "base" / "db"
+    (db / "grocery" / "03_grocery_schema.sql").rename(db / "03_grocery_schema.sql")
+    script = db / "02_grocery.sh"
+    original = script.read_text()
+    mutated = original.replace(
+        "/docker-entrypoint-initdb.d/grocery/03_grocery_schema.sql",
+        "/docker-entrypoint-initdb.d/03_grocery_schema.sql")
+    assert mutated != original, "the plant must move the script's path too"
+    script.write_text(mutated)
+
+    assert check.main(tree) == 1, (
+        "the pre-fix layout must fail the guard — it is the t_66c4819b defect")
+    out = capsys.readouterr().out
+    assert "ALSO sits at the top level" in out, out
+    assert "declares `Database: grocery`" in out, out
+    assert "of the same tables" in out and "hr.locations" in out, out
+
+
+def test_initdb_guard_catches_a_top_level_schema_for_another_database(tmp_path, capsys):
+    """RED (rule 2 alone): a top-level .sql that names a different database.
+
+    Nothing references this file and it collides with nothing, so only the
+    declared-database rule can catch it — the entrypoint would apply it to
+    $POSTGRES_DB all the same.
+    """
+    check = _load("check_postgres_initdb")
+    tree = _mini_tree(tmp_path, "repo_initdb_other_db")
+    assert check.main(tree) == 0
+
+    (tree / "base" / "db" / "extra.sql").write_text(
+        "-- Database: grocery\nCREATE SCHEMA IF NOT EXISTS extra;\n")
+
+    assert check.main(tree) == 1, "a top-level schema for another database must fail"
+    out = capsys.readouterr().out
+    assert "declares `Database: grocery`" in out, out
+    assert "$POSTGRES_DB (gas_station)" in out, out
+
+
+def test_initdb_guard_catches_two_top_level_schemas_creating_one_table(tmp_path, capsys):
+    """RED (rule 3 alone): the headers agree, the tables do not.
+
+    A second file declaring `Database: gas_station` would be applied to the right
+    database and still collide — this is the rule that catches the abort whatever
+    the headers say.
+    """
+    check = _load("check_postgres_initdb")
+    tree = _mini_tree(tmp_path, "repo_initdb_collision")
+    assert check.main(tree) == 0
+
+    (tree / "base" / "db" / "second.sql").write_text(
+        "-- Database: gas_station\nCREATE TABLE hr.locations (x int);\n")
+
+    assert check.main(tree) == 1, "two top-level schemas creating one table must fail"
+    out = capsys.readouterr().out
+    assert "of the same tables" in out, out
+    assert "hr.locations" in out, out
+    assert "declares `Database:`" not in out, out
+
+
+def test_initdb_guard_catches_a_script_applying_a_file_it_does_not_have(tmp_path, capsys):
+    """RED (rule 1's other half): the move still has to land on a real file.
+
+    A schema moved into a subdirectory that 02_grocery.sh does not name (or names
+    wrongly) leaves `grocery` empty — the same class of silent wrongness, one
+    step later.
+    """
+    check = _load("check_postgres_initdb")
+    tree = _mini_tree(tmp_path, "repo_initdb_missing_file")
+    assert check.main(tree) == 0
+
+    script = tree / "base" / "db" / "02_grocery.sh"
+    original = script.read_text()
+    mutated = original.replace("grocery/03_grocery_schema.sql",
+                               "grocery/04_grocery_schema.sql")
+    assert mutated != original, "the plant must rename the applied path"
+    script.write_text(mutated)
+
+    assert check.main(tree) == 1, "a script applying an absent file must fail"
+    assert "has no such file" in capsys.readouterr().out
+
+
+def test_initdb_guard_is_not_vacuous(tmp_path, capsys):
+    """RED: no initdb mount, or no top-level *.sql, fails instead of passing.
+
+    The rule is about what the entrypoint does with top-level *.sql; if either
+    half disappears the check would return 0 having read nothing.
+    """
+    check = _load("check_postgres_initdb")
+
+    no_mount = _mini_tree(tmp_path, "repo_initdb_no_mount")
+    compose = no_mount / "base" / "compose.yaml"
+    doc = yaml.safe_load(compose.read_text())
+    volumes = doc["services"]["verisim-base-postgres"]["volumes"]
+    doc["services"]["verisim-base-postgres"]["volumes"] = [
+        v for v in volumes if "docker-entrypoint-initdb.d" not in v]
+    assert doc["services"]["verisim-base-postgres"]["volumes"] != volumes
+    compose.write_text(yaml.safe_dump(doc, sort_keys=False))
+
+    assert check.main(no_mount) == 1, "an initdb mount that vanished must fail"
+    assert "no compose service mounts a directory" in capsys.readouterr().out
+
+    no_sql = _mini_tree(tmp_path, "repo_initdb_no_sql")
+    (no_sql / "base" / "db" / "init.sql").unlink()
+    assert check.main(no_sql) == 1, "no top-level *.sql must fail, not pass quietly"
+    assert "no top-level *.sql" in capsys.readouterr().out

@@ -103,7 +103,7 @@ def test_the_products_route_projects_the_vendor_key():
     assert "_has_column(industry, \"inv\", \"products\", \"supplier_id\")" in body, (
         "`/grocery/inventory/products` projects `ip.supplier_id` without probing for "
         "it. `gas-station/generator/schema.sql`, `base/db/init.sql` and "
-        "`base/db/03_grocery_schema.sql` define `inv.products` WITHOUT that column, "
+        "`base/db/grocery/03_grocery_schema.sql` define `inv.products` WITHOUT that column, "
         "and the route SQL is shared, so an unguarded projection is a parse-time "
         "`42703` — HTTP 500 on every gas-station data dir (t_04e1e8be). "
         f"Route source was:\n{body}")

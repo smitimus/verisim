@@ -19,10 +19,10 @@ Two levels are checked, because the schemas disagree at both:
    industries' `schema.sql` declares is a parse-time `42703` — HTTP 500 on the
    rest, for every page. That is `t_04e1e8be`: `/{industry}/inventory/receipts`
    projected `r.load_id` and `/{industry}/inventory/products` projected
-   `ip.supplier_id`, while `gas-station/generator/schema.sql` (and
-   `base/db/init.sql`, `base/db/03_grocery_schema.sql`) declare neither, so both
-   routes answered 500 on a real gas-station data dir. The union-level table
-   check passed throughout, which is why it did not catch this.
+   `ip.supplier_id`, while `gas-station/generator/schema.sql` and
+   `base/db/init.sql` declare neither, so both routes answered 500 on a real
+   gas-station data dir. The union-level table check passed throughout, which is
+   why it did not catch this.
 
    A shared projection is therefore judged per industry, and a column an
    industry may lack has to be guarded **in that route** by a probe naming it —

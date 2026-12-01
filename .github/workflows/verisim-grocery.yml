@@ -81,6 +81,16 @@ jobs:
       - name: Compose health-probe check (blocking)
         run: .venv/bin/python tools/check_compose_health_probe.py
 
+      # Static, no Docker needed. The postgres entrypoint applies every TOP-LEVEL
+      # *.sql in /docker-entrypoint-initdb.d to $POSTGRES_DB and never recurses, so
+      # a schema for another database must live in a subdirectory. base/db got this
+      # wrong: grocery's schema also sat at the top level, so it was applied to
+      # gas_station, init.sql aborted on `CREATE TABLE hr.locations`, and the fresh
+      # volume came up permanently wrong while /health said healthy (t_66c4819b,
+      # t_15047339).
+      - name: Postgres initdb check (blocking)
+        run: .venv/bin/python tools/check_postgres_initdb.py
+
   integration:
     name: Build standalone image + smoke + API contract tests
     runs-on: ubuntu-latest

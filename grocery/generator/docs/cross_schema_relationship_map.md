@@ -967,7 +967,7 @@ No further serializer changes are required for #26–#31.
 > So `/inventory/receipts` does not serve `supplier_id` — and must not: the route
 > SQL in `base/api/main.py` is shared across industries, and
 > `gas-station/generator/schema.sql`, `base/db/init.sql` and
-> `base/db/03_grocery_schema.sql` all define `inv.receipts` **without** that
+> `base/db/grocery/03_grocery_schema.sql` all define `inv.receipts` **without** that
 > column, so a shared projection would 500 those data dirs in order to serve a
 > column of NULLs here. (`supplier_name` stays in the projection for gas-station,
 > whose `check_and_restock` DOES populate it — grouped per vendor, one receipt per
@@ -984,10 +984,10 @@ No further serializer changes are required for #26–#31.
 > (t_04e1e8be).** `base/api/main.py` runs **one SQL string per path for every
 > industry**, and the schemas disagree about columns as well as about tables:
 >
-> | column | grocery | gas-station / `base/db/init.sql` / `base/db/03_grocery_schema.sql` |
+> | column | grocery | absent in |
 > |---|---|---|
-> | `inv.receipts.load_id` | declared (FK → `transport.loads`) | absent (gas-station has no `transport` schema at all) |
-> | `inv.products.supplier_id` | declared (FK → `inv.suppliers`) | absent (gas-station has no `inv.suppliers`) |
+> | `inv.receipts.load_id` | declared (FK → `transport.loads`) | gas-station's schema and `base/db/init.sql` (gas-station has no `transport` schema at all) |
+> | `inv.products.supplier_id` | declared (FK → `inv.suppliers`) | gas-station's schema, `base/db/init.sql` and `base/db/grocery/03_grocery_schema.sql` (gas-station has no `inv.suppliers`) |
 >
 > Two shared routes projected them unconditionally — `/{industry}/inventory/receipts`
 > (`r.load_id`, from the `#11` change above) and `/{industry}/inventory/products`
