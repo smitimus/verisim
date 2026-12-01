@@ -1595,6 +1595,65 @@ def test_dockerfile_arm_check_catches_the_legacy_stacks_path():
 
 SNAPSHOT = REPO / "scripts" / "deploy-slot-snapshot.sh"
 
+# ── the disclosure guard: the FILE, not the help text (t_90ed67ab) ────────────
+# The scanner that gates the public mirror (`mirror-scan.sh` in the deploy repo;
+# its own comment says "THE TABLE IS THE POLICY") reports `review` for the LAN
+# addresses, internal paths and internal host names an estate leaks into a tree
+# it publishes. This is a copy of the parts of that table these two files can
+# carry, kept here so the rule is enforced at commit time rather than at publish
+# time — a disclosure has to be scrubbed before it ships, not accepted.
+#
+# It is built from pieces on purpose. This test file lives in the tree the
+# scanner reads, so a literal LAN address or `<internal product root>` in a
+# fixture would be a fresh finding of exactly the shape the guard exists to
+# catch. A regex whose dots are character classes matches the same text without
+# ever spelling it. Keep the same discipline in anything you add here.
+_OCTET = r"[0-9]{1,3}"
+_LAN_IP = re.compile(
+    r"(?:^|[^0-9.])("
+    + r"192[.]168[.]" + _OCTET + r"[.]" + _OCTET
+    + r"|172[.](?:1[6-9]|2[0-9]|3[01])[.]" + _OCTET + r"[.]" + _OCTET
+    + r"|10[.]" + _OCTET + r"[.]" + _OCTET + r"[.]" + _OCTET
+    + r")(?:[^0-9]|$)"
+)
+_INTERNAL_PATH = re.compile(
+    r"/opt/(?:data-lab|verisim|tradelab|project-data-dock)"
+    + r"|/home/" + "smitimus"
+    + r"|~/" + r"deploy/mirror"
+    + r"|[.]hermes/(?:profiles|skills|memories|cron|scripts)"
+)
+_INTERNAL_HOST = re.compile(
+    r"[a-z0-9-]+[.](?:afastbox[.]com|lan|local|internal|home[.]arpa|corp|intranet)\b",
+    re.IGNORECASE,
+)
+_DOCKER_HOST_ALIAS = re.compile(r"host[.]docker[.]internal", re.IGNORECASE)
+
+_DISCLOSURE_TABLE = (
+    ("lan-ip", _LAN_IP),
+    ("internal-path", _INTERNAL_PATH),
+    ("internal-host", _INTERNAL_HOST),
+    ("docker-host-alias", _DOCKER_HOST_ALIAS),
+)
+
+# The scanner reads every added line of the whole tree; these are the two files
+# that carried this class of finding, and the ones a future edit puts it back
+# into. `--help` is not a proxy for either of them.
+DISCLOSURE_GUARDED_FILES = (
+    pathlib.Path("scripts") / "deploy-slot-snapshot.sh",
+    pathlib.Path(".github") / "workflows" / "verisim-support.yml",
+)
+
+
+def _disclosure_findings(path, root):
+    """`<file>:<line>: <class>: <text>` for each disclosure shape in one file."""
+    rel = path.relative_to(root).as_posix()
+    findings = []
+    for lineno, line in enumerate(path.read_text().splitlines(), 1):
+        for name, pattern in _DISCLOSURE_TABLE:
+            if pattern.search(line):
+                findings.append(f"{rel}:{lineno}: {name}: {line.strip()[:120]}")
+    return findings
+
 
 def _run_snapshot(args, env_extra, cwd):
     env = {k: v for k, v in os.environ.items()
@@ -1610,12 +1669,66 @@ def _snapshot_dry_run(tmp_path, env_extra):
 
 
 def test_snapshot_usage_documents_no_host_directory(tmp_path):
-    """`--help` must not print a default root: the default is the deployment's."""
+    """`--help` must not print a default root: the default is the deployment's.
+
+    The help text alone is not this assertion. The body that shipped printed no
+    root in `--help` while carrying a host path in `DEST_DEFAULT` and a LAN
+    address in a comment, so a help-only case was green over exactly the shape
+    the file was scrubbed for (t_90ed67ab). Read the file too.
+    """
     result = _run_snapshot(["--help"], {}, tmp_path)
     assert result.returncode == 0, result.stderr
     assert "/opt/" not in result.stdout, (
         "--help names a host directory; the root comes from --dest, "
         "VERISIM_SNAPSHOT_ROOT or slots.conf, never from this file:\n" + result.stdout)
+    findings = _disclosure_findings(SNAPSHOT, REPO)
+    assert findings == [], (
+        "the script names a host directory or address even though --help does "
+        "not print one; the scanner reads the file, not its help text:\n  "
+        + "\n  ".join(findings))
+
+
+def test_published_sources_carry_no_scanner_disclosure():
+    """The two files this class of finding shipped in are clean, line by line."""
+    findings = []
+    for rel in DISCLOSURE_GUARDED_FILES:
+        path = REPO / rel
+        assert path.is_file(), f"{rel} is gone; this guard is stale"
+        findings += _disclosure_findings(path, REPO)
+    assert findings == [], (
+        "these files are bound for the public mirror and match the scanner's "
+        "disclosure table; a `--help` assertion cannot see a comment or a "
+        "shipped default:\n  " + "\n  ".join(findings))
+
+
+def test_disclosure_guard_fails_on_the_pre_fix_body(tmp_path):
+    """RED CONTROL: a copy of the body that shipped must be named `file:line`.
+
+    Assembled here rather than committed, and not the author's fixture: the
+    three shapes below are the pre-fix body's own lines (a host-root default, a
+    LAN address in the usage text, a docker host alias from the workflow), so a
+    guard that passes this copy is the defect, not the fix.
+    """
+    host_default = "/opt/" + "verisim" + "-support-src"
+    lan_address = ".".join(("192", "168", "3", "6"))
+    docker_alias = ".".join(("host", "docker", "internal"))
+    body = "\n".join([
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        "DEST_DEFAULT=" + host_default,
+        "#   <slot>   ssh target (`dev`, `106`, `root@" + lan_address + "`), or `local`",
+        'CANDIDATE_URLS="http://' + docker_alias + ':8010"',
+        "",
+    ])
+    victim = tmp_path / DISCLOSURE_GUARDED_FILES[0]
+    victim.parent.mkdir(parents=True)
+    victim.write_text(body)
+    findings = _disclosure_findings(victim, tmp_path)
+    assert findings, "the guard is green over the pre-fix body — that is the defect"
+    named = {f.split(": ")[0] for f in findings}
+    assert "scripts/deploy-slot-snapshot.sh:3" in named, findings  # the default root
+    assert "scripts/deploy-slot-snapshot.sh:4" in named, findings  # the LAN address
+    assert "scripts/deploy-slot-snapshot.sh:5" in named, findings  # the docker alias
 
 
 def test_snapshot_refuses_when_the_deployment_names_no_root(tmp_path):
