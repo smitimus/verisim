@@ -19,10 +19,16 @@ WHY THIS EXISTS (t_66c4819b)
     database and died on its first `CREATE TABLE hr.locations` ("relation already
     exists"); `ON_ERROR_STOP` killed the init, `restart: always` came back onto a
     non-empty data dir, the entrypoint printed "Skipping initialization", and the
-    volume was permanently wrong. Measured on the fresh stack:
+    volume was permanently wrong. Measured on the pre-fix layout — postgres:18,
+    empty data dir, counting relations (`relkind='r'` outside the system
+    schemas), not psql output lines, which carry a header and a `(24 rows)`
+    trailer:
 
-        gas_station: fuel tables 0, grocery's pos/hr/inv/… tables 26
-        GET /gas-station/fuel/transactions -> 500 while /health said healthy
+        gas_station: 0 fuel tables, all 24 of 03's tables (set-equal to its
+        24 `CREATE TABLE`s)
+        GET /gas-station/fuel/transactions?start_dt=…&end_dt=… -> 500
+        (`relation "fuel.transactions" does not exist`) while /health said
+        healthy
 
     Three rules, each of which fails on that layout:
 
