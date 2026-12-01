@@ -107,6 +107,6 @@ networks:
 
 | Tool | Connection |
 |------|-----------|
-| Ingestion (Airflow) | `grocery_ingest_api` DAG — paginated reads from grocery's Verisim API and source database into the EDW raw schemas |
+| Ingestion (Airflow) | `grocery_ingest_api` DAG — paginated reads from grocery's Verisim API into the EDW raw schemas; the source DB is opened read-only to verify the load (reach guard, shortfall scan, contract read, raw-vs-source) |
 | CloudBeaver | Pre-configured connections for all industry sources |
 | dbt Docs | `http://${IP}:8082` — model lineage and column docs for `data-lab/airflow/dbt/grocery/` |
