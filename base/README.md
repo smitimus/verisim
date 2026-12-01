@@ -9,7 +9,7 @@ Industry-specific dev stacks (`grocery/`, `gas-station/`, …) are self-containe
 
 | Container | Image | Port | Purpose |
 |-----------|-------|------|---------|
-| `verisim-base-postgres` | `postgres:16` | 5499 | Shared source database (hosts all industry DBs) |
+| `verisim-base-postgres` | `postgres:18` | 5499 | Shared source database (hosts all industry DBs) |
 | `verisim-base-api` | built from `./api` | 8010 | FastAPI — multi-industry REST API |
 | `verisim-base-ui` | built from `./ui` | 8501 | Streamlit control panel |
 
@@ -107,6 +107,6 @@ networks:
 
 | Tool | Connection |
 |------|-----------|
-| Meltano | `${IP}:5499` — taps industry databases |
+| Ingestion (Airflow) | `grocery_ingest_api` DAG — paginated reads from grocery's Verisim API and source database into the EDW raw schemas |
 | CloudBeaver | Pre-configured connections for all industry sources |
-| OpenMetadata | Registered as per-industry database services |
+| dbt Docs | `http://${IP}:8082` — model lineage and column docs for `data-lab/airflow/dbt/grocery/` |
