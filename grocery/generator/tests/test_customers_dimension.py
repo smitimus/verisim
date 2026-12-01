@@ -153,11 +153,13 @@ def test_no_customer_is_left_without_a_household():
 def test_a_household_never_holds_more_cards_than_it_has_people():
     """`household_size >= len(member_ids)` — the dimension must not contradict itself.
 
-    This is `SEMA-14` in the live integrity harness. It is asserted here
-    because it is the one property of the draw that the planner has to *fix
-    up* rather than merely respect: a household that collected three cards
-    cannot keep a drawn size of one, so the planner raises the size instead of
-    dropping a card or leaving the row self-contradictory.
+    This is **not** an integrity-harness assertion — `cross_schema_integrity.py`
+    does not read `pos.customers` at all (the ids `SEMA-14` / `SEMA-15` are the
+    vendor layer's; see docs/cross_schema_relationship_map.md §3a). It is
+    asserted here because it is the one property of the draw that the planner
+    has to *fix up* rather than merely respect: a household that collected
+    three cards cannot keep a drawn size of one, so the planner raises the size
+    instead of dropping a card or leaving the row self-contradictory.
     """
     cfg = Config()
     cfg.customers.multi_member_household_share = 1.0   # force grouping
@@ -651,7 +653,12 @@ def test_backfill_customers_is_idempotent_on_a_live_db(live_conn):
 
 
 def test_live_dimension_has_no_cardless_households_and_caps_hold(live_conn):
-    """`SEMA-14` / `SEMA-15` as executable SQL against the real data."""
+    """The household invariants as executable SQL against the real data.
+
+    No integrity-harness assertion covers them (`SEMA-14` / `SEMA-15` are the
+    vendor layer's, see docs/cross_schema_relationship_map.md §3a), so this is
+    the only sweep that reads a live data dir.
+    """
     with live_conn.cursor() as cur:
         cur.execute("""
             SELECT c.customer_id, c.household_size, lm.card_count

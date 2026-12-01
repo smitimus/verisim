@@ -2,7 +2,7 @@
 
 **Ticket:** Verisim #11 — Cross-schema data connectivity & referential integrity
 **Status:** API exposure ✅ · Validation harness ✅ · Map doc ✅ · Data-lab re-ingest ⏳
-**Last updated:** 2026-10-03 (t_2ffb43a0 — customer dimension, §3a)
+**Last updated:** 2026-11-30 (t_05b7c92e — §3a: the dimension is pinned by its FK and by `test_customers_dimension.py`, not by an integrity assertion)
 
 This is the canonical map of how the grocery generator's schemas join to one
 another, plus the integrity assertions that prove those joins resolve. It is the
@@ -142,8 +142,13 @@ The link is `pos.loyalty_members.customer_id`, **nullable and NOT unique**:
 
 `household_size` is the household's **size**, not its card count, so it is
 legitimately larger: the children and students in the household never signed
-up. Both directions of that relationship are cross-table and therefore not
-covered by any FK or CHECK, so the harness asserts them explicitly.
+up. The card→household arrow is a real FK
+(`pos.loyalty_members.customer_id REFERENCES pos.customers(customer_id)`,
+`loyalty_members_customer_id_fkey`), so Postgres enforces that half on a data
+dir built from the current `schema.sql` (see the migration note below for the
+dirs that predate it). `household_size >= card count` cannot be a `CHECK` — it
+reads a second table — so it is a property of the generator's planner, and the
+tests named below are what keep it true.
 
 **Deliberately NOT columns** (both are a `LEFT JOIN` from
 `pos.loyalty_members`, and a stored copy would go stale the moment a second
@@ -156,8 +161,8 @@ far beyond adding a dimension — and would make the dimension the same size as
 the fact table it was supposed to describe. The mart joins
 `transactions → loyalty_members → customers`.
 
-Two further properties the harness pins because the generator, not the
-database, is what makes them true:
+Two further properties the generator, not the database, has to make true —
+pinned in `tests/test_customers_dimension.py`, not in the SQL harness:
 
 * **Attributes are drawn conditionally on the segment.** Every segment carries
   its own age-band and household-size distribution (`SEGMENTS` in
@@ -168,17 +173,29 @@ database, is what makes them true:
   first `member_id`. A restart or a re-seed reproduces the same profile; a
   segment that shifts between loads cannot support a cohort at all.
 
-| Assertion | Rule |
+| Where it is pinned today | What it asserts |
 |---|---|
-| `HARD-29` | `pos.loyalty_members.customer_id` resolves to a `pos.customers` row |
-| `SEMA-14` | a household's `household_size` is **not less than** the number of loyalty cards it holds |
-| `SEMA-15` | every loyalty card resolves to a household — a dimension with holes is not a dimension |
+| `schema.sql` — `pos.loyalty_members.customer_id REFERENCES pos.customers(customer_id)` (`loyalty_members_customer_id_fkey`) | a card's household exists; `test_customer_fk_is_nullable_and_not_unique` keeps the link nullable and non-unique |
+| `tests/test_customers_dimension.py`, DB-free over `plan_households` | `test_every_card_lands_in_exactly_one_household`, `test_no_customer_is_left_without_a_household`, `test_a_household_never_holds_more_cards_than_it_has_people` (`household_size >= card count`), `test_household_ids_and_profiles_are_stable_across_runs` |
+| `tests/test_customers_dimension.py`, live DB (skipped when none is reachable) | `test_backfill_customers_brings_an_old_data_dir_up_to_date` (every card linked after the boot sequence), `test_backfill_customers_is_idempotent_on_a_live_db`, `test_live_dimension_has_no_cardless_households_and_caps_hold` (the `household_size >= card count` sweep and the no-unlinked-card sweep) |
+| `grocery/api/tests/test_customers_dimension.py`, live image | `test_household_size_never_exceeds_its_card_count` and `test_every_served_household_has_at_least_one_card` — the same invariants over the rollup a mart reads, filters and all |
 
-Verified against a real postgres (400 seeded cards): **289 households**, 82 of
-them holding more than one card, mean `household_size` 2.57, none over the cap,
-all six segments present, and all three assertions returning zero rows. A
-second backfill creates nothing; re-planning the same cards reproduces the
-dimension exactly.
+**Nothing in the SQL integrity harness asserts this dimension.**
+`cross_schema_integrity.py` contains no reference to `pos.customers`,
+`household_size` or `loyalty_members.customer_id` (`grep -c` is 0 for all
+three), so a green integrity sweep says nothing about whether the dimension is
+whole. The ids this section used to carry belong to the vendor layer and are
+documented there (*Vendors, short-ships and credit memos*): `HARD-29` asserts
+`inv.products.supplier_id → inv.suppliers`, `SEMA-14` the short-ship vendor
+check and `SEMA-15` the short-ship/fulfillment-line quantity check. If a
+whole-data-dir SQL sweep of the card→household arrow is wanted, it is a new
+assertion with its own id and card — do not re-point those three at the
+dimension.
+
+Measured on the two live data dirs (2026-11-30): test/107 holds **5,389**
+households and 7,163 cards, dev/106 **6,578** and 7,989 — zero unlinked cards
+and zero households holding more cards than people on either. A second backfill
+creates nothing; re-planning the same cards reproduces the dimension exactly.
 
 **Migration note.** A `schema.sql` change only reaches a *fresh* bootstrap, so
 `models/customers.py` carries an `IF NOT EXISTS` copy of the DDL and an
