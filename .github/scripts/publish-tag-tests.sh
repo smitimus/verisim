@@ -236,15 +236,32 @@ if [ -z "${PUBLISH_TAG_TESTS_CHILD:-}" ]; then
     bash "${0}" "${REPO}" > "${AMBIENT_OUT}" 2>&1
   ambient_rc=$?
   ambient_summary="$(grep -E '^publish-tag-tests: ' "${AMBIENT_OUT}" | tail -1)"
+  # Read the child's output BEFORE deleting it. This file used to be removed one
+  # line above the FAIL-line grep, so grep exited 2 ("No such file or directory"),
+  # `! grep` was therefore true unconditionally and the clause could never fail —
+  # all it did was scatter a `grep:` line through the blocking job's log
+  # (t_f9d451fc). `|| true` keeps "no match" (exit 1) from being read as an error;
+  # grep -c still prints its count.
+  ambient_fail_lines="$(grep -cE '^  FAIL' "${AMBIENT_OUT}" || true)"
   rm -f "${AMBIENT_OUT}"
 
+  # Two independent readings of the same fact, because `ambient_rc` alone is not
+  # the claim. The child's own summary must report `0 failed`, AND no per-case
+  # verdict line may read FAIL: if a future change decouples the exit status from
+  # the FAIL counter, the summary check still catches it (t_f9d451fc).
+  ambient_failed="$(printf '%s\n' "${ambient_summary}" \
+    | sed -nE 's/^publish-tag-tests: [0-9]+ passed, ([0-9]+) failed[[:space:]]*$/\1/p')"
+
   # The child's own count is one lower (it skips this case), so compare the
-  # OUTCOME and the per-case verdict lines, not the summary string verbatim.
-  if [ "${ambient_rc}" -eq 0 ] && ! grep -qE '^  FAIL' "${AMBIENT_OUT}"; then
+  # OUTCOME, the child's failed count and the per-case verdict lines — not the
+  # summary string verbatim.
+  if [ "${ambient_rc}" -eq 0 ] \
+     && [ "${ambient_failed}" = "0" ] \
+     && [ "${ambient_fail_lines}" = "0" ]; then
     ok "the result is identical under an ambient REGISTRY_IMAGE (${ambient_summary})"
   else
     bad "the result is identical under an ambient REGISTRY_IMAGE" \
-        "with REGISTRY_IMAGE exported: rc=${ambient_rc} '${ambient_summary}'. This harness must pin every input, or CI fails for reasons unrelated to the convention."
+        "with REGISTRY_IMAGE exported: rc=${ambient_rc}, '${ambient_summary}', ${ambient_fail_lines} per-case FAIL line(s). This harness must pin every input, or CI fails for reasons unrelated to the convention."
   fi
 fi
 

@@ -15,6 +15,7 @@ import importlib.util
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1249,6 +1250,150 @@ def test_publish_tag_gate_catches_a_pyproject_drift(tmp_path):
     pyproject.write_text(drifted)
 
     assert check.main(tree) != 0, "a VERSION/pyproject drift must fail the gate"
+
+
+# ── publish-tag-tests.sh case 7: the ambient-environment assertion ───────────
+
+# The two forms of case 7's condition. The fixed one reads the child's summary
+# AND its per-case verdict lines; the pre-fix one greps the transcript with `!`
+# after `rm -f` deleted it, so grep exits 2 and the clause is true whatever the
+# child printed (t_f9d451fc). Both are here so the teeth case can plant the
+# pre-fix form and require a green — a test that only ever sees the fixed body
+# cannot show that it detects the defect.
+_PTT_FIXED_CLAUSE = (
+    '  if [ "${ambient_rc}" -eq 0 ] \\\n'
+    '     && [ "${ambient_failed}" = "0" ] \\\n'
+    '     && [ "${ambient_fail_lines}" = "0" ]; then'
+)
+_PTT_PREFIXED_CLAUSE = (
+    '  if [ "${ambient_rc}" -eq 0 ] && ! grep -qE \'^  FAIL\' "${AMBIENT_OUT}"; then'
+)
+
+# Child transcripts the stubbed `bash` prints instead of re-running the harness.
+_PTT_CLEAN_CHILD = "  PASS  an innocent case\npublish-tag-tests: 19 passed, 0 failed\n"
+_PTT_FAIL_LINE_CHILD = (
+    "  PASS  an innocent case\n"
+    "  FAIL  a case the child itself reported as failing\n"
+    "publish-tag-tests: 19 passed, 0 failed\n"
+)
+_PTT_FAIL_SUMMARY_CHILD = "  PASS  an innocent case\npublish-tag-tests: 19 passed, 1 failed\n"
+
+
+def _ptt_stub_bash(tmp_path):
+    """A PATH entry whose `bash` fakes ONLY the harness's re-entry of itself.
+
+    Case 7 runs the harness again as a child; that child is the thing under
+    test, so it is replaced. Every other `bash` call (the fixtures' runs of
+    compute-push-tags.sh) is delegated to the real interpreter, or cases 1-6
+    would be faked as well and the harness would be green for no reason.
+    """
+    real = shutil.which("bash")
+    assert real, "bash is required to run the tag harness"
+    stub_dir = tmp_path / "ptt_stub_bin"
+    stub_dir.mkdir(exist_ok=True)
+    stub = stub_dir / "bash"
+    stub.write_text(
+        "#!/bin/bash\n"
+        'if [ -n "${PTT_FAKE_CHILD:-}" ] && [ "$1" = "${PTT_HARNESS:-}" ]; then\n'
+        '  cat "${PTT_FAKE_CHILD}"\n'
+        "  exit 0\n"
+        "fi\n"
+        f'exec {shlex.quote(real)} "$@"\n',
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    return stub_dir, real
+
+
+def _ptt_run_in_ambient_mode(tmp_path, tree, child_output, tag):
+    """Run the harness with its own child re-entry stubbed to `child_output`."""
+    harness = tree / ".github" / "scripts" / "publish-tag-tests.sh"
+    stub_dir, real = _ptt_stub_bash(tmp_path)
+    child = tmp_path / f"ptt_child_{tag}.out"
+    child.write_text(child_output, encoding="utf-8")
+    env = dict(os.environ)
+    env["PATH"] = f"{stub_dir}{os.pathsep}{env.get('PATH', '')}"
+    env["PTT_FAKE_CHILD"] = str(child)
+    env["PTT_HARNESS"] = str(harness)
+    return subprocess.run(
+        [real, str(harness), str(tree)], capture_output=True, text=True, env=env,
+    )
+
+
+def _ptt_mini_tree(tmp_path, name):
+    """Only what publish-tag-tests.sh reads: the two scripts plus VERSION."""
+    tree = tmp_path / name
+    (tree / ".github" / "scripts").mkdir(parents=True)
+    for script in ("compute-push-tags.sh", "publish-tag-tests.sh"):
+        shutil.copy2(REPO / ".github" / "scripts" / script,
+                     tree / ".github" / "scripts" / script)
+    shutil.copy2(REPO / "VERSION", tree / "VERSION")
+    return tree
+
+
+def test_ambient_environment_case_catches_a_failing_child(tmp_path):
+    """RED: case 7 must go red on a child that prints FAIL while exiting 0.
+
+    The case ran `rm -f "${AMBIENT_OUT}"` one line above the `grep` that read
+    that file, so grep exited 2 ("No such file or directory"), `! grep` was true
+    unconditionally, and the "no per-case FAIL lines" half of the assertion
+    could never fail. It was rc=0 / 20-of-20 green, so the only visible symptom
+    was a `grep:` line leaking into the blocking job's log (t_f9d451fc). The
+    suite's final `[ "${FAIL}" -eq 0 ]` covers the case today, but a change that
+    decouples the exit status from the FAIL counter would leave the clause
+    silently vacuous — so it is asserted here, against a child that is deliberately
+    contradictory: a FAIL line, and rc 0.
+
+    This is the shape a stub `bash` on a PATH prefix exists for. The last block
+    is the teeth: the same fixture against the pre-fix condition must stay GREEN,
+    because a test that cannot distinguish the two bodies proves nothing.
+    """
+    harness = REPO / ".github" / "scripts" / "publish-tag-tests.sh"
+
+    # The fixture must not be why the case fails: a clean child is 20/20, and
+    # no `grep: … No such file or directory` line appears anywhere.
+    clean = _ptt_run_in_ambient_mode(tmp_path, REPO, _PTT_CLEAN_CHILD, "clean")
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+    assert "publish-tag-tests: 20 passed, 0 failed" in clean.stdout, clean.stdout
+    assert "No such file or directory" not in clean.stdout + clean.stderr, (
+        "the harness must not grep a file it has already deleted (t_f9d451fc):\n"
+        + clean.stdout + clean.stderr
+    )
+
+    # A FAIL verdict line with rc=0 — only the per-case clause can catch it.
+    noisy = _ptt_run_in_ambient_mode(tmp_path, REPO, _PTT_FAIL_LINE_CHILD, "fail_line")
+    assert noisy.returncode != 0, (
+        "case 7 stayed green on a child that printed a FAIL line while exiting 0: "
+        "the assertion is dead again (t_f9d451fc)\n" + noisy.stdout
+    )
+    assert ("  FAIL  the result is identical under an ambient REGISTRY_IMAGE"
+            in noisy.stdout), noisy.stdout
+
+    # The child's own summary is read independently. This is the future change
+    # the card names: rc decoupled from the FAIL counter.
+    summary = _ptt_run_in_ambient_mode(
+        tmp_path, REPO, _PTT_FAIL_SUMMARY_CHILD, "fail_summary")
+    assert summary.returncode != 0, (
+        "case 7 accepted a child whose summary says '1 failed'\n" + summary.stdout
+    )
+
+    # TEETH: plant the pre-fix condition and require the SAME fixture to pass.
+    tree = _ptt_mini_tree(tmp_path, "repo_pre_fix_ambient")
+    victim = tree / ".github" / "scripts" / "publish-tag-tests.sh"
+    original = victim.read_text(encoding="utf-8")
+    mutated = original.replace(_PTT_FIXED_CLAUSE, _PTT_PREFIXED_CLAUSE)
+    assert mutated != original, (
+        "the pre-fix condition must actually be planted — the harness's case 7 "
+        "block no longer contains:\n" + _PTT_FIXED_CLAUSE
+    )
+    victim.write_text(mutated, encoding="utf-8")
+    dead = _ptt_run_in_ambient_mode(tmp_path, tree, _PTT_FAIL_LINE_CHILD, "dead")
+    assert dead.returncode == 0, (
+        "the pre-fix body must stay green on this fixture — that is the defect "
+        "(an assertion that cannot fail); if it goes red, the assertions above "
+        "are not measuring the FAIL-line clause\n" + dead.stdout
+    )
+    assert "publish-tag-tests: 20 passed, 0 failed" in dead.stdout, dead.stdout
 
 
 # ── the dev UI host port default (t_09b6db23) ──────────────────────────────
