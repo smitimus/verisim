@@ -1048,6 +1048,50 @@ No further serializer changes are required for #26–#31.
 (ids `HARD-*`, `SEMA-*`, `TIME-*`). 22 of them carry a `note` explaining the
 failure they exist for.
 
+### A backfill pass asserts its own ledger before it hands back to realtime (t_b7250ae4)
+
+The harness used to be **only** a test: nothing ran it on a live data dir except a
+human or a data-lab card that thought to. That is how a 30-day backfill on a
+pre-`5849c64` image left ~300 members' first priced ledger row anchored outside
+their opening `bonus` row on both slots (25,236 / 38,387 `HARD-42` rows, 302 / 300
+members), and the first process to notice was data-lab's, days later and after a
+repair script. `verify_raw_vs_source` cannot catch that class — the EDW mirrors a
+broken source faithfully — and the dbt test only fires once the pipeline runs.
+
+`grocery/generator/integrity.py` closes it: the last statement of
+`main.run_backfill` is `integrity.require_clean_pass(conn)`, which
+
+* loads the assertions **by id** from `tests/cross_schema_integrity.py` — the
+  shipped spec the committed `.sql` is generated from — and runs `HARD-42` and
+  `HARD-43` verbatim, so re-basing an assertion re-bases the guard in the same
+  commit and there is no second copy to drift;
+* logs the verdict at INFO on a clean pass (`Backfill pass verified: HARD-42 0,
+  HARD-43 0 — 0 offenders`) and raises `BackfillIntegrityError` with the counts
+  and up to five offending rows at ERROR on a non-zero one, i.e. **the pass
+  fails**;
+* raises — never returns "clean" — when it cannot run (an assertion id that is
+  not in the spec, an unloadable spec). A guard that compares nothing and answers
+  zero is the t_f75fda11 defect class.
+
+Two placement rules are load-bearing and pinned by
+`tests/test_backfill_integrity_guard.py`:
+
+* it runs **after** `SET mode = 'realtime'`. Raising before that transition
+  leaves the state in `backfill` with the range already exhausted, so the main
+  loop re-enters `run_backfill` on every tick forever — a wedge, not a report. As
+  it is, the raise reaches the loop's handler, which logs it and keeps ticking:
+  the data dir is still served, and the ledger that could not be repaired by
+  re-running the pass is named instead of silently accepted;
+* it runs **after** `pos.settle_loyalty_ledger`, because it is judging the chain
+  that settle just wrote.
+
+A broken chain the settle *can* repair (a seam inside the pass window) therefore
+passes: the settle rewrites it and the guard measures the result. What the guard
+cannot repair it reports — a seam whose anchor is outside the window, a
+same-instant `pt_id` order the re-derivation cannot reproduce, an interpolation
+alleged by a row the pass never touched.
+
+
 ### A re-generated day must not accumulate its own ledger (t_7e719944)
 
 `inv.sku_demand_daily` is written with an ACCUMULATING upsert —

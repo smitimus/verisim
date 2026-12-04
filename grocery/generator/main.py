@@ -67,6 +67,7 @@ from models import hr, pos, timeclock, ordering, fulfillment, transport, invento
 from models import shrinkage, promotions, scheduling, returns, online
 from models import weather, customers, suppliers
 import contract
+import integrity
 import schema_reconcile as reconcile
 from elasticity import seed_elasticity_columns
 from scenarios.scenario_engine import get_scenario_context, get_active_scenario_names
@@ -1554,6 +1555,21 @@ def run_backfill(conn, cfg, state, locations, employees, departments,
         """)
     conn.commit()
     log.info("Backfill complete — transitioning to realtime.")
+
+    # ---- The pass-end integrity guard (t_b7250ae4) -------------------------
+    # The pass has just re-derived the loyalty chain and is handing the data
+    # dir back to realtime. Ask the HARNESS's own predicate whether the chain it
+    # left is the chain it describes (integrity.py loads the assertions by id
+    # from tests/cross_schema_integrity.py, so a re-based assertion re-bases
+    # this too) and FAIL THE PASS on a non-zero count.
+    #
+    # Deliberately after the transition above: a settled ledger cannot be
+    # repaired by re-running the pass, and raising before it would leave
+    # `mode = 'backfill'` with the range already exhausted, so the main loop
+    # would re-enter run_backfill every tick forever — a silent wedge instead
+    # of a reported failure. Here the raise reaches the loop's handler, which
+    # logs it (with the counts and sample rows) and carries on ticking realtime.
+    integrity.require_clean_pass(conn)
 
 
 # ---------------------------------------------------------------------------
