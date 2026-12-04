@@ -29,12 +29,42 @@
 # and the reason is legible in the log. It exits non-zero only when it cannot decide
 # (the VERSION file is missing or the ancestry check errored) — that is a real fault.
 #
+# WHICH HOST PUBLISHES (t_e9b274b6). TWO hosts run this workflow and only one of them
+# holds the Docker Hub credential:
+#
+#   * the internal source (Gitea) — every main push lands here automatically. It has
+#     no DOCKER_* secret, so a release-shaped push used to go publish=true and die at
+#     the credential guard. That is a correct refusal in the wrong place: a red `main`
+#     after every release, on the source of truth, for a credential that host will
+#     never hold.
+#   * the public GitHub mirror — the operator's reconcile of it, and the host the
+#     credential lives on.
+#
+# So the release decision is split from the host decision, and this script makes both:
+#
+#   PUBLISH_HERE=true    this host publishes (the escape hatch if the credential is
+#                        ever mirrored onto the internal source)
+#   PUBLISH_HERE=false   this host never publishes
+#   unset                the PUBLIC MIRROR publishes — github.com. Any other server
+#                        URL is the internal source and HOLDS with a notice.
+#   no server URL at all -> publish. A host we cannot identify keeps the old, loud
+#                        behaviour: a missing signal must never turn a real release
+#                        into a green no-op (the t_44f5663e failure class).
+#
+# A release-shaped push on a host that does not publish is emitted as
+# publish=false with `publishes_elsewhere=true`, which the workflow turns into a
+# single notice naming where the image actually goes. The credential guard itself is
+# untouched: on the publishing host an absent credential still FAILS the run.
+#
 # usage: bash .github/scripts/publish-gate.sh <base-sha> <head-sha> <ref> <event>
 #   base/head  the push range (github.event.before / github.sha)
 #   ref        GITHUB_REF, e.g. refs/heads/main or refs/tags/v1.3.4
 #   event      GITHUB_EVENT_NAME, e.g. push or pull_request
+#   env        GITHUB_SERVER_URL / GITHUB_API_URL identify the host;
+#              PUBLISH_HERE (repository variable) overrides the identification
 #
 # outputs (GITHUB_OUTPUT): publish=true|false  reason=<short>  version=<n>
+#                          publishes_elsewhere=true|false
 # exit  0 = a decision was reached (check `publish`)
 # exit  1 = could not decide — the workflow should FAIL rather than guess
 set -uo pipefail
@@ -48,13 +78,55 @@ REPO="${GITHUB_REPOSITORY:-}"
 API="${GITHUB_API_URL:-https://api.github.com}"
 VERSION_FILE="VERSION"
 
-emit() { # publish reason version
+emit() { # publish reason version [publishes_elsewhere]
   {
     echo "publish=${1}"
     echo "reason=${2}"
     echo "version=${3:-none}"
+    echo "publishes_elsewhere=${4:-false}"
   } >>"${GITHUB_OUTPUT:-/dev/stdout}"
   echo "publish-gate: publish=${1} reason=${2} version=${3:-none}"
+}
+
+# --- which host is this? (§WHICH HOST PUBLISHES above) -------------------------------
+# Two independent signals identify the host, and neither is required to be present:
+# GITHUB_SERVER_URL (act_runner and GitHub both export it) and GITHUB_API_URL (the
+# script already reads it for the ancestry call). A self-hosted source exports its own
+# host in both; the public mirror exports github.com / api.github.com.
+HOST_URL="${GITHUB_SERVER_URL:-}"
+if [ -z "$HOST_URL" ]; then
+  HOST_URL="${GITHUB_API_URL:-}"
+  case "$HOST_URL" in
+    */api/v1) HOST_URL="${HOST_URL%/api/v1}" ;;
+  esac
+fi
+HOST_URL="${HOST_URL%/}"
+
+publishes_here() {
+  case "${PUBLISH_HERE:-}" in
+    true|TRUE|True|1)  return 0 ;;   # explicit: this host publishes
+    false|FALSE|False|0) return 1 ;; # explicit: this host never publishes
+  esac
+  case "$HOST_URL" in
+    "")                                  return 0 ;;  # unidentified -> publish (loud)
+    https://github.com|https://api.github.com) return 0 ;;  # the public mirror
+    *)                                   return 1 ;;  # a self-hosted/internal source
+  esac
+}
+
+# Printed on EVERY run, before any decision: a reader (agent or human) should never
+# have to infer from a red job which host the workflow thought it was on.
+if publishes_here; then
+  HERE=true
+else
+  HERE=false
+fi
+echo "publish-gate: host=${HOST_URL:-unknown} publishing_host=${HERE} PUBLISH_HERE=${PUBLISH_HERE:-<unset>}"
+
+# A release-shaped push that this host is not the publisher for: a HOLD, not a failure,
+# with the one fact a reader needs (where the image does go) in the reason.
+emit_release_elsewhere() { # reason version
+  emit false "${1} — this host is not the publishing host; the public GitHub mirror builds and pushes the image" "${2}" true
 }
 
 # --- a pull request never publishes -------------------------------------------------
@@ -65,10 +137,17 @@ if [ "$EVENT" = "pull_request" ]; then
 fi
 
 # --- a v* tag is an explicit release act: publish, naming the version ----------------
+# On a host that does not publish it is still a release act — it just belongs to the
+# mirror, so it HOLDS with publishes_elsewhere rather than going red for a credential
+# this host does not hold (t_e9b274b6).
 if [ "${REF#refs/tags/}" != "$REF" ]; then
   TAG="${REF#refs/tags/}"
   case "$TAG" in
-    v*) emit true "version tag ${TAG} is an explicit release" "${TAG#v}" ;;
+    v*) if publishes_here; then
+          emit true "version tag ${TAG} is an explicit release" "${TAG#v}"
+        else
+          emit_release_elsewhere "version tag ${TAG} is an explicit release" "${TAG#v}"
+        fi ;;
     *)  emit false "tag ${TAG} is not a v* release tag" "" ;;
   esac
   exit 0
@@ -136,5 +215,13 @@ if [ "$CUR" = "$PREV" ]; then
   exit 0
 fi
 
-emit true "VERSION ${PREV:-none} -> ${CUR} in this push, and the commit is on the public mirror" "$CUR"
+# The reason states only what was measured. The earlier text claimed "and the commit
+# is on the public mirror" even on a main push, where the ancestry check is by design
+# inconclusive (see above) — a log line that asserts an unverified fact is the same
+# defect class this gate exists to prevent.
+if publishes_here; then
+  emit true "VERSION ${PREV:-none} -> ${CUR} in this push" "$CUR"
+else
+  emit_release_elsewhere "VERSION ${PREV:-none} -> ${CUR} in this push" "$CUR"
+fi
 exit 0

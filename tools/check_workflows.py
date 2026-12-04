@@ -9,7 +9,10 @@ parses every workflow and asserts the shape the release contract depends on:
   disables a step;
 * the credential guard is present and is NOT gated on the secret being non-empty —
   the t_44f5663e regression, where a publish reported success while publishing
-  nothing for three weeks.
+  nothing for three weeks;
+* the release/host split is declared (t_e9b274b6): the gate receives PUBLISH_HERE, a
+  release held for the mirror becomes a notice rather than a red job, and the
+  "not a release" notice does not fire on a release.
 
 Usage:  python tools/check_workflows.py <checkout>
 """
@@ -101,6 +104,63 @@ def main(root: pathlib.Path | None = None) -> int:
             rc = 1
         else:
             print(f"{name}: OK — credential guard present and not value-gated")
+
+        # ── the release/host split is DECLARED, not left to a red job (t_e9b274b6) ──
+        # Two hosts run this workflow and only the public GitHub mirror holds the Docker
+        # Hub credential. A release push on the other host used to go red at the
+        # credential guard after every release — on the source of truth, chasing a secret
+        # it will never have. `publish-gate.sh` now emits `publishes_elsewhere` and the
+        # job turns it into one notice naming the mirror. Three ways to lose that, all
+        # silent without this check:
+        #   * the gate stops receiving PUBLISH_HERE, so the host's own declaration
+        #     cannot override the identification;
+        #   * the notice step disappears — a green hold with no explanation, which is
+        #     the "green publish that published nothing" failure class wearing a
+        #     different hat;
+        #   * the plain "held — not a release" notice starts firing on a release too,
+        #     printing two contradictory lines about the same push.
+        gate_step = next((s for s in publish_steps
+                          if isinstance(s, dict) and s.get("id") == "gate"), None)
+        if gate_step is None:
+            print(f"{name}: FAIL — the publish job has no `id: gate` step, so no "
+                  f"`steps.gate.outputs.*` consumer can ever be true (t_e9b274b6)")
+            rc = 1
+        elif "vars.PUBLISH_HERE" not in str(gate_step.get("env") or {}):
+            print(f"{name}: FAIL — the gate step does not pass PUBLISH_HERE "
+                  f"(${{{{ vars.PUBLISH_HERE }}}}); the host that publishes cannot "
+                  f"declare itself (t_e9b274b6)")
+            rc = 1
+        else:
+            print(f"{name}: OK — the gate step receives PUBLISH_HERE")
+
+        elsewhere_notice = next(
+            (s for s in publish_steps
+             if isinstance(s, dict)
+             and "publishes_elsewhere == 'true'" in str(s.get("if") or "")
+             and "::notice" in str(s.get("run") or "")),
+            None,
+        )
+        if elsewhere_notice is None:
+            print(f"{name}: FAIL — no publish step turns "
+                  f"`steps.gate.outputs.publishes_elsewhere == 'true'` into a notice. "
+                  f"A release held for the mirror then passes with no line saying where "
+                  f"it is published — the t_e9b274b6 symptom with the red removed and "
+                  f"nothing put in its place.")
+            rc = 1
+        else:
+            print(f"{name}: OK — a held release says where it is published instead")
+
+        held = next((s for s in publish_steps
+                     if isinstance(s, dict) and "Publishing held" in str(s.get("name") or "")),
+                    None)
+        if held is not None and "publishes_elsewhere" not in str(held.get("if") or ""):
+            print(f"{name}: FAIL — the `Publishing held — not a release` notice also "
+                  f"fires on a release held for the mirror (its `if:` does not exclude "
+                  f"publishes_elsewhere), so the log carries two contradictory lines "
+                  f"about one push (t_e9b274b6)")
+            rc = 1
+        elif held is not None:
+            print(f"{name}: OK — the not-a-release notice does not fire on a release")
 
         # ── the standalone-image job must not run on pull requests ──────────
         # t_19eb986e: a ~1 GB image plus a multi-GB buildx builder state, per run,

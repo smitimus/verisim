@@ -310,6 +310,10 @@ jobs:
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
+          # The gate also decides WHICH HOST publishes (t_e9b274b6). Only the public
+          # GitHub mirror holds the Docker Hub credential, so a release push on the
+          # internal source holds with a notice naming the mirror instead of going red.
+          PUBLISH_HERE: ${{ vars.PUBLISH_HERE }}
         run: |
           bash .github/scripts/publish-gate.sh \
             "${{ github.event.before }}" "${{ github.sha }}" \
@@ -378,9 +382,21 @@ jobs:
           cache-from: type=gha
 
       - name: Publishing held — not a release
-        if: github.event_name != 'pull_request' && steps.gate.outputs.publish != 'true'
+        if: github.event_name != 'pull_request' && steps.gate.outputs.publish != 'true' && steps.gate.outputs.publishes_elsewhere != 'true'
         run: |
           echo "::notice title=Docker Hub publishing held::${GATE_REASON}. Gitea is the source of truth and this commit landed there automatically; the public GitHub mirror is published separately by the operator, and Docker Hub follows only a versioned release."
+        env:
+          GATE_REASON: ${{ steps.gate.outputs.reason }}
+
+      # A release-shaped push on a host that does not hold the publishing credential is
+      # a declared HOLD, not a failure (t_e9b274b6). Before this step, every release left
+      # `main` red here at `Require publish credentials`, for a secret this host does not
+      # have. One line now says where the image actually goes; the refusal is unchanged on
+      # the publishing host.
+      - name: Publishing happens on the public mirror
+        if: github.event_name != 'pull_request' && steps.gate.outputs.publishes_elsewhere == 'true'
+        run: |
+          echo "::notice title=Docker Hub publishing happens on the public mirror::${GATE_REASON}. Nothing is published from this run; a versioned release is built and pushed from the public GitHub mirror, which holds the Docker Hub credential. Set the PUBLISH_HERE repository variable to 'true' here only if this host should hold that credential and publish."
         env:
           GATE_REASON: ${{ steps.gate.outputs.reason }}
 

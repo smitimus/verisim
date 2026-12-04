@@ -324,6 +324,35 @@ def test_workflows_gate_publish_on_both_test_jobs():
     assert check.main() == 0
 
 
+# ── the release/host split (t_e9b274b6) ─────────────────────────────────────
+# A release push on the host that does not hold the Docker Hub credential used to
+# leave that host's `main` red at the credential guard after every release. The gate
+# now splits "is this a release?" from "is this host the publisher?" and the job turns
+# the second answer into one notice. Each of the three ways to lose that is asserted
+# here, because all three pass CI silently and only show up as a confusing run later.
+
+@pytest.mark.parametrize("before, after, why", [
+    ("PUBLISH_HERE: ${{ vars.PUBLISH_HERE }}", "PUBLISH_HERE: ''",
+     "the gate stops receiving the host's own declaration"),
+    ("steps.gate.outputs.publishes_elsewhere == 'true'",
+     "steps.gate.outputs.publish == 'never'",
+     "the notice naming where a held release is published was removed"),
+    ("&& steps.gate.outputs.publishes_elsewhere != 'true'", "",
+     "the not-a-release notice also fires on a held release"),
+])
+def test_publish_host_split_has_teeth(tmp_path, capsys, before, after, why):
+    """RED: each way of dropping the declared host split must fail the checker."""
+    check = _load("check_workflows")
+    tree = _mini_tree(tmp_path, "repo_host_split")
+    assert check.main(tree) == 0, "the unmutated copy must pass"
+    wf = _grocery_workflow(tree)
+    text = wf.read_text()
+    assert before in text, f"plant target not found ({why}): {before!r}"
+    wf.write_text(text.replace(before, after, 1))
+    assert check.main(tree) == 1, f"the gate must fail when {why}"
+    capsys.readouterr()
+
+
 # ── the CI Python toolchain gate (t_e5f25a7c) ───────────────────────────────
 # A setup-python@v5 3.11 download that silently failed left the runner image's
 # system Python 3.12 as `python`, and the next step's `pip install` died with
@@ -792,9 +821,20 @@ jobs:
   publish:
     needs: [test, integration]
     steps:
+      - name: Publish gate — is this a release?
+        id: gate
+        env:
+          PUBLISH_HERE: ${{ vars.PUBLISH_HERE }}
+        run: bash .github/scripts/publish-gate.sh "" "" "" push
       - name: Require publish credentials
         run: |
           if [ -z "${DOCKER_USERNAME}" ]; then exit 1; fi
+      - name: Publishing held — not a release
+        if: steps.gate.outputs.publish != 'true' && steps.gate.outputs.publishes_elsewhere != 'true'
+        run: echo "held"
+      - name: Publishing happens on the public mirror
+        if: steps.gate.outputs.publishes_elsewhere == 'true'
+        run: echo "::notice title=mirror::the public GitHub mirror publishes this release"
 """
 
 # Everything the three new checks are supposed to catch, in one file: the image
