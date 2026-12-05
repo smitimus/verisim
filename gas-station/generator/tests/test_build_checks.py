@@ -945,6 +945,49 @@ def test_workflows_checker_bans_a_second_publish_target(tmp_path, capsys):
     assert "logs in to registry" in out, out
 
 
+_HUB_ONLY_WORKFLOW = _CLEAN_WORKFLOW.replace(
+    "      - name: Publishing held — not a release\n",
+    "      - name: Mirror the image to a second registry\n"
+    "        if: steps.gate.outputs.publish == 'true'\n"
+    "        uses: docker/login-action@v3\n"
+    "        with:\n"
+    "          registry: ghcr.io\n"
+    "          username: ${{ github.actor }}\n"
+    "          password: ${{ secrets.GITHUB_TOKEN }}\n"
+    "      - name: Publishing held — not a release\n",
+    1,
+)
+
+
+def test_workflows_checker_bans_a_non_hub_login_target(tmp_path, capsys):
+    """RED: a gated login to ANY non-Hub registry must fail, ghcr/quay included.
+
+    The host check once allowlisted ghcr.io and quay.io, so a second publish
+    target could be re-added with no `REGISTRY_*` variable anywhere and the
+    guard still printed OK (review round 1 on t_563c72f1). Docker Hub is the only
+    target the release contract names, so the allowlist is Hub-only. The login
+    step here is gated exactly as the t_c8e6edbe rule requires, so the registry
+    host is the ONLY reason this file may fail.
+    """
+    check = _load("check_workflows")
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "clean.yml").write_text(_CLEAN_WORKFLOW)
+
+    assert check.main(tmp_path) == 0, "the unmutated workflow must pass"
+    capsys.readouterr()
+
+    assert _HUB_ONLY_WORKFLOW != _CLEAN_WORKFLOW, "the mutation must be planted"
+    (wf_dir / "regressed.yml").write_text(_HUB_ONLY_WORKFLOW)
+    assert check.main(tmp_path) == 1, (
+        "a gated docker/login-action to ghcr.io must fail: Docker Hub is the only "
+        "publish target (t_563c72f1)"
+    )
+    out = capsys.readouterr().out
+    assert "logs in to registry 'ghcr.io'" in out, out
+    assert "second publish target" in out, out
+
+
 # ── the runner's disk: reclaim before build, own leftovers after (t_66c9f612) ──
 
 _DISK_REGRESSED_WORKFLOW = """\

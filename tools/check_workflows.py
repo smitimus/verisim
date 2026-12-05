@@ -17,9 +17,11 @@ parses every workflow and asserts the shape the release contract depends on:
   `publish` that logs in, builds, tags, pushes, verifies or spends DOCKER_* requires
   `steps.gate.outputs.publish == 'true'` — otherwise a Gitea release is red again at the
   credential guard, which is the step t_e9b274b6 moved it away from;
-* no workflow carries a SECOND publish target (t_563c72f1): the estate registry is
-  LAN-only and unreachable from GitHub-hosted CI, so its variables and login step
-  must not survive anywhere.
+* no workflow carries a SECOND publish target (t_563c72f1): Docker Hub is the only
+  target the release contract names, so a `REGISTRY_*` variable or a
+  `docker/login-action` step pointing at ANY registry other than Docker Hub must not
+  survive anywhere (ghcr.io and quay.io included — an "allowlist" of other hosts is
+  a second target with a friendlier name).
 
 Usage:  python tools/check_workflows.py <checkout>
 """
@@ -161,6 +163,13 @@ def main(root: pathlib.Path | None = None) -> int:
         #
         # Comment lines are exempt: the workflow explains WHY the second registry
         # went away, and naming the variables it used is history, not wiring.
+        #
+        # The login-host list is Docker Hub and nothing else. It used to accept
+        # ghcr.io/quay.io, which made "one publish target" false exactly where it
+        # is doctrine: a gated `docker/login-action` to either host left this
+        # check at rc 0 (review round 1 on t_563c72f1). A second registry is a
+        # second registry whatever its name; if one is ever wanted, the contract
+        # changes first and this list changes with it.
         second_registry = re.compile(r"REGISTRY_(?:NAME|IMAGE|USERNAME|PASSWORD)|vars\.REGISTRY_")
         text = path.read_text(encoding="utf-8")
         sr_hits = [
@@ -175,7 +184,7 @@ def main(root: pathlib.Path | None = None) -> int:
                 with_ = step.get("with") or {}
                 if "login-action" in str(step.get("uses") or "") and "registry" in with_:
                     host = str(with_.get("registry") or "")
-                    if host not in ("docker.io", "https://index.docker.io", "ghcr.io", "quay.io"):
+                    if host not in ("docker.io", "https://index.docker.io"):
                         sr_hits.append(f"job {job_name!r} logs in to registry {host!r}")
         if sr_hits:
             print(f"{name}: FAIL — this workflow still carries a second publish "
