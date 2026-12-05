@@ -373,7 +373,7 @@ jobs:
 
       # A release-shaped push on a host that does not hold the publishing credential is
       # a declared HOLD, not a failure (t_e9b274b6). Before this step, every release left
-      # `main` red here at `Require publish credentials`, for a secret this host does not
+      # `main` red here at `Require Docker Hub credentials`, for a secret this host does not
       # have. One line now says where the image actually goes; the refusal is unchanged on
       # the publishing host.
       - name: Publishing happens on the public mirror

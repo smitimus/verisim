@@ -898,6 +898,49 @@ def test_workflows_checker_catches_the_pr_build_and_localhost_regressions(tmp_pa
     assert "load: true" in out, out
 
 
+# ── one publish target: the estate registry cannot come back (t_563c72f1) ────
+# The second registry is LAN-only and every job runs on GitHub-hosted CI, so a
+# step that logs in to it can only time out — after the Hub push. Removing the
+# step is not enough on its own: the check must fail if a variable or a login
+# step ever reappears, or "removed" degrades to "unset this week".
+
+_SECOND_REGISTRY_WORKFLOW = _CLEAN_WORKFLOW.replace(
+    "  publish:\n    needs: [test, integration]\n    steps:\n",
+    "  publish:\n    needs: [test, integration]\n    env:\n"
+    "      REGISTRY_IMAGE: ${{ vars.REGISTRY_IMAGE }}\n    steps:\n",
+    1,
+).replace(
+    "      - name: Publishing held — not a release\n",
+    "      - name: Log in to our registry\n"
+    "        uses: docker/login-action@v3\n"
+    "        with:\n"
+    "          registry: ${{ env.REGISTRY_NAME }}\n"
+    "          username: ${{ env.REGISTRY_USERNAME }}\n"
+    "          password: ${{ env.REGISTRY_PASSWORD }}\n"
+    "      - name: Publishing held — not a release\n",
+    1,
+)
+
+
+def test_workflows_checker_bans_a_second_publish_target(tmp_path, capsys):
+    """RED: the pre-removal registry wiring must be caught, by name."""
+    check = _load("check_workflows")
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "clean.yml").write_text(_CLEAN_WORKFLOW)
+
+    assert check.main(tmp_path) == 0, "the unmutated workflow must pass"
+    assert "Docker Hub is the only publish target" in capsys.readouterr().out
+
+    assert _SECOND_REGISTRY_WORKFLOW != _CLEAN_WORKFLOW, "the mutation must be planted"
+    (wf_dir / "regressed.yml").write_text(_SECOND_REGISTRY_WORKFLOW)
+    assert check.main(tmp_path) == 1, "a second registry in the workflow must fail"
+    out = capsys.readouterr().out
+    assert "second publish target" in out, out
+    assert "REGISTRY_IMAGE" in out, out
+    assert "logs in to registry" in out, out
+
+
 # ── the runner's disk: reclaim before build, own leftovers after (t_66c9f612) ──
 
 _DISK_REGRESSED_WORKFLOW = """\
@@ -1236,10 +1279,16 @@ def test_publish_tag_gate_has_teeth(tmp_path):
     assert check.main(tree) == 0, "the unmutated copy must pass"
 
     workflow = tree / ".github" / "workflows" / "verisim-grocery.yml"
-    workflow.write_text(workflow.read_text().replace(
-        'bash .github/scripts/compute-push-tags.sh >> "$GITHUB_OUTPUT"',
-        'echo "tags=${IMAGE_NAME}:latest,${IMAGE_NAME}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"',
-    ))
+    original = workflow.read_text()
+    mutated = original.replace(
+        'OUT="$(bash .github/scripts/compute-push-tags.sh)"',
+        'echo "tags=${IMAGE_NAME}:latest,${IMAGE_NAME}:${GITHUB_SHA}"',
+    )
+    # A mutation that changes nothing proves nothing (t_f6ce3eed): the compute
+    # step has been reworded before, and a silent no-op here reads as "the gate
+    # missed it" rather than "the plant never happened".
+    assert mutated != original, "the SHA-only mutation must actually be planted"
+    workflow.write_text(mutated)
     assert check.main(tree) != 0, (
         "an inlined :${GITHUB_SHA} tag computation must fail the gate — that is "
         "the t_4b05829c bug (18 of 28 registry tags were bare SHAs)"
@@ -1406,7 +1455,7 @@ def test_ambient_environment_case_catches_a_failing_child(tmp_path):
         "case 7 stayed green on a child that printed a FAIL line while exiting 0: "
         "the assertion is dead again (t_f9d451fc)\n" + noisy.stdout
     )
-    assert ("  FAIL  the result is identical under an ambient REGISTRY_IMAGE"
+    assert ("  FAIL  the result is identical under a hostile ambient environment"
             in noisy.stdout), noisy.stdout
 
     # The child's own summary is read independently. This is the future change

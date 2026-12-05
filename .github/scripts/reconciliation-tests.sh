@@ -1,21 +1,29 @@
 #!/usr/bin/env bash
 # =============================================================================
-# The reconciliation gate for t_e1b1de67.
+# The single-registry publish gate (t_563c72f1, replacing the t_e1b1de67 shape).
 #
-# PR #9 (t_ff5a70ec) and PR #11 (t_4b05829c) each rewrote the publish job's tag
-# and push steps in .github/workflows/verisim-grocery.yml. They were COMPLEMENTARY
-# — #9 decided WHERE the image goes, #11 decided WHAT the tags are called — but
-# they occupied the same hunk, and both bodies were valid YAML. So a merge of the
-# second would have silently discarded half of the first: either the version tag
-# (a main push back to :${GITHUB_SHA}, which is what t_4b05829c exists to fix) or
-# the second registry (Docker Hub only, which is what left data-lab's digest pin
-# unresolvable for hours in t_3f078e61).
+# What this asserts, and why it is a harness rather than a comment:
 #
-# A merge-conflict resolution would NOT have surfaced that: both bodies parse. So
-# this asserts the SHAPE of the merged result — the behaviour of BOTH cards — by
-# running the shipped workflow and the shipped scripts, not by reading the diff.
+# Docker Hub is the ONLY publish target (Chris, 2026-11-29). A second, estate-
+# hosted registry used to be an option in this workflow, driven by repository
+# variables; it cannot work from GitHub-hosted CI (LAN-only, no self-hosted
+# runner — measured in t_523adf8d), and with the variables unset it merely
+# no-opped. "Removed" has to mean *no code path*, not "a variable that happens
+# to be empty", because the next person to set that variable would otherwise
+# re-arm a release that dies after the Hub push.
 #
-# Each section is a claim either PR made. If a future edit drops one, this fails.
+# So this checks the SHAPE of the shipped workflow and scripts:
+#
+#   1. tags come from the one shared script, and nothing computes them inline;
+#   2. a main push emits exactly latest + version + sha, all on the Hub image,
+#      and a v* tag push adds exactly its git tag name;
+#   3. no shipped file mentions the second registry's variables or a second
+#      registry login — with a mutation case proving that check has teeth;
+#   4. the credential gate survives, is Docker-Hub-only, and does not re-grow a
+#      second-registry requirement;
+#   5. the artifact verification step survives and reads the ref the tag step
+#      actually emits (a renamed output key would pass vacuously otherwise);
+#   6. the old *dual-registry* verifier is gone, so no step can call it again.
 #
 # Usage: bash .github/scripts/reconciliation-tests.sh [checkout]
 # Exit:  0 = every claim holds, 1 = a claim is broken.
@@ -25,15 +33,15 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO="${1:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
 WF="${REPO}/.github/workflows/verisim-grocery.yml"
-COMPUTE="${SCRIPT_DIR}/compute-push-tags.sh"
-VERIFY="${SCRIPT_DIR}/verify-release-in-both-registries.sh"
-GATE_TESTS="${SCRIPT_DIR}/credential-gate-tests.sh"
+COMPUTE="${REPO}/.github/scripts/compute-push-tags.sh"
+VERIFY="${REPO}/.github/scripts/verify-release-published.sh"
+GATE_TESTS="${REPO}/.github/scripts/credential-gate-tests.sh"
+SCRIPTS_DIR="${REPO}/.github/scripts"
 
 PASS=0
 FAIL=0
 SHA=0123456789abcdef0123456789abcdef01234567
-# Fixture registry path — placeholder host, see credential-gate-tests.sh.
-REG="${REGISTRY_IMAGE:-registry.example.invalid/example/verisim-grocery}"
+HUB_IMAGE="smiti/verisim-grocery"
 
 ok()  { PASS=$((PASS + 1)); printf '  PASS  %s\n' "$1"; return 0; }
 bad() { FAIL=$((FAIL + 1)); printf '  FAIL  %s\n' "$1"; [ $# -gt 1 ] && printf '        %s\n' "$2"; return 0; }
@@ -62,12 +70,50 @@ step_block() { printf '%s\n' "${STEPS}" | awk -v want="$1" '
   inblk { print }
 '; }
 
-has_step() { printf '%s\n' "${STEPS}" | grep -qx "===STEP=== $1"; }
+# NO `printf … | grep -q` here, on purpose. That idiom fails in exactly the way
+# pitfall 27 describes: `grep -q` exits at the FIRST match, a still-running writer
+# then dies of SIGPIPE, and `set -o pipefail` reports the PIPELINE as failed — so a
+# step that IS in the list reads as missing. It bit this harness on 2026-12-04: the
+# `Require Docker Hub credentials` step matched ~40% into a multi-KB STEPS buffer,
+# printf was killed, and the claim failed intermittently while its sibling
+# `step_block`-based claims (awk reads every byte) passed. Bash case matching has no
+# writer to kill.
+has_step() {
+  case $'\n'"${STEPS}" in
+    *$'\n'"===STEP=== $1"$'\n'*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
-echo "reconciliation gate — both PRs' behaviour survives the merge (t_e1b1de67)"
+field() { printf '%s\n' "$1" | grep "^$2=" | head -1 | cut -d= -f2-; }
+
+# Membership in a COMMA-separated list, tested by exact element comparison rather
+# than by substring, and WITHOUT a `| tr | grep -q` pipeline.
+#
+# That is not a style preference. ubuntu-latest moved 24.04 -> 26.04 on
+# 2026-11-15, and 26.04 ships uutils coreutils: `grep -q` exits at the FIRST
+# match, the still-running `tr` then writes into a closed pipe and dies of
+# SIGPIPE, and `set -o pipefail` reports the PIPELINE as failed — so a ref that
+# IS in the list reads as missing, and which refs are lost depends on scheduling.
+# Measured on the shipped construct: 19-22 passed / 1-4 failed per run, with
+# PIPESTATUS "0 141 0" (t_a96f7f37). Splitting the list in bash removes the
+# pipeline, so there is nothing left to race.
+has_tag() {  # has_tag <tag-list> <full-ref>
+  local list="$1"
+  grep -qxF "$2" <<< "${list//,/$'\n'}"
+}
+
+echo "reconciliation gate — Docker Hub is the only publish target (t_563c72f1)"
 echo
 
-# ── Claim 1 (t_4b05829c): a main push publishes the TRACKED VERSION ─────────
+run_compute() {  # run_compute <ref> <ref_name> [extra env assignments...]
+  local ref="$1" name="$2"; shift 2
+  env REPO_ROOT="${REPO}" IMAGE_NAME="${HUB_IMAGE}" \
+      GITHUB_REF="${ref}" GITHUB_REF_NAME="${name}" GITHUB_SHA="${SHA}" \
+      "$@" bash "${COMPUTE}" 2>"${TMP}/err"
+}
+
+# ── Claim 1: the workflow computes tags through the shared script ───────────
 if grep -q "compute-push-tags.sh" "${WF}"; then
   ok "the workflow computes tags through the shared script"
 else
@@ -75,268 +121,209 @@ else
       "no compute-push-tags.sh reference — tags are being computed inline again"
 fi
 
-run_compute() {  # run_compute <ref> <ref_name> [extra env assignments...]
-  local ref="$1" name="$2"; shift 2
-  env REPO_ROOT="${REPO}" IMAGE_NAME=smiti/verisim-grocery \
-      GITHUB_REF="${ref}" GITHUB_REF_NAME="${name}" GITHUB_SHA="${SHA}" \
-      "$@" bash "${COMPUTE}" 2>"${TMP}/err"
-}
-
-MAIN_OUT="$(run_compute refs/heads/main main REGISTRY_IMAGE="${REG}" REQUIRE_SECOND_REGISTRY=true)"
-field() { printf '%s\n' "${MAIN_OUT}" | grep "^$1=" | head -1 | cut -d= -f2-; }
-
-# Membership in a COMMA-separated list, tested by exact element comparison rather
-# than by substring. Two earlier attempts were wrong in instructive ways:
-#
-#   * matching against the whole stdout passes on `version_ref=…:1.3.4` even when
-#     the tag was deleted from the push — it hides the very mutation it must
-#     catch; and
-#   * wrapping the list in `:` delimiters and globbing `*":needle,"*` never
-#     matches, because the character before an element is a COMMA, not a colon.
-#
-# So: split on commas and ask whether one element equals the needle.
-#
-# NO `| tr | grep -q` PIPELINE — and that is not a style preference. ubuntu-latest
-# moved 24.04 -> 26.04 on 2026-11-15, and 26.04 ships uutils coreutils: its
-# `tr` is `tr (uutils coreutils) 0.10.0`. `grep -q` exits at the FIRST match, the
-# still-running `tr` then writes into a closed pipe and dies of SIGPIPE, and
-# `set -o pipefail` reports the PIPELINE as failed — so a ref that IS in the list
-# reads as missing, and which refs are lost depends on scheduling.
-#
-# Measured on the shipped construct (t_a96f7f37), six runs of this script in
-# `ubuntu:26.04`: 19-22 passed / 1-4 failed, with the instrumentation showing
-# PIPESTATUS "0 141 0" for every false negative — grep matched (0), tr was
-# killed (141). On `ubuntu:24.04` (GNU tr) the same script is 23/0. Splitting
-# the list in bash removes the pipeline, so there is nothing left to race.
-has_tag() {  # has_tag <full-ref>
-  local list
-  list="$(field tags)"
-  grep -qxF "$1" <<< "${list//,/$'\n'}"
-}
-
-if [ -n "$(field version)" ]; then
-  ok "a main push emits a tracked version ($(field version))"
-else
-  bad "a main push emits a tracked version" "no version= field; main is back to SHA-only tags"
-fi
-
-# The version tag must be on BOTH registries. Before the merge it existed only on
-# the Hub; after it, the vocabulary is identical on both sides.
-if has_tag "smiti/verisim-grocery:$(field version)"; then
-  ok "the version tag is on Docker Hub"
-else
-  bad "the version tag is on Docker Hub" "not in the pushed tag list: $(field tags)"
-fi
-if has_tag "${REG}:$(field version)"; then
-  ok "the version tag is ALSO on our registry (the merge's whole point)"
-else
-  bad "the version tag is ALSO on our registry" \
-      "the second registry has no version tag — the two PRs' tag schemes did not merge. tags=$(field tags)"
-fi
-
-# `latest` must survive on the Hub: `switch.sh release` pulls it, and it is what
-# was frozen at 1.3.2 during the era when a green job published nothing.
-if has_tag "smiti/verisim-grocery:latest"; then
-  ok "latest is still published on Docker Hub"
-else
-  bad "latest is still published on Docker Hub" "not in the pushed tag list: $(field tags)"
-fi
-
-# The commit tag rides on both sides: the Hub ref is what the in-CI verifier keys
-# off, and the Gitea one is the tag a data-lab re-pin names.
-if has_tag "smiti/verisim-grocery:${SHA}" && has_tag "${REG}:${SHA}"; then
-  ok "the commit tag is on both registries (traceability, and the re-pin name)"
-else
-  bad "the commit tag is on both registries" "missing from: $(field tags)"
-fi
-
-# ── Claim 2 (t_ff5a70ec): the push reaches BOTH registries ─────────────────
-# The workflow must reference REGISTRY_IMAGE, and it must NOT name the internal host:
-# this repository is a public mirror and Chris's standing rule (2026-10-04) is that the
-# internal Git host never appears in it. The value comes from a repository VARIABLE.
-#
-# The absence check is VALUES-driven and names no host. It used to assemble the hostname
-# at runtime out of split string fragments — so that the assertion would not match its own
-# source. The side effect was to publish the hostname into the public mirror in a form that
-# no plain grep and no added-line scanner flags: the rule was satisfied to the letter while
-# being broken in fact, and it also made "grep for the host" useless as a measurement. So
-# the check is now:
-#   1. every registry value in the workflow is a `${{ vars.… }}` reference — a literal is
-#      precisely the disclosure the rule forbids; and
-#   2. when a registry host IS configured for the run, it must not appear in the workflow
-#      or a sibling script. The comparison value comes from $REGISTRY_NAME, so this file
-#      names no host either, and with the Hub-only default there is nothing to look for.
-if grep -q "vars.REGISTRY_IMAGE" "${WF}" && grep -q "REGISTRY_IMAGE" "${WF}"; then
-  ok "the workflow reads REGISTRY_IMAGE from a repository variable"
-else
-  bad "the workflow reads REGISTRY_IMAGE from a repository variable" "no \${{ vars.REGISTRY_IMAGE }} reference"
-fi
-
-literal_reg=$(grep -nE '^[[:space:]]*(REGISTRY_NAME|REGISTRY_IMAGE):' "${WF}" | grep -v 'vars\.REGISTRY_' || true)
-# A public registry may be named literally; only the estate's own host may not.
-literal_login=$(grep -nE '^[[:space:]]*registry:' "${WF}" \
-  | grep -v 'env\.REGISTRY_NAME' \
-  | grep -vE 'registry:[[:space:]]*(docker\.io|https://index\.docker\.io|ghcr\.io|quay\.io)[[:space:]]*$' || true)
-if [ -z "${literal_reg}" ] && [ -z "${literal_login}" ]; then
-  ok "every registry value is a variable reference, never a literal"
-else
-  bad "every registry value is a variable reference, never a literal" \
-      "a registry is named inline: ${literal_reg} ${literal_login}"
-fi
-
-if [ -n "${REGISTRY_NAME:-}" ]; then
-  if grep -rqF -- "${REGISTRY_NAME}" "${WF}" "${SCRIPT_DIR}" 2>/dev/null; then
-    bad "the configured registry host is not named in the publish path" \
-        "REGISTRY_NAME appears in ${WF} or a sibling script"
-  else
-    ok "the configured registry host is not named in the publish path"
-  fi
-else
-  ok "no registry host configured for this run (Hub-only default); literal check only"
-fi
-
-if has_step "Log in to our registry"; then
-  ok "the workflow logs in to our registry"
-else
-  bad "the workflow logs in to our registry" "no second login step — a push there cannot authenticate"
-fi
-
-if [ -n "$(field registry_tags)" ]; then
-  ok "the script emits the second registry's refs"
-else
-  bad "the script emits the second registry's refs" "no registry_tags= field"
-fi
-
-# One buildx push carrying every tag is what makes both registries hold the SAME
-# index digest. Two pushes would produce two indexes and break every digest pin.
-push_step="$(step_block "Push to both registries")"
-if printf '%s' "${push_step}" | grep -q "steps.meta.outputs.tags" \
-   && printf '%s' "${push_step}" | grep -q "push: true"; then
-  ok "ONE push carries all the tags (one index digest in both registries)"
-else
-  bad "ONE push carries all the tags" "the push step no longer takes the combined tag list"
-fi
-
-# ── Claim 3 (t_ff5a70ec): the FOUR-secret credential gate survives ──────────
-if has_step "Require publish credentials"; then
-  ok "the four-secret credential gate is present"
-else
-  bad "the four-secret credential gate is present" "the gate step was renamed or dropped"
-fi
-
-gate="$(step_block "Require publish credentials")"
-missing_from_gate=""
-for v in DOCKER_USERNAME DOCKER_PASSWORD REGISTRY_USERNAME REGISTRY_PASSWORD; do
-  printf '%s' "${gate}" | grep -q "$v" || missing_from_gate="${missing_from_gate} ${v}"
-done
-if [ -z "${missing_from_gate}" ]; then
-  ok "the gate names all four secrets (not a DOCKER_*-only gate)"
-else
-  bad "the gate names all four secrets" "absent from the gate:${missing_from_gate}"
-fi
-
-# A two-secret gate is the exact regression that would let a half-publish through,
-# so the harness that proves the gate's behaviour runs here too.
-if [ -x "${GATE_TESTS}" ] || [ -f "${GATE_TESTS}" ]; then
-  if bash "${GATE_TESTS}" >"${TMP}/gate.log" 2>&1; then
-    ok "the gate harness passes ($(grep -oE '[0-9]+ passed, [0-9]+ failed' "${TMP}/gate.log" | tail -1))"
-  else
-    bad "the gate harness passes" "$(tail -3 "${TMP}/gate.log")"
-  fi
-fi
-
-# ── Claim 4 (t_ff5a70ec): the in-CI verification step survives ────────────
-if has_step "Verify the release is in both registries at one digest"; then
-  ok "the in-CI digest verification step survives"
-else
-  bad "the in-CI digest verification step survives" "the verification step was dropped — a green job would no longer prove anything"
-fi
-
-if [ -f "${VERIFY}" ]; then
-  ok "verify-release-in-both-registries.sh ships ($(wc -l < "${VERIFY}") lines)"
-else
-  bad "verify-release-in-both-registries.sh ships" "the file is missing"
-fi
-
-# The verifier reads back what the tag step emitted. If those keys were renamed
-# on one side only, the step would run with empty refs and pass vacuously — the
-# same class of bug as a green publish that published nothing.
-verify_step="$(step_block "Verify the release is in both registries at one digest")"
-missing_refs=""
-for k in hub_ref registry_ref; do
-  printf '%s' "${verify_step}" | grep -q "steps.meta.outputs.${k}" \
-    || missing_refs="${missing_refs} ${k}"
-done
-if [ -z "${missing_refs}" ]; then
-  ok "the verifier reads back the refs the tag step emits"
-else
-  bad "the verifier reads back the refs the tag step emits" "not consumed:${missing_refs}"
-fi
-
-for k in hub_ref registry_ref; do
-  if printf '%s\n' "${MAIN_OUT}" | grep -q "^${k}="; then
-    ok "the script emits ${k}"
-  else
-    bad "the script emits ${k}" "the verification step would pass an empty ref"
-  fi
-done
-
-# ── Claim 5 (this card): no tag computation is left in the workflow ────────
-# The reason this card exists. Any line in the workflow that builds a tag from
-# the ref or the sha is a second owner of a tag name, which is how the two PRs
-# came to overwrite each other in the first place.
-inline="$(grep -nE '^\s*(hub_tags|registry_tags|tags)=' "${WF}" \
-          | grep -vE 'compute-push-tags|^\s*#' || true)"
+# Any line in the workflow that builds a tag from the ref or the sha is a second
+# owner of a tag name, which is how two PRs once overwrote each other (t_e1b1de67).
+inline="$(grep -nE '^\s*(tags|hub_tags|registry_tags)=' "${WF}" \
+          | grep -v 'compute-push-tags' || true)"
 if [ -z "${inline}" ]; then
   ok "no inline tag computation remains in the workflow"
 else
   bad "no inline tag computation remains in the workflow" "${inline}"
 fi
 
-# And the guard that makes a lost REGISTRY_IMAGE loud rather than a Hub-only push.
-#
-# Asserted by EXIT CODE, twice. Reading stdout instead would be satisfied by a
-# script that printed the tag list and *then* died, and by one that died with the
-# old tags already on stdout — so a removal of the guard reads as a pass. The
-# check is: it fails when the registry is REQUIRED, and it succeeds when the image
-# is Hub-only. Both halves matter, because a guard that always fires would break
-# gas-station.
-guarded() {  # guarded -> 0 when the script REFUSES an unset REGISTRY_IMAGE
-  REGISTRY_IMAGE= REQUIRE_SECOND_REGISTRY=true \
-    REPO_ROOT="${REPO}" IMAGE_NAME=smiti/verisim-grocery \
-    GITHUB_REF=refs/heads/main GITHUB_REF_NAME=main GITHUB_SHA="${SHA}" \
-    bash "${COMPUTE}" >"${TMP}/guarded.out" 2>"${TMP}/guarded.err"
-}
-
-if guarded; then
-  bad "an unset REGISTRY_IMAGE is refused when the registry is required" \
-      "the script exited 0 and would have published to Docker Hub only — the four-secret credential gate would still have passed, so a lost env var becomes a silent half-publish"
+# ── Claim 2: the tag vocabulary, and it names one registry ──────────────────
+MAIN_OUT="$(run_compute refs/heads/main main)"; main_rc=$?
+if [ "${main_rc}" -eq 0 ]; then
+  ok "a main push computes tags (exit 0)"
 else
-  if grep -q "REGISTRY_IMAGE" "${TMP}/guarded.err"; then
-    ok "an unset REGISTRY_IMAGE is refused, naming REGISTRY_IMAGE"
-  else
-    bad "an unset REGISTRY_IMAGE is refused, naming REGISTRY_IMAGE" \
-        "it failed without saying which variable was missing"
-  fi
-  # A refusal must not also leak a Hub-only tag list — a caller that ignores the
-  # exit code would then publish exactly what the guard exists to prevent.
-  if [ -n "$(grep '^tags=' "${TMP}/guarded.out")" ]; then
-    bad "a refused publish emits no tag list" \
-        "stdout still carried $(grep '^tags=' "${TMP}/guarded.out")"
-  else
-    ok "a refused publish emits no tag list (nothing to publish by accident)"
-  fi
+  bad "a main push computes tags" "$(cat "${TMP}/err")"
 fi
 
-# A Hub-only image (gas-station) must still publish: the guard is opt-in.
-if REGISTRY_IMAGE= REQUIRE_SECOND_REGISTRY=false \
-   REPO_ROOT="${REPO}" IMAGE_NAME=smiti/verisim-gas-station \
-   GITHUB_REF=refs/heads/main GITHUB_REF_NAME=main GITHUB_SHA="${SHA}" \
-   bash "${COMPUTE}" >"${TMP}/hubonly.out" 2>/dev/null \
-   && grep -q '^tags=' "${TMP}/hubonly.out"; then
-  ok "a Hub-only image still publishes (gas-station is unaffected)"
+MAIN_TAGS="$(field "${MAIN_OUT}" tags)"
+if [ -n "$(field "${MAIN_OUT}" version)" ]; then
+  ok "a main push emits a tracked version ($(field "${MAIN_OUT}" version))"
 else
-  bad "a Hub-only image still publishes" "the second-registry guard leaked into the Hub-only path"
+  bad "a main push emits a tracked version" "no version= field; main is back to SHA-only tags"
+fi
+
+for want in "${HUB_IMAGE}:latest" "${HUB_IMAGE}:${SHA}" \
+            "${HUB_IMAGE}:$(field "${MAIN_OUT}" version)"; do
+  if has_tag "${MAIN_TAGS}" "${want}"; then
+    ok "a main push includes ${want#${HUB_IMAGE}:}"
+  else
+    bad "a main push includes ${want}" "not in the pushed tag list: ${MAIN_TAGS}"
+  fi
+done
+
+# Exactly three refs on a main push: latest + sha + version. A fourth would be a
+# vestige of the second registry's tag vocabulary (the UTC dev- tag lives there).
+main_count="$(printf '%s' "${MAIN_TAGS}" | awk -F, '{print NF}')"
+if [ "${main_count}" -eq 3 ]; then
+  ok "a main push pushes exactly 3 tags (latest + version + sha)"
+else
+  bad "a main push pushes exactly 3 tags" "got ${main_count}: ${MAIN_TAGS}"
+fi
+
+# EVERY ref must name the Hub image. Anything else is a second registry, which
+# cannot be reached from CI — the exact half-publish this card removes.
+off_hub=""
+IFS=',' read -r -a _refs <<< "${MAIN_TAGS}"
+for ref in "${_refs[@]}"; do
+  [ -z "${ref}" ] && continue
+  case "${ref}" in
+    "${HUB_IMAGE}":*) ;;
+    *) off_hub="${off_hub} ${ref}" ;;
+  esac
+done
+if [ -z "${off_hub}" ]; then
+  ok "every pushed ref is the Docker Hub image (no second registry in the push)"
+else
+  bad "every pushed ref is the Docker Hub image" "off-Hub refs:${off_hub}"
+fi
+
+TAG_OUT="$(run_compute "refs/tags/v$(field "${MAIN_OUT}" version)" "v$(field "${MAIN_OUT}" version)")"
+TAG_TAGS="$(field "${TAG_OUT}" tags)"
+if has_tag "${TAG_TAGS}" "${HUB_IMAGE}:v$(field "${MAIN_OUT}" version)"; then
+  ok "a v* tag push adds the git tag name (the historic v1.3.x shape)"
+else
+  bad "a v* tag push adds the git tag name" "tags=${TAG_TAGS}"
+fi
+tag_count="$(printf '%s' "${TAG_TAGS}" | awk -F, '{print NF}')"
+if [ "${tag_count}" -eq 4 ]; then
+  ok "a v* tag push pushes exactly 4 tags"
+else
+  bad "a v* tag push pushes exactly 4 tags" "got ${tag_count}: ${TAG_TAGS}"
+fi
+
+# ── Claim 3: the second registry is gone from the shipped text ──────────────
+# Scanned across the workflow and every shipped (non-test) script: a leftover
+# reference in a shared script is how a removed feature comes back. The *-tests.sh
+# harnesses are excluded because they are fixtures — they must be free to name the
+# shape they forbid — and this file is excluded for the same reason.
+SECOND_REGISTRY_PAT='REGISTRY_(NAME|IMAGE|USERNAME|PASSWORD)|vars\.REGISTRY_|Log in to our registry|verify-release-in-both-registries'
+scan_second_registry() {  # scan_second_registry <file> -> prints offending, non-comment lines
+  # Comment lines are history, not wiring: the workflow explains WHY the second
+  # registry was removed and names its variables while doing so. What must not
+  # exist is a line the runner would act on.
+  #
+  # `-H` forces the filename onto every hit: with a single file operand grep omits
+  # it, and then a finding reads as a bare line number with no file to open.
+  grep -HnE "${SECOND_REGISTRY_PAT}" "$1" 2>/dev/null \
+    | grep -vE ':[0-9]+:[[:space:]]*#' || true
+}
+
+offenders=""
+for f in "${WF}" "${SCRIPTS_DIR}"/*.sh; do
+  base="$(basename "${f}")"
+  case "${base}" in
+    *-tests.sh|reconciliation-tests.sh) continue ;;
+  esac
+  hits="$(scan_second_registry "${f}")"
+  [ -n "${hits}" ] && offenders="${offenders}
+${hits}"
+done
+if [ -z "${offenders}" ]; then
+  ok "no shipped workflow or script references a second registry"
+else
+  bad "no shipped workflow or script references a second registry" "${offenders}"
+fi
+
+# TEETH. The scan above is a grep; prove it fails on the shape it bans. This
+# fixture is the pre-removal login step, and it must be caught — otherwise the
+# clean result is silence, not evidence (t_2511b438's lesson).
+cat > "${TMP}/regressed-workflow.yml" <<'YAML'
+jobs:
+  publish:
+    steps:
+      - name: Log in to our registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY_NAME }}
+          username: ${{ env.REGISTRY_USERNAME }}
+          password: ${{ env.REGISTRY_PASSWORD }}
+YAML
+if [ -n "$(scan_second_registry "${TMP}/regressed-workflow.yml")" ]; then
+  ok "the second-registry scan has teeth (the pre-removal login step is caught)"
+else
+  bad "the second-registry scan has teeth" "the scan passed a fixture that still logs in to a second registry"
+fi
+
+# ── Claim 4: the credential gate survives, and it is Docker-Hub-only ────────
+if has_step "Require Docker Hub credentials"; then
+  ok "the Docker Hub credential gate is present"
+else
+  bad "the Docker Hub credential gate is present" "the gate step was renamed or dropped"
+fi
+
+gate="$(step_block "Require Docker Hub credentials")"
+missing_from_gate=""
+for v in DOCKER_USERNAME DOCKER_PASSWORD; do
+  printf '%s' "${gate}" | grep -q "${v}" || missing_from_gate="${missing_from_gate} ${v}"
+done
+if [ -z "${missing_from_gate}" ]; then
+  ok "the gate names both Docker Hub secrets"
+else
+  bad "the gate names both Docker Hub secrets" "absent from the gate:${missing_from_gate}"
+fi
+if [ -z "$(scan_second_registry <(printf '%s' "${gate}"))" ]; then
+  ok "the gate does not require a second registry's credential"
+else
+  bad "the gate does not require a second registry's credential" \
+      "the guard still reads a REGISTRY_* variable — that is a requirement for a target that does not exist"
+fi
+
+# A gate is only honest if its behaviour is measured, so the harness that runs
+# the shipped block runs here too.
+if [ -f "${GATE_TESTS}" ]; then
+  if bash "${GATE_TESTS}" >"${TMP}/gate.log" 2>&1; then
+    ok "the gate harness passes ($(grep -oE '[0-9]+ passed, [0-9]+ failed' "${TMP}/gate.log" | tail -1))"
+  else
+    bad "the gate harness passes" "$(tail -3 "${TMP}/gate.log")"
+  fi
+else
+  bad "the gate harness ships" "credential-gate-tests.sh is missing — the gate is unmeasured"
+fi
+
+# ── Claim 5: the artifact verification step survives ────────────────────────
+if has_step "Verify the release is on Docker Hub"; then
+  ok "the in-CI digest verification step survives"
+else
+  bad "the in-CI digest verification step survives" "the verification step was dropped — a green job would no longer prove anything"
+fi
+
+if [ -f "${VERIFY}" ]; then
+  ok "verify-release-published.sh ships ($(wc -l < "${VERIFY}") lines)"
+else
+  bad "verify-release-published.sh ships" "the file is missing"
+fi
+
+verify_step="$(step_block "Verify the release is on Docker Hub")"
+if printf '%s' "${verify_step}" | grep -q "steps.meta.outputs.hub_ref"; then
+  ok "the verifier reads back the ref the tag step emits"
+else
+  bad "the verifier reads back the ref the tag step emits" \
+      "no steps.meta.outputs.hub_ref consumer — the step would run with an empty ref and pass vacuously"
+fi
+
+if printf '%s\n' "${MAIN_OUT}" | grep -q "^hub_ref="; then
+  ok "the script emits hub_ref"
+else
+  bad "the script emits hub_ref" "the verification step would pass an empty ref"
+fi
+
+# A second argument would silently re-enable the dual comparison.
+if printf '%s' "${verify_step}" | grep -q "registry_ref"; then
+  bad "the verifier is called with ONE ref" "the step still passes registry_ref"
+else
+  ok "the verifier is called with ONE ref (nothing to compare against)"
+fi
+
+# ── Claim 6: the dual-registry verifier cannot be called again ──────────────
+if [ -e "${SCRIPT_DIR}/verify-release-in-both-registries.sh" ]; then
+  bad "the dual-registry verifier is removed" \
+      "verify-release-in-both-registries.sh still ships, so a step can reference the unreachable registry again"
+else
+  ok "the dual-registry verifier is removed"
 fi
 
 echo

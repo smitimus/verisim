@@ -12,7 +12,10 @@ parses every workflow and asserts the shape the release contract depends on:
   nothing for three weeks;
 * the release/host split is declared (t_e9b274b6): the gate receives PUBLISH_HERE, a
   release held for the mirror becomes a notice rather than a red job, and the
-  "not a release" notice does not fire on a release.
+  "not a release" notice does not fire on a release;
+* no workflow carries a SECOND publish target (t_563c72f1): the estate registry is
+  LAN-only and unreachable from GitHub-hosted CI, so its variables and login step
+  must not survive anywhere.
 
 Usage:  python tools/check_workflows.py <checkout>
 """
@@ -104,6 +107,41 @@ def main(root: pathlib.Path | None = None) -> int:
             rc = 1
         else:
             print(f"{name}: OK — credential guard present and not value-gated")
+
+        # ── ONE publish target: Docker Hub, and nothing else (t_563c72f1) ──────
+        # The estate registry is LAN-only; every job runs on GitHub-hosted CI with
+        # no self-hosted runner (t_523adf8d), so a step that authenticates to it or
+        # a ref that names it can only time out — and it does so AFTER the Hub
+        # push, which is the half-publish the credential gate exists to prevent.
+        # The removal is only real if no workflow can act on it again, so this is
+        # asserted over the whole file, including the job-level `env:` block.
+        #
+        # Comment lines are exempt: the workflow explains WHY the second registry
+        # went away, and naming the variables it used is history, not wiring.
+        second_registry = re.compile(r"REGISTRY_(?:NAME|IMAGE|USERNAME|PASSWORD)|vars\.REGISTRY_")
+        text = path.read_text(encoding="utf-8")
+        sr_hits = [
+            f"{lineno}: {line.strip()}"
+            for lineno, line in enumerate(text.splitlines(), 1)
+            if second_registry.search(line) and not line.lstrip().startswith("#")
+        ]
+        for job_name, job in jobs.items():
+            for step in job.get("steps") or []:
+                if not isinstance(step, dict):
+                    continue
+                with_ = step.get("with") or {}
+                if "login-action" in str(step.get("uses") or "") and "registry" in with_:
+                    host = str(with_.get("registry") or "")
+                    if host not in ("docker.io", "https://index.docker.io", "ghcr.io", "quay.io"):
+                        sr_hits.append(f"job {job_name!r} logs in to registry {host!r}")
+        if sr_hits:
+            print(f"{name}: FAIL — this workflow still carries a second publish "
+                  f"target. Docker Hub is the only target (t_563c72f1); the "
+                  f"estate registry is unreachable from GitHub-hosted CI "
+                  f"(t_523adf8d). Offending line(s): " + "; ".join(sr_hits))
+            rc = 1
+        else:
+            print(f"{name}: OK — Docker Hub is the only publish target")
 
         # ── the release/host split is DECLARED, not left to a red job (t_e9b274b6) ──
         # Two hosts run this workflow and only the public GitHub mirror holds the Docker

@@ -1,7 +1,7 @@
 """The publish-tag convention, asserted from the repo the CI job reads.
 
 `compute-push-tags.sh` decides what a release is called in the registry, and it
-is the only place that decision is made — both workflows call it. This module
+is the only place that decision is made — every workflow calls it. This module
 is the guard for the two ways that decision can rot:
 
 * a workflow stops calling the script and inlines its own tag computation
@@ -221,19 +221,22 @@ def main(root: pathlib.Path | None = None) -> int:
     else:
         print(f"OK — {proc.stdout.strip().splitlines()[-1]}")
 
-    # ── Both halves of the dual-registry/version merge are still intact ─────
+    # ── The publish contract's shape, asserted against the shipped tree ──────
     # This checker guards the tag NAMES (t_4b05829c). It cannot by itself see the
-    # dual-registry publish (t_ff5a70ec), because that lives in the workflow and
-    # the credential gate — and those two rewrote the same workflow hunk, so one
-    # of them could have been merged away without this file noticing (t_e1b1de67).
-    # reconciliation-tests.sh asserts both behaviours against the shipped
+    # publish STEP wiring — the credential gate, the single-registry push, the
+    # artifact verification — and those live in the same workflow hunk the tag
+    # step does, so one of them could be merged away without this file noticing
+    # (t_e1b1de67). reconciliation-tests.sh asserts them against the shipped
     # workflow and scripts, so run it here rather than leaving it as a script
-    # nobody ever executes.
+    # nobody ever executes. Since t_563c72f1 its central claim is the inverse of
+    # the one it was written for: Docker Hub is the ONLY target, and no workflow
+    # or shipped script may reference a second registry.
     reconciliation = root / ".github" / "scripts" / "reconciliation-tests.sh"
     if not reconciliation.exists():
-        print(f"FAIL — no {reconciliation.relative_to(root)}: the merge of the "
-              f"dual-registry publish and the tracked version tag has no gate, so "
-              f"one of them can be silently dropped again (t_e1b1de67)")
+        print(f"FAIL — no {reconciliation.relative_to(root)}: the publish "
+              f"workflow's single-registry shape (one push, one credential gate, "
+              f"one artifact verification) has no gate, so it can be silently "
+              f"undone again (t_e1b1de67, t_563c72f1)")
         rc = 1
     else:
         proc = subprocess.run(

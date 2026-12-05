@@ -14,28 +14,22 @@ on:
 
 env:
   IMAGE_NAME: smiti/verisim-grocery
-  # The second registry is an INTERNAL host and is deliberately NOT named here. This
-  # repository is a public mirror, and Chris's standing rule (2026-10-04) is that the
-  # internal Git host is never named in a public repo. The value comes from a repository
-  # VARIABLE instead, which lives in repo settings rather than in this tree:
+  # Docker Hub is the ONLY publish target (t_563c72f1, Chris 2026-11-29).
   #
-  #   Settings -> Secrets and variables -> Actions -> Variables
-  #     REGISTRY_NAME   e.g. <internal-host>
-  #     REGISTRY_IMAGE  e.g. <internal-host>/<owner>/verisim-grocery
+  # A second, estate-hosted registry used to be an option here, driven by the
+  # REGISTRY_NAME/REGISTRY_IMAGE repository variables. It cannot work as built:
+  # the registry is LAN-only and every job runs on GitHub-hosted `ubuntu-latest`
+  # with no self-hosted runner (measured in t_523adf8d — LAN hairpin 200, but
+  # 6/6 external probes time out and the Actions runner list is empty). With the
+  # variables unset it merely no-opped; with them set, every release would have
+  # died on a connect timeout *after* the Hub push, which is exactly the
+  # half-publish the credential gate exists to prevent.
   #
-  # Both are OPTIONAL. Empty means single-registry (Docker Hub only): the publish job
-  # skips the second login, the second push and the cross-registry digest comparison,
-  # still asserts that the Hub release actually landed, and says so in a notice — so
-  # the default is the safe one and this workflow stays public-safe with no
-  # configuration at all. Set them only on a private fork or a self-hosted runner where
-  # the internal host may be named.
-  #
-  # Why the indirection rather than a placeholder string: data-lab pins this image BY
-  # DIGEST, so a wrong or empty registry is a broken pull on every slot, not a cosmetic
-  # default. See docs/image-pins.lock. The digest is identical either way; only the host
-  # that serves it differs.
-  REGISTRY_NAME: ${{ vars.REGISTRY_NAME }}
-  REGISTRY_IMAGE: ${{ vars.REGISTRY_IMAGE }}
+  # So the second-registry path — its login, its tag refs, its digest comparison
+  # and its credential pair — is gone rather than parked. Mirrors into the estate
+  # are a separate operator-run copy job; they are not a CI concern. data-lab
+  # pins this image BY DIGEST from Docker Hub, and `docs/image-pins.lock` is the
+  # record it reads.
 
 jobs:
   test:
@@ -307,13 +301,13 @@ jobs:
         run: bash .github/scripts/reclaim-runner-disk.sh after "${{ env.IMAGE_NAME }}:${{ github.sha }}"
 
   publish:
-    name: Push to Docker Hub + our registry
+    name: Push to Docker Hub
     runs-on: ubuntu-latest
     needs: [test, integration]
     # Runs for a main/version-tag push (and publishes), and for a pull request, where it
     # deliberately skips publishing: a fork cannot see the repository secrets. Which of
     # the two branches this job takes is decided by the EVENT and never by whether the
-    # credential happens to be empty — see "Require publish credentials" below.
+    # credential happens to be empty — see "Require Docker Hub credentials" below.
     if: >-
       github.event_name == 'pull_request' ||
       (github.event_name == 'push' &&
@@ -321,8 +315,6 @@ jobs:
     env:
       DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
       DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
-      REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
-      REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
 
@@ -367,16 +359,18 @@ jobs:
         if: github.event_name != 'pull_request'
         run: bash .github/scripts/publish-gate-tests.sh
 
-      # BOTH credential pairs are required *when a second registry is configured*, and
-      # that is deliberate rather than strict: data-lab pins by digest, so a release
-      # that reaches Docker Hub but not the internal registry is unusable to every slot.
-      # That exact gap blocked data-dev's t_3f078e61 for hours on 2026-10-04 and needed
-      # a hand-mirror to clear (t_94476148). Half a publish is the failure mode this step
-      # exists to prevent, so the second pair is mandatory rather than best-effort:
-      # warn-and-skip is how the gap opened in the first place, and it happened twice in
-      # one day. With no REGISTRY_IMAGE configured there is nothing to half-publish, and
-      # the gate below requires no registry credentials at all.
-      - name: Require publish credentials
+      # The Docker Hub pair is the WHOLE credential requirement, because Docker Hub is
+      # the only publish target (t_563c72f1). A missing (or blank) secret is a failure
+      # that names itself, not a skip: between 2026-08-31 and 2026-09-21 a value-gated
+      # guard let `publish` report success while publishing nothing, and
+      # `smiti/verisim-grocery:latest` sat frozen at 1.3.2 (t_44f5663e).
+      #
+      # The second registry's REGISTRY_USERNAME/REGISTRY_PASSWORD pair used to be
+      # required here too — whenever REGISTRY_IMAGE was set — because a release that
+      # reached the Hub but not the estate was a half-publish. That target is gone, so
+      # its requirement is gone with it. The GitHub repo secrets still exist and are
+      # left alone; they are simply not read by any workflow any more.
+      - name: Require Docker Hub credentials
         if: github.event_name != 'pull_request' && steps.gate.outputs.publish == 'true'
         run: |
           missing=""
@@ -385,29 +379,11 @@ jobs:
               missing="${missing:+${missing}, }${var}"
             fi
           done
-          # The second registry is OPTIONAL and is not named in this public repo: it is
-          # configured with the REGISTRY_NAME/REGISTRY_IMAGE repository VARIABLES. With
-          # no REGISTRY_IMAGE there is nothing to half-publish, so its credentials are
-          # not required — and demanding them anyway is what made this workflow go red on
-          # a public mirror where the internal host cannot be named at all.
-          if [ -n "${REGISTRY_IMAGE:-}" ]; then
-            for var in REGISTRY_USERNAME REGISTRY_PASSWORD; do
-              if [ -z "${!var}" ]; then
-                missing="${missing:+${missing}, }${var}"
-              fi
-            done
-          else
-            echo "::notice title=Single-registry publish::REGISTRY_IMAGE is not set (repository variable), so this publish targets Docker Hub only."
-          fi
           if [ -n "${missing}" ]; then
-            echo "::error title=Missing publish credential::Cannot publish ${IMAGE_NAME} for ${GITHUB_REF_NAME}: the repository secret(s) ${missing} are not set. Add them under smitimus/verisim -> Settings -> Secrets and variables -> Actions: DOCKER_USERNAME/DOCKER_PASSWORD are the Docker Hub account and a token with read/write on ${IMAGE_NAME}. If a second registry is configured (REGISTRY_IMAGE variable), REGISTRY_USERNAME/REGISTRY_PASSWORD are that registry's account and a token with write on the package. A versioned release is required to publish, so this run fails instead of skipping."
+            echo "::error title=Missing publish credential::Cannot publish ${IMAGE_NAME} for ${GITHUB_REF_NAME}: the repository secret(s) ${missing} are not set. Add them under smitimus/verisim -> Settings -> Secrets and variables -> Actions: DOCKER_USERNAME/DOCKER_PASSWORD are the Docker Hub account and a token with read/write on ${IMAGE_NAME}. A versioned release is required to publish, so this run fails instead of skipping."
             exit 1
           fi
-          if [ -n "${REGISTRY_IMAGE:-}" ]; then
-            echo "Publish credentials are present (Docker Hub user=${DOCKER_USERNAME}, registry user=${REGISTRY_USERNAME})."
-          else
-            echo "Docker Hub credentials are present (DOCKER_USERNAME=${DOCKER_USERNAME})."
-          fi
+          echo "Docker Hub credentials are present (DOCKER_USERNAME=${DOCKER_USERNAME})."
 
       # Same disk rule as integration (t_66c9f612): a publish builds a ~1 GB image
       # too, and it runs in the same push window as the other workflow's jobs.
@@ -426,20 +402,9 @@ jobs:
           username: ${{ env.DOCKER_USERNAME }}
           password: ${{ env.DOCKER_PASSWORD }}
 
-      # Gated on the same variable the tag step reads: with no REGISTRY_IMAGE there
-      # is no second registry to log in to, and running this step with an empty
-      # registry and empty credentials failed the whole publish on a mirror that
-      # legitimately has none (t_a96f7f37).
-      - name: Log in to our registry
-        if: github.event_name != 'pull_request' && steps.gate.outputs.publish == 'true' && vars.REGISTRY_IMAGE != ''
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY_NAME }}
-          username: ${{ env.REGISTRY_USERNAME }}
-          password: ${{ env.REGISTRY_PASSWORD }}
-
-      # The tag convention lives in ONE script, shared with the gas-station workflow,
-      # because it used to be duplicated here and the two could drift.
+      # The tag convention lives in ONE script, shared with the gas-station and
+      # support workflows, because it used to be duplicated here and the copies
+      # could drift.
       #
       # What it changed: a main push used to publish `:${GITHUB_SHA}` and nothing
       # else, so the registry filled with 40-character tags and the only version
@@ -451,59 +416,44 @@ jobs:
       # a pyproject drift, or a v* tag that disagrees with VERSION all fail the
       # job by name.
       #
-      # It is ALSO the only thing that names the second registry's refs, which is the
-      # reconciliation this step exists to be (t_e1b1de67). PR #9 computed the Gitea
-      # refs inline HERE while t_4b05829c moved the Hub refs into the script; the two
-      # touched the same hunk, so whichever merged second silently dropped the other.
-      # Now one script owns every tag name for both registries.
+      # It is ALSO the only thing that names a tag (t_e1b1de67). PR #9 computed
+      # extra refs inline HERE while t_4b05829c moved the Hub refs into the
+      # script; the two touched the same hunk, so whichever merged second
+      # silently dropped the other. Now one script owns every tag name, and the
+      # workflow has no tag computation of its own left to conflict with.
       #
-      # `REQUIRE_SECOND_REGISTRY` FOLLOWS the variable rather than being hard-coded
-      # to `true`. The script still refuses an unset REGISTRY_IMAGE when the
-      # requirement is on, and reconciliation-tests.sh calls it directly to prove
-      # that; but on a mirror with no repository variables — which is what this
-      # public mirror is — the documented default (single registry, Docker Hub
-      # only, second push skipped with a notice) used to be unreachable: a green
-      # test+integration still died here with "REGISTRY_IMAGE is not set"
-      # (t_a96f7f37). With the expression below, "configured" and "required" are
-      # the same fact, so a configured second registry still cannot degrade to a
-      # Hub-only push and an unconfigured one still publishes what it describes.
-      #
-      # The script emits the refs the verification step below re-reads: hub_ref,
-      # registry_ref and version_ref, all as GITHUB_OUTPUT keys.
+      # The output is `tags`, `version`, `release`, `version_ref` and `hub_ref`.
+      # Nothing here depends on a repository variable any more: the estate
+      # registry's refs used to be appended by the script when REGISTRY_IMAGE was
+      # set, and that whole branch is gone (t_563c72f1).
       - name: Compute tags
         id: meta
         if: github.event_name != 'pull_request' && steps.gate.outputs.publish == 'true'
         run: |
-          REGISTRY_IMAGE="${REGISTRY_IMAGE}" REQUIRE_SECOND_REGISTRY=${{ vars.REGISTRY_IMAGE != '' }} \
-            bash .github/scripts/compute-push-tags.sh >> "$GITHUB_OUTPUT"
-          if [ -n "${REGISTRY_IMAGE}" ]; then
-            echo "::notice title=Published version::${IMAGE_NAME} will be tagged :${VERSION}, and ${REGISTRY_IMAGE} at ${registry_version_ref#*:} / ${dev_tag}"
-            echo "hub:"
-            echo "${hub_tags}"
-            echo "registry:"
-            echo "${registry_tags}"
-          else
-            echo "::notice title=Published version::${IMAGE_NAME} will be tagged :${VERSION} on Docker Hub only — no second registry is configured (REGISTRY_IMAGE repository variable is unset)."
-            echo "hub:"
-            echo "${hub_tags}"
-          fi
+          OUT="$(bash .github/scripts/compute-push-tags.sh)"
+          printf '%s\n' "${OUT}" >> "$GITHUB_OUTPUT"
+          # Read the notice's values back out of the captured output. The script's
+          # stdout goes to $GITHUB_OUTPUT, not to this shell, so echoing ${VERSION}
+          # and ${tags} directly printed empty strings in the log.
+          version="$(printf '%s\n' "${OUT}" | sed -n 's/^version=//p')"
+          taglist="$(printf '%s\n' "${OUT}" | sed -n 's/^tags=//p')"
+          echo "::notice title=Published version::${IMAGE_NAME} will be tagged :${version} on Docker Hub"
+          echo "tags:"
+          echo "${taglist}"
 
-      # ONE build, ONE push, TWO registries.
+      # ONE build, ONE push.
       #
-      # Every tag leaves the one push above, which is what makes the two registries
-      # hold the SAME index digest rather than merely equivalent builds. Measured on
-      # 2026-10-04 (CT106, two throwaway registries, `--provenance=true`, which is
-      # what produces the attestation): all the tags came back at one digest,
-      # sha256:d676dec5…, and the provenance statement inside it listed ALL the
-      # subject names. So the attestation does NOT fork per registry — it enumerates
-      # every reference of the one build, which is exactly why one digest can serve
-      # both.
+      # Every tag leaves the one push, so all of them name the SAME index digest.
+      # (When a second registry was in the picture this is also what made the two
+      # hosts hold one digest rather than equivalent builds; the property is worth
+      # keeping now because data-lab pins the index, and two pushes would produce
+      # two indexes.)
       #
       # The digest pushed is the OCI INDEX, not a per-platform child: data-lab pins
       # b1589f84… (the index), and `platforms: linux/amd64` makes buildx produce that
       # index rather than a bare amd64 manifest. Pushing the child would produce a
       # different digest and silently break the pin.
-      - name: Push to both registries
+      - name: Push to Docker Hub
         if: github.event_name != 'pull_request' && steps.gate.outputs.publish == 'true'
         uses: docker/build-push-action@v5
         with:
@@ -515,19 +465,17 @@ jobs:
           cache-from: type=gha
 
       # Assert the ARTIFACT, not the run status. A green job that pushed nothing is
-      # precisely the failure this repo already had once, and it is why this step reads
-      # both registries back and compares digests instead of trusting the push log.
+      # precisely the failure this repo already had once, and it is why this step
+      # reads the registry back instead of trusting the push log.
       #
-      # With no second registry configured, `registry_ref` is empty and the verifier
-      # runs its Hub-only mode: same assertion ("a NON-EMPTY index really resolves for
-      # the ref we pushed"), one registry instead of two. It does not become a no-op —
-      # a tag that did not land still fails here (t_a96f7f37).
-      - name: Verify the release is in both registries at one digest
+      # Hub-only by construction now (t_563c72f1): the release either resolves to a
+      # NON-EMPTY index digest at the ref we pushed, or the run fails. It is not a
+      # no-op — a tag that did not land still fails here (t_a96f7f37).
+      - name: Verify the release is on Docker Hub
         if: github.event_name != 'pull_request' && steps.gate.outputs.publish == 'true'
         run: |
-          bash .github/scripts/verify-release-in-both-registries.sh \
+          bash .github/scripts/verify-release-published.sh \
             "${{ steps.meta.outputs.hub_ref }}" \
-            "${{ steps.meta.outputs.registry_ref }}" \
             "${GITHUB_SHA}"
 
       - name: Publishing held — not a release
@@ -539,11 +487,11 @@ jobs:
 
       # A release-shaped push on a host that does not hold the publishing credential is
       # a declared HOLD, not a failure (t_e9b274b6). Before this step, EVERY release left
-      # `main` on the source of truth red at `Require publish credentials` — for a secret
+      # `main` on the source of truth red at `Require Docker Hub credentials` — for a secret
       # that host will never have — and a reader had to chase a credential that does not
       # exist there, or conclude the release had failed. One line now says where the
       # image actually goes. The refusal itself is NOT weakened: on the publishing host
-      # an absent credential still fails the run at `Require publish credentials`.
+      # an absent credential still fails the run at `Require Docker Hub credentials`.
       - name: Publishing happens on the public mirror
         if: github.event_name != 'pull_request' && steps.gate.outputs.publishes_elsewhere == 'true'
         run: |

@@ -259,7 +259,7 @@ The same three workflows run on **two** hosts:
 | the public GitHub mirror | `smitimus/verisim` | yes | **publishes** (or fails loudly) |
 
 Before this split, every release push left the internal host's `main` red at
-`Require publish credentials` — a correct refusal in the wrong place, because that host
+`Require Docker Hub credentials` — a correct refusal in the wrong place, because that host
 will never hold the Hub credential. Measured twice: run 329 / job 867 (`6c38d36`,
 1.3.6) and run 358 / job 947 (`e760070`, 1.3.7), both `publish=true` from the gate and
 then `::error::Missing publish credential`, while the same commit published green from

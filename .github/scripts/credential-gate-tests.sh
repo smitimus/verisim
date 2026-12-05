@@ -6,9 +6,13 @@
 # controlled environment and asserts the exit status AND that the message names the
 # missing variables.
 #
+# Docker Hub is the only publish target (t_563c72f1), so the gate requires exactly
+# DOCKER_USERNAME + DOCKER_PASSWORD. The second registry's pair was dropped with the
+# publish path itself; case 4 below asserts that a leftover REGISTRY_IMAGE in the
+# environment cannot resurrect the requirement.
+#
 # Read-only; touches no secret. The values used are obvious dummies.
 set -uo pipefail
-WF_REL=".github/workflows/verisim-grocery.yml"
 WF="$(cd "$(dirname "$0")/.." && pwd)/workflows/verisim-grocery.yml"
 
 # Extract the gate's `run:` block straight out of the workflow, so this tests the
@@ -17,7 +21,7 @@ GATE="$(python3 - "$WF" <<'PY'
 import sys, yaml
 wf = yaml.safe_load(open(sys.argv[1]))
 for step in wf["jobs"]["publish"]["steps"]:
-    if step.get("name") == "Require publish credentials":
+    if step.get("name") == "Require Docker Hub credentials":
         print(step["run"], end="")
         break
 PY
@@ -52,8 +56,6 @@ check() { # label expected_rc [expected_in_output]
 # it is — a fixture — and keeps the dummies off the command line.
 HUB_USER='hubuser'
 HUB_PASS='hub-token-placeholder'
-REG_USER='admin'
-REG_PASS='registry-token-placeholder'
 
 # run_gate <set-var-names...> — exports only the named variables, so an UNSET variable
 # stays unset. The gate's contract is that an absent variable and an empty one both
@@ -61,23 +63,16 @@ REG_PASS='registry-token-placeholder'
 run_gate() {
   local v
   export IMAGE_NAME='smiti/verisim-grocery'
-  # Fixture registry host. This public repo must not name the internal Git host
-  # (Chris, 2026-10-04), so the tests use a documented placeholder and inherit it
-  # from REGISTRY_NAME/REGISTRY_IMAGE when CI supplies them. The dual-registry logic
-  # under test does not care what the host is called — only that it is set.
-  export REGISTRY_NAME="${REGISTRY_NAME:-registry.example.invalid}"
-  export REGISTRY_IMAGE="${REGISTRY_IMAGE:-registry.example.invalid/example/verisim-grocery}"
   export GITHUB_REF_NAME='main'
-  for v in DOCKER_USERNAME DOCKER_PASSWORD REGISTRY_USERNAME REGISTRY_PASSWORD; do
+  for v in DOCKER_USERNAME DOCKER_PASSWORD REGISTRY_USERNAME REGISTRY_PASSWORD REGISTRY_IMAGE REGISTRY_NAME; do
     unset "$v"
   done
   for v in "$@"; do
     case "$v" in
       DOCKER_USERNAME)   export DOCKER_USERNAME="$HUB_USER" ;;
       DOCKER_PASSWORD)   export DOCKER_PASSWORD="$HUB_PASS" ;;
-      REGISTRY_USERNAME) export REGISTRY_USERNAME="$REG_USER" ;;
-      REGISTRY_PASSWORD) export REGISTRY_PASSWORD="$REG_PASS" ;;
       *:empty)           export "${v%:empty}"='' ;;   # the exists-but-blank case
+      *:set)             export "${v%:set}"='some-value' ;;   # present, but not a credential
     esac
   done
   bash -c "$GATE"
@@ -86,51 +81,37 @@ run_gate() {
 echo "=== the gate, executed as Actions would ==="
 
 echo
-echo "-- all four present (the happy path)"
-check "all four set -> exit 0" 0 "" run_gate \
-  DOCKER_USERNAME DOCKER_PASSWORD REGISTRY_USERNAME REGISTRY_PASSWORD
+echo "-- both present (the happy path)"
+check "both set -> exit 0" 0 "" run_gate DOCKER_USERNAME DOCKER_PASSWORD
 
 echo
 echo "-- one at a time missing: each must fail AND name the variable"
-check "DOCKER_USERNAME missing"  1 "DOCKER_USERNAME"  run_gate \
-  DOCKER_PASSWORD REGISTRY_USERNAME REGISTRY_PASSWORD
-check "DOCKER_PASSWORD missing"  1 "DOCKER_PASSWORD"  run_gate \
-  DOCKER_USERNAME REGISTRY_USERNAME REGISTRY_PASSWORD
-check "REGISTRY_USERNAME missing" 1 "REGISTRY_USERNAME" run_gate \
-  DOCKER_USERNAME DOCKER_PASSWORD REGISTRY_PASSWORD
-check "REGISTRY_PASSWORD missing" 1 "REGISTRY_PASSWORD" run_gate \
-  DOCKER_USERNAME DOCKER_PASSWORD REGISTRY_USERNAME
+check "DOCKER_USERNAME missing"  1 "DOCKER_USERNAME"  run_gate DOCKER_PASSWORD
+check "DOCKER_PASSWORD missing"  1 "DOCKER_PASSWORD"  run_gate DOCKER_USERNAME
 
 echo
-echo "-- the two registry secrets missing must name BOTH (the half-publish case)"
-out="$(run_gate DOCKER_USERNAME DOCKER_PASSWORD 2>&1)"; rc=$?
-if [ "$rc" = 1 ] \
-   && printf '%s' "$out" | grep -qF REGISTRY_USERNAME \
-   && printf '%s' "$out" | grep -qF REGISTRY_PASSWORD; then
-  printf '  PASS  %-52s exit=%s\n' "both registry secrets named at once" "$rc"; pass=$((pass+1))
-else
-  printf '  FAIL  %-52s exit=%s\n' "both registry secrets named at once" "$rc"
-  printf '%s\n' "$out" | tail -2 | sed 's/^/          | /'; fail=$((fail+1))
-fi
+echo "-- a leftover second-registry variable must not re-add a requirement (t_563c72f1)"
+check "REGISTRY_IMAGE set, no REGISTRY_* secrets -> exit 0" 0 "" run_gate \
+  DOCKER_USERNAME DOCKER_PASSWORD REGISTRY_IMAGE:set REGISTRY_NAME:set
 
 echo
-echo "-- nothing set at all: must name all four"
+echo "-- nothing set at all: must name both"
 out="$(run_gate 2>&1)"; rc=$?
 missing_ok=1
-for v in DOCKER_USERNAME DOCKER_PASSWORD REGISTRY_USERNAME REGISTRY_PASSWORD; do
+for v in DOCKER_USERNAME DOCKER_PASSWORD; do
   printf '%s' "$out" | grep -qF "$v" || missing_ok=0
 done
 if [ "$rc" = 1 ] && [ "$missing_ok" = 1 ]; then
-  printf '  PASS  %-52s exit=%s\n' "all four named when none are set" "$rc"; pass=$((pass+1))
+  printf '  PASS  %-52s exit=%s\n' "both named when none are set" "$rc"; pass=$((pass+1))
 else
-  printf '  FAIL  %-52s exit=%s\n' "all four named when none are set" "$rc"
+  printf '  FAIL  %-52s exit=%s\n' "both named when none are set" "$rc"
   printf '%s\n' "$out" | tail -2 | sed 's/^/          | /'; fail=$((fail+1))
 fi
 
 echo
 echo "-- an EMPTY value counts as missing (the trap: a secret that exists but is blank)"
-check "empty REGISTRY_PASSWORD fails" 1 "REGISTRY_PASSWORD" run_gate \
-  DOCKER_USERNAME DOCKER_PASSWORD REGISTRY_USERNAME REGISTRY_PASSWORD:empty
+check "empty DOCKER_PASSWORD fails" 1 "DOCKER_PASSWORD" run_gate \
+  DOCKER_USERNAME DOCKER_PASSWORD:empty
 
 echo
 echo "-- the failure message must say where to add the secrets"
