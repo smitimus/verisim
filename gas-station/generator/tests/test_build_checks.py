@@ -339,6 +339,9 @@ def test_workflows_gate_publish_on_both_test_jobs():
      "the notice naming where a held release is published was removed"),
     ("&& steps.gate.outputs.publishes_elsewhere != 'true'", "",
      "the not-a-release notice also fires on a held release"),
+    ("github.event_name != 'pull_request' && steps.gate.outputs.publish == 'true'",
+     "github.event_name != 'pull_request'",
+     "a held release still runs the credential guard (the t_c8e6edbe false red)"),
 ])
 def test_publish_host_split_has_teeth(tmp_path, capsys, before, after, why):
     """RED: each way of dropping the declared host split must fail the checker."""
@@ -827,6 +830,7 @@ jobs:
           PUBLISH_HERE: ${{ vars.PUBLISH_HERE }}
         run: bash .github/scripts/publish-gate.sh "" "" "" push
       - name: Require publish credentials
+        if: github.event_name != 'pull_request' && steps.gate.outputs.publish == 'true'
         run: |
           if [ -z "${DOCKER_USERNAME}" ]; then exit 1; fi
       - name: Publishing held — not a release

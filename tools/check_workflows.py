@@ -13,6 +13,10 @@ parses every workflow and asserts the shape the release contract depends on:
 * the release/host split is declared (t_e9b274b6): the gate receives PUBLISH_HERE, a
   release held for the mirror becomes a notice rather than a red job, and the
   "not a release" notice does not fire on a release;
+* a held release cannot REACH the credential or the push (t_c8e6edbe): every step in
+  `publish` that logs in, builds, tags, pushes, verifies or spends DOCKER_* requires
+  `steps.gate.outputs.publish == 'true'` — otherwise a Gitea release is red again at the
+  credential guard, which is the step t_e9b274b6 moved it away from;
 * no workflow carries a SECOND publish target (t_563c72f1): the estate registry is
   LAN-only and unreachable from GitHub-hosted CI, so its variables and login step
   must not survive anywhere.
@@ -107,6 +111,45 @@ def main(root: pathlib.Path | None = None) -> int:
             rc = 1
         else:
             print(f"{name}: OK — credential guard present and not value-gated")
+
+        # ── a held release must not REACH the credential or the push (t_c8e6edbe) ──
+        # The check above only asserts the guard EXISTS and is not value-gated. Nothing
+        # asserted that a `publish=false` decision actually skips the steps that spend
+        # the credential or push the image. Drop `&& steps.gate.outputs.publish == 'true'`
+        # from the guard and a Gitea release goes red again at the exact step
+        # t_e9b274b6 moved it away from — with every check green, because the guard is
+        # still present and still not value-gated. That is the card this closes.
+        CREDENTIAL_OR_PUSH = (
+            "docker/login-action",
+            "docker/build-push-action",
+            "docker/setup-buildx-action",
+        )
+        ungated = []
+        for step in publish_steps:
+            if not isinstance(step, dict):
+                continue
+            uses = str(step.get("uses") or "")
+            run = str(step.get("run") or "")
+            touches = (
+                any(marker in uses for marker in CREDENTIAL_OR_PUSH)
+                or "DOCKER_USERNAME" in run
+                or "DOCKER_PASSWORD" in run
+                or "compute-push-tags.sh" in run
+                or "verify-release-published.sh" in run
+                or "reclaim-runner-disk.sh" in run
+            )
+            if not touches:
+                continue
+            if "steps.gate.outputs.publish == 'true'" not in str(step.get("if") or ""):
+                ungated.append(step.get("name") or uses or "<unnamed step>")
+        if ungated:
+            print(f"{name}: FAIL — these publish steps do not require "
+                  f"`steps.gate.outputs.publish == 'true'`: {ungated}. A held release "
+                  f"then runs them, and on the internal source the credential guard is "
+                  f"the missing-credential red t_e9b274b6 removed (t_c8e6edbe).")
+            rc = 1
+        else:
+            print(f"{name}: OK — every credential/push step requires the gate's publish decision")
 
         # ── ONE publish target: Docker Hub, and nothing else (t_563c72f1) ──────
         # The estate registry is LAN-only; every job runs on GitHub-hosted CI with
