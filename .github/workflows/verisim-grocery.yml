@@ -14,7 +14,7 @@ on:
 
 env:
   IMAGE_NAME: smiti/verisim-grocery
-  # Docker Hub is the ONLY publish target (t_563c72f1, Chris 2026-11-29).
+  # Docker Hub is the ONLY publish target (t_563c72f1, Chris 2026-12-04).
   #
   # A second, estate-hosted registry used to be an option here, driven by the
   # REGISTRY_NAME/REGISTRY_IMAGE repository variables. It cannot work as built:

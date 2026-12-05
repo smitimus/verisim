@@ -16,7 +16,7 @@
 #   the pushed ref resolves to a NON-EMPTY index digest on Docker Hub.
 #
 # That is the whole assertion, because Docker Hub is the only publish target
-# (t_563c72f1, Chris 2026-11-29). This script used to verify a SECOND, estate-
+# (t_563c72f1, Chris 2026-12-04). This script used to verify a SECOND, estate-
 # hosted registry as well and compare the two digests. That registry is LAN-only
 # and unreachable from GitHub-hosted CI (measured in t_523adf8d), so publishing
 # to it was removed rather than left to time out; there is no second digest to

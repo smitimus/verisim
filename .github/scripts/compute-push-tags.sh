@@ -3,7 +3,7 @@
 # Compute the Docker tags a publish pushes — ONE place, so the convention
 # cannot drift between the grocery, gas-station and support workflows (t_4b05829c).
 #
-# Docker Hub is the ONLY publish target (t_563c72f1, Chris 2026-11-29). A second
+# Docker Hub is the ONLY publish target (t_563c72f1, Chris 2026-12-04). A second
 # estate registry used to be an option here, driven by the REGISTRY_IMAGE
 # repository variable. It could never be used from CI — the registry is LAN-only
 # and every workflow runs on GitHub-hosted `ubuntu-latest` with no self-hosted

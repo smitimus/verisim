@@ -4,7 +4,7 @@
 #
 # What this asserts, and why it is a harness rather than a comment:
 #
-# Docker Hub is the ONLY publish target (Chris, 2026-11-29). A second, estate-
+# Docker Hub is the ONLY publish target (Chris, 2026-12-04). A second, estate-
 # hosted registry used to be an option in this workflow, driven by repository
 # variables; it cannot work from GitHub-hosted CI (LAN-only, no self-hosted
 # runner — measured in t_523adf8d), and with the variables unset it merely
