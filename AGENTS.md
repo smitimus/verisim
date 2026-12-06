@@ -237,6 +237,29 @@ auto-skips on that path — it pauses the generator for the session and then blo
 until a canary row count stops moving, because `/generator/pause` is cooperative
 and a paused generator can still be finishing the tick (or backfill day) in flight.
 
+### Every industry image has its own workflow
+
+There are three workflows — `verisim-grocery.yml`, `verisim-gas-station.yml` and
+`verisim-support.yml` — with the same shape: a blocking `test` job, an `integration`
+job that builds that industry's `*/standalone/Dockerfile`, smoke-tests the container,
+waits for the first-boot backfill and then runs that industry's API contract suite
+(`{industry}/api/tests/`), and a `publish` job gated on both
+(`needs: [test, integration]`).
+
+support's suite arrived last (t_72ed75f4): before it, nothing built the support image,
+so its routes could answer 500 on a real data dir and still reach `main` green. Its
+capability contract — including the shared `/{industry}/pos/...` and
+`/{industry}/inventory/...` routes the image serves but cannot back, because support's
+`schema.sql` creates neither a `pos` nor an `inv` schema, so they answer 500 and the
+suite omits them deliberately — is `support/generator/docs/api_capability_contract.md`.
+
+`tools/check_workflows.py` enforces the surface rather than describing it: every
+`*/standalone/Dockerfile` in the checkout must be built by some workflow (derived from
+the tree, so a fourth industry inherits the rule), and a buildx step whose `file:` does
+not exist fails the run. It is called from
+`gas-station/generator/tests/test_build_checks.py` — the grocery `test` job — and again
+as a blocking step in `verisim-support.yml`.
+
 ### Publishing — an absent credential is a failure
 
 `publish` maps `secrets.DOCKER_USERNAME` / `secrets.DOCKER_PASSWORD` to job env and its
@@ -740,13 +763,13 @@ deliberately has no shrinkage, scheduling, or loyalty-ledger models, no seasonal
 holiday calendar in its `scenario_engine`, and fewer tables than grocery — those are
 scope decisions, not defects. The parity it now has is the build and test surface:
 
-| | grocery | gas-station |
-|---|---|---|
-| dev / test / standalone stack | yes | yes |
-| generator unit tests | yes | yes |
-| API contract tests against a live image | yes | yes (t_a6ecb731) |
-| CI builds + smoke-tests the image | yes | yes (t_a6ecb731) |
-| CI publishes to Docker Hub | yes | yes (t_a6ecb731) |
+| | grocery | gas-station | support |
+|---|---|---|---|
+| dev / test / standalone stack | yes | yes | yes (t_14a824f8) |
+| generator unit tests | yes | yes | yes |
+| API contract tests against a live image | yes | yes (t_a6ecb731) | yes (t_72ed75f4) |
+| CI builds + smoke-tests the image | yes | yes (t_a6ecb731) | yes (t_72ed75f4) |
+| CI publishes to Docker Hub | yes | yes (t_a6ecb731) | yes (t_72ed75f4) |
 
 ### The silent build-time failures, and what now catches them
 
