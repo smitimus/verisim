@@ -850,6 +850,25 @@ SELECT ti.item_id, ti.transaction_id, ti.quantity, ti.unit_price,
 -- scenario-activated department promotion is a line discount with no header
 -- column of its own, and it must not make the assertion fail.
 --
+-- THIS CHECK STARTS AT 2026-10-30 (SEMA33_FLOOR), one day after a closed band of
+-- residue. data-lab's source retention ran row-scoped deletes before the
+-- family-atomic rule landed (t_713d0342, data-lab 3830a7bc, 2026-11-30), so 60
+-- headers dated 2026-10-24..2026-10-29 lost line rows while the header survived:
+-- $3,595.49 of `subtotal - coupon - deal` with no line behind it, and 1-3
+-- surviving lines per basket on a table that routinely holds up to 15. The
+-- evidence was deleted, so re-deriving the header would write money that never
+-- existed, and deleting the families would delete the `pos.returns` rows that hold
+-- them — every one of the 60 is held by a return dated 2026-11-06..2026-11-11,
+-- still inside the 31-day source window. The band is therefore not a policy:
+-- under the family rule each family is deleted whole once its holding return ages
+-- out (last 2026-12-19), and `SEMA33_FLOOR` can then be raised to 1900-01-01
+-- exactly as data-lab's `pos_header_lines_since` var comment says. Until then the
+-- floor is what keeps this check able to catch a NEW half-deleted transaction,
+-- which can only appear at the head of the retention window, far above 2026-10-30.
+-- The sibling punch-less band (SEMA-35) is the other residue of the same era; it
+-- was made possible by the missing day-grain cutoff, t_b3ab4bc4. Measured
+-- 2026-12-07 on dev/106: 60 offenders below the floor, 0 on or after it.
+--
 SELECT t.transaction_id, t.subtotal, t.coupon_savings, t.deal_savings,
                    ROUND(SUM(ti.line_total), 2)               AS line_net,
                    ROUND(SUM(ti.discount), 2)                 AS line_discount,
@@ -858,6 +877,7 @@ SELECT t.transaction_id, t.subtotal, t.coupon_savings, t.deal_savings,
             JOIN pos.transaction_items ti
               ON ti.transaction_id = t.transaction_id
             WHERE t.transaction_dt::date < CURRENT_DATE
+              AND t.transaction_dt::date >= DATE '2026-10-30'
             GROUP BY t.transaction_id, t.subtotal, t.coupon_savings, t.deal_savings
             HAVING ABS(ROUND(SUM(ti.line_total), 2)
                        - (t.subtotal - t.coupon_savings - t.deal_savings)) > 0.01
@@ -897,11 +917,32 @@ SELECT e.employee_id, e.event_dt::date AS event_date,
 -- and zero punches, and nothing anywhere went red (t_30410dea). A store that
 -- traded owes its roster a clock.
 --
+-- THIS CHECK STARTS AT 2026-11-06 (SEMA35_FLOOR), one day after a closed band of
+-- residue. Before data-lab's day-grain cutoff landed (t_b3ab4bc4, data-lab
+-- a6d7d4e0, 2026-12-07) the punch stream and the POS stream aged out on different
+-- runs, so 13 days dated 2026-10-24..2026-11-05 kept 2-88 POS rows each and zero
+-- `timeclock.events` rows — 445 rows in total, against 1,362-9,363 on complete
+-- days since 2026-11-06 on the same slot. There is no punch left to reconstruct
+-- from, so the only repairs available are to invent shifts or to scope the check
+-- to the closed band; the band cannot be deleted either, because every surviving
+-- POS row is held by a `pos.returns` row dated 2026-11-06..2026-11-17, and the
+-- family rule (t_713d0342) holds each family whole while any row is inside the
+-- 31-day window.
+-- Under that rule the bands disappear when the last holding return ages out on
+-- 2026-12-19, and `SEMA35_FLOOR` can then be raised to 1900-01-01. Until then the
+-- floor keeps the check honest: a NEW punch-less trading day can only come from a
+-- new partial delete — which the day-grain cutoff now refuses — or a generator
+-- defect at the head of the window, both far above 2026-11-06. The sibling
+-- half-deleted-header band (SEMA-33) is the other residue of the same era; the
+-- family rule is what made it possible, and SEMA-33 carries its floor. Measured
+-- 2026-12-07 on dev/106: 13 days below the floor, 0 on or after it.
+--
 SELECT d.transaction_date, d.pos_rows, coalesce(t.punch_rows, 0) AS punch_rows
             FROM (
                 SELECT transaction_dt::date AS transaction_date, count(*) AS pos_rows
                 FROM pos.transactions
                 WHERE transaction_dt::date < CURRENT_DATE
+                  AND transaction_dt::date >= DATE '2026-11-06'
                 GROUP BY 1
             ) d
             LEFT JOIN (

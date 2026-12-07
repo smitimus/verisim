@@ -70,6 +70,27 @@ class AssertionSpec:
 # Empty result set == integrity holds. All time-bounded tables add a
 # "completed day" filter (< CURRENT_DATE) so partial backfill days are skipped.
 
+# ---- Retention floors: two closed residue bands, not a convenience --------
+# The source DB is trimmed by data-lab's retention job (`apply_retention.py
+# --target source`, 31 days today). Two deletes made before the guards that now
+# prevent them landed left a band of rows that cannot be repaired from what
+# survives, and both bands are closed: no run since the guards landed can add a
+# row to them. These two assertions therefore start on the first business date
+# after the residue, the way the warehouse's
+# `assert_transaction_header_matches_lines` starts at its `pos_header_lines_since`
+# var (2026-10-30, same floor as SEMA-33 below).
+#
+# Measured 2026-12-07 on dev/106: 60 half-deleted headers dated 2026-10-24..10-29
+# (SEMA-33) and 13 punch-less days dated 2026-10-24..11-05 (SEMA-35), and 0 of
+# either on or after these floors. Every surviving POS row in both bands is held
+# by a `pos.returns` row dated 2026-11-06..11-17, still inside the 31-day window;
+# under the family rule (t_713d0342) each family is deleted whole once its
+# holding return ages out, so the bands themselves disappear on 2026-12-19.
+# These constants are a quarantine for that closed band — lower them (the notes
+# say how) once retention has removed it.
+SEMA33_FLOOR = "2026-10-30"  # one day after the last half-deleted header
+SEMA35_FLOOR = "2026-11-06"  # one day after the last punch-less trading day
+
 ASSERTIONS: List[AssertionSpec] = [
     # ---- HARD FK ORPHANS (cross-schema) -----------------------------------
     AssertionSpec(
@@ -1342,8 +1363,27 @@ and together they mean no discount money exists only on the header. Note the
 second one, not `sum(discount) = coupon + deal`, is the general form: a
 scenario-activated department promotion is a line discount with no header
 column of its own, and it must not make the assertion fail.
+
+THIS CHECK STARTS AT 2026-10-30 (SEMA33_FLOOR), one day after a closed band of
+residue. data-lab's source retention ran row-scoped deletes before the
+family-atomic rule landed (t_713d0342, data-lab 3830a7bc, 2026-11-30), so 60
+headers dated 2026-10-24..2026-10-29 lost line rows while the header survived:
+$3,595.49 of `subtotal - coupon - deal` with no line behind it, and 1-3
+surviving lines per basket on a table that routinely holds up to 15. The
+evidence was deleted, so re-deriving the header would write money that never
+existed, and deleting the families would delete the `pos.returns` rows that hold
+them — every one of the 60 is held by a return dated 2026-11-06..2026-11-11,
+still inside the 31-day source window. The band is therefore not a policy:
+under the family rule each family is deleted whole once its holding return ages
+out (last 2026-12-19), and `SEMA33_FLOOR` can then be raised to 1900-01-01
+exactly as data-lab's `pos_header_lines_since` var comment says. Until then the
+floor is what keeps this check able to catch a NEW half-deleted transaction,
+which can only appear at the head of the retention window, far above 2026-10-30.
+The sibling punch-less band (SEMA-35) is the other residue of the same era; it
+was made possible by the missing day-grain cutoff, t_b3ab4bc4. Measured
+2026-12-07 on dev/106: 60 offenders below the floor, 0 on or after it.
         """,
-        sql="""
+        sql=f"""
             SELECT t.transaction_id, t.subtotal, t.coupon_savings, t.deal_savings,
                    ROUND(SUM(ti.line_total), 2)               AS line_net,
                    ROUND(SUM(ti.discount), 2)                 AS line_discount,
@@ -1352,6 +1392,7 @@ column of its own, and it must not make the assertion fail.
             JOIN pos.transaction_items ti
               ON ti.transaction_id = t.transaction_id
             WHERE t.transaction_dt::date < CURRENT_DATE
+              AND t.transaction_dt::date >= DATE '{SEMA33_FLOOR}'
             GROUP BY t.transaction_id, t.subtotal, t.coupon_savings, t.deal_savings
             HAVING ABS(ROUND(SUM(ti.line_total), 2)
                        - (t.subtotal - t.coupon_savings - t.deal_savings)) > 0.01
@@ -1400,13 +1441,34 @@ groups the rows that exist, so a day with NO rows passes it vacuously. Test/107
 after the 2026-11-16 reset held 2026-10-12 … 10-15 with 766–1,789 sales rows
 and zero punches, and nothing anywhere went red (t_30410dea). A store that
 traded owes its roster a clock.
+
+THIS CHECK STARTS AT 2026-11-06 (SEMA35_FLOOR), one day after a closed band of
+residue. Before data-lab's day-grain cutoff landed (t_b3ab4bc4, data-lab
+a6d7d4e0, 2026-12-07) the punch stream and the POS stream aged out on different
+runs, so 13 days dated 2026-10-24..2026-11-05 kept 2-88 POS rows each and zero
+`timeclock.events` rows — 445 rows in total, against 1,362-9,363 on complete
+days since 2026-11-06 on the same slot. There is no punch left to reconstruct
+from, so the only repairs available are to invent shifts or to scope the check
+to the closed band; the band cannot be deleted either, because every surviving
+POS row is held by a `pos.returns` row dated 2026-11-06..2026-11-17, and the
+family rule (t_713d0342) holds each family whole while any row is inside the
+31-day window.
+Under that rule the bands disappear when the last holding return ages out on
+2026-12-19, and `SEMA35_FLOOR` can then be raised to 1900-01-01. Until then the
+floor keeps the check honest: a NEW punch-less trading day can only come from a
+new partial delete — which the day-grain cutoff now refuses — or a generator
+defect at the head of the window, both far above 2026-11-06. The sibling
+half-deleted-header band (SEMA-33) is the other residue of the same era; the
+family rule is what made it possible, and SEMA-33 carries its floor. Measured
+2026-12-07 on dev/106: 13 days below the floor, 0 on or after it.
         """,
-        sql="""
+        sql=f"""
             SELECT d.transaction_date, d.pos_rows, coalesce(t.punch_rows, 0) AS punch_rows
             FROM (
                 SELECT transaction_dt::date AS transaction_date, count(*) AS pos_rows
                 FROM pos.transactions
                 WHERE transaction_dt::date < CURRENT_DATE
+                  AND transaction_dt::date >= DATE '{SEMA35_FLOOR}'
                 GROUP BY 1
             ) d
             LEFT JOIN (

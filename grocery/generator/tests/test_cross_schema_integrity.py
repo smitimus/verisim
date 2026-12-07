@@ -97,6 +97,45 @@ def test_dimension_counts_nonzero():
     assert len(by_dimension("temporal")) >= 1
 
 
+def test_retention_floors_are_dated_and_carry_their_reason():
+    """SEMA-33 and SEMA-35 must keep their dated floor and say why it exists.
+
+    Both floors quarantine a *closed* band: residue left by source-retention
+    deletes made before the family rule (t_713d0342) and the day-grain cutoff
+    (t_b3ab4bc4) landed. The date and the two card ids are part of the check,
+    not commentary — the whole point of scoping rather than deleting the rows is
+    that the next reader can see exactly which band is exempt and that no new
+    row can join it. A later edit that widens or drops a floor has to come
+    through this test, and through the note a human reads beside the query.
+    """
+    import datetime
+
+    from .cross_schema_integrity import SEMA33_FLOOR, SEMA35_FLOOR
+
+    specs = {spec.id: spec for spec in ASSERTIONS}
+    expectations = {
+        "SEMA-33": SEMA33_FLOOR,
+        "SEMA-35": SEMA35_FLOOR,
+    }
+    for spec_id, floor in expectations.items():
+        datetime.date.fromisoformat(floor)  # a real ISO date, not a bare string
+        spec = specs[spec_id]
+        assert f"DATE '{floor}'" in spec.sql, (
+            f"{spec_id}: the query lost its retention floor {floor!r}. Without it "
+            f"the check reads the closed residue band again (60 headers / 13 days "
+            f"on dev/106, 2026-12-07) and reds the harness forever."
+        )
+        assert f"THIS CHECK STARTS AT {floor}" in spec.note, (
+            f"{spec_id}: the note does not open with the floor it applies, so the "
+            f"scope of the check cannot be read beside the query."
+        )
+        for rule in ("t_713d0342", "t_b3ab4bc4"):
+            assert rule in spec.note, (
+                f"{spec_id}: the note does not name {rule}; the floor is only "
+                f"justifiable as residue of those two retention guards."
+            )
+
+
 def _regen_module():
     """Import the generator script by path — `scripts/` is not a package."""
     spec = importlib.util.spec_from_file_location(
