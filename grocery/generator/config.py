@@ -102,6 +102,12 @@ class CustomersConfig:
 class PricingConfig:
     product_price_change_frequency_days: float = 14.0
     tax_rate: float = 0.07
+    # Days of price history the bootstrap seed writes — ONCE, when
+    # `pos.price_history` is empty. It is the only writer that dates a row
+    # before today, i.e. below the retention contract's floor (t_6bd8199e),
+    # so it must never run against a table a source prune has touched:
+    # `models/pos.py::seed_price_history` guards on "the table has no rows",
+    # not on history depth. See docs/retention_contract.md.
     price_history_backfill_days: int = 90
 
     # --- Price -> demand elasticity (t_08deeddf) ---------------------------

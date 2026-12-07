@@ -34,8 +34,49 @@ on.
 | any backfill | `main.run_backfill` | honoured any `backfill_start` | clamps `start`/`current` to the floor, writes the clamped range back to `control.generator_state`, skips a day that falls below a floor that moved mid-run (hot reload) |
 | any backfill | `run_backfill` day loop | — | re-reads the floor per day, so shrinking the window stops the remaining days |
 | the API | `POST /{industry}/generator/start` | accepted any range, and `force` cleared it first | clamps `backfill_start` to the published floor **before** `_clear_date_range`, so a forced range cannot delete a day the generator may not re-create |
+| price-history bootstrap | `models/pos.py::seed_price_history` | seeded 90 days whenever no row was older than 90 days — the exact state a 31-day prune leaves, so a restart undid the prune | seeds only when `pos.price_history` is **empty** (see below) |
 
 A day below the floor is never written, so a delete below the floor is permanent.
+The one exception is the price-history bootstrap seed, which writes
+`pricing.price_history_backfill_days` (90) days of backdated rows exactly once,
+into an empty table — see the next section.
+
+## `pos.price_history` is prunable at the source (t_a8d65c28)
+
+`pos.price_history` is in data-lab's source-side retention registry (`changed_at`,
+daily grain), and the generator keeps that prune permanent. Two facts make the
+relation unusual:
+
+* **Live rows never go below the floor.** `maybe_update_product_prices` inserts
+  with the column default, so `changed_at` on a live row is the insert clock.
+* **The 90-day elasticity history is a bootstrap seed.** `models/pos.py::seed_price_history`
+  is the only writer that dates a row before today, and it runs only when
+  `pos.price_history` has **no rows at all**.
+
+**Decision (2026-12-07): the seed is a bootstrap, not a rolling backfill; the
+table stays prunable at the source.** The previous guard asked "does any row
+predate `today - 90 days`?" — a state a 31-day prune *creates*, because the
+prune deletes exactly the rows older than its cutoff and leaves the window's
+rows behind. The table could never stay pruned: every restart re-created the
+history the delete had just removed. Measured on dev/106, 2026-12-07: 4,455
+rows older than the 2026-11-06 cutoff were deleted at 13:03 EST; a 13:32 EST
+restart (data dir untouched, `first_run=0`) had all 4,455 back by 13:50, on the
+walk's 7-day grid from `today - 90` to `today - 34`.
+
+With the empty-table guard:
+
+* a fresh database still gets the full 90-day walk — elasticity analysis needs
+  it, and this is the only state in which seeding is correct;
+* a prune leaves the last 31 days of rows, so the table is non-empty and the
+  next restart seeds nothing;
+* rows the seed wrote on a fresh database are pruned by the next retention run
+  and do not come back.
+
+Edge case worth naming: if the generator is stopped for longer than the
+retention window, every row can age past the cutoff and a prune can leave the
+table genuinely empty. The next boot then bootstraps 90 days again. That is the
+fresh-database path — one bootstrap per *fully drained* table, not a
+per-restart treadmill — and the next prune trims it back to the window.
 
 ## Where the ordering is published (machine-readable)
 
@@ -168,6 +209,10 @@ HARD-40/42/43 go green and a second call writes nothing.
 
 ## Tests
 
+* `grocery/generator/tests/test_price_history_seed.py` — the bootstrap guard:
+  an empty table seeds the full walk, a table whose oldest row is inside the
+  window (the state a 31-day prune leaves) seeds nothing, and the check is a
+  plain existence probe rather than the old 90-day predicate.
 * `grocery/generator/tests/test_backfill_contract.py` — the arithmetic
   (`window + 1`), the config/env plumbing (both key spellings), the boot scan not
   reaching below the floor and not stretching a young database, and a live

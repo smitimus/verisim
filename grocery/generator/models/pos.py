@@ -841,28 +841,42 @@ def fetch_loyalty_members(conn) -> List[Dict]:
 # ---------------------------------------------------------------------------
 
 def seed_price_history(conn, cfg: Config, products: List[Dict]) -> None:
-    """Seed N days of historical price_history so fresh databases have full
-    coverage for elasticity analysis (no enforced retention cap exists; the
-    generator simply appends, so this is about dataset age, not pruning).
+    """Bootstrap N days of price_history — once, on an EMPTY table.
 
-    Idempotent: skips if any price_history row is older than the configured
-    window, so re-seeding a fresh DB is safe and an already-aged DB is left
-    untouched. Rows are stamped with explicit historical `changed_at` values
-    (the column defaults to NOW(), which would erase the signal). The walk
-    ends at each product's current `current_price` so realtime continues
-    smoothly from the seeded history.
+    This is the only writer in the generator that dates a row *before* today:
+    `maybe_update_product_prices` stamps `changed_at` with the insert clock,
+    so the seed is the only path that can write below the retention contract's
+    floor (t_6bd8199e). That is deliberate — elasticity analysis needs history
+    deeper than a source retention window keeps — and it is exactly why the
+    seed must be a one-time bootstrap: most of what it writes is older than a
+    31-day source prune is allowed to keep.
+
+    The guard is therefore "the table has no rows at all", NOT "no row is
+    older than the backfill window". The old predicate made the table
+    unprunable: a source retention delete removes exactly the rows older than
+    its cutoff, which leaves the table with no row older than the 90-day
+    window — the one state that re-triggered this function — so every
+    generator restart re-created the history the delete had just removed.
+    Measured on dev/106, 2026-12-07: retention deleted 4,455 rows older than
+    the 2026-11-06 cutoff at 13:03 EST; a 13:32 EST restart (`first_run=0`,
+    data dir untouched) had all 4,455 back by 13:50, on the 7-day walk grid
+    from `today - 90` to `today - 34`. A prune leaves the window's own rows
+    behind, so with this guard an empty table means a genuinely fresh database
+    — the only state in which seeding is correct — and a restart after a prune
+    changes nothing.
+
+    Rows are stamped with explicit historical `changed_at` values (the column
+    defaults to NOW(), which would erase the signal). The walk ends at each
+    product's current `price` so realtime continues smoothly from the seeded
+    history.
     """
     if not products:
         return
 
     with conn.cursor() as cur:
-        cur.execute(
-            "SELECT 1 FROM pos.price_history "
-            "WHERE changed_at < NOW() - (%s * INTERVAL '1 day') LIMIT 1",
-            (cfg.pricing.price_history_backfill_days,),
-        )
+        cur.execute("SELECT 1 FROM pos.price_history LIMIT 1")
         if cur.fetchone():
-            log.info("price_history already has historical coverage; skipping seed.")
+            log.info("price_history is not empty; skipping bootstrap seed.")
             return
 
     log.info("Seeding %d days of price_history for %d products...",

@@ -504,7 +504,11 @@ POS and online quoted different prices for the same SKU in the same hour.
 
 `pos.price_history.changed_at` is still the **insert clock** (see the AGENTS.md
 table): the walk appends rows stamped when the pass ran, and the 90-day history
-is the separately-seeded `seed_price_history` walk. A backfilled day's live price
+is the separately-seeded `seed_price_history` walk. That seed is a **bootstrap**:
+it runs only when `pos.price_history` is empty, so the relation stays prunable
+at the source (a 31-day retention prune leaves the window's rows behind, which
+keeps the table non-empty and a restart from re-creating what the prune deleted;
+t_a8d65c28, `docs/retention_contract.md`). A backfilled day's live price
 changes therefore all carry the pass time — data-lab's `mart_product_price_elasticity`
 `price_on_day` lookup keys on `changed_at`, so it reads the seeded history rather
 than the replay. Making that column a business clock needs a new column and an

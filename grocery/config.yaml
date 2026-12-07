@@ -238,7 +238,9 @@ products:
 pricing:
   product_price_change_frequency_days: 14   # grocery prices change more often than gas station
   tax_rate: 0.07                            # most groceries taxed lower / exempt
-  price_history_backfill_days: 90           # seed this many days of price_history at startup (price-elasticity)
+  price_history_backfill_days: 90           # bootstrap this many days of price_history ONCE, when the
+                                            # table is empty (price-elasticity); a source retention prune
+                                            # must never be undone by a restart (t_a8d65c28)
 
   # --- Price -> demand elasticity (t_08deeddf) ---------------------------
   # A SKU's pull on a basket follows its own price relative to its reference
