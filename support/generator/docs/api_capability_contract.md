@@ -16,6 +16,7 @@ this card establishes live here instead.
 | the committed route table matches the build product | `tools/gen_api_docs.py --check` from `gas-station/generator/tests/test_build_checks.py`; regenerate with `python3 tools/gen_api_docs.py --industry support` |
 | every support route answers **200, not 500**, on a real data dir | `support/api/tests/test_endpoints.py` (`test_support_route_answers`, `test_shared_route_answers_on_a_support_data_dir`) |
 | the ledger is read with **support's own** `control.generation_stats` columns | `test_generator_control_routes_read_supports_own_ledger` |
+| `GET /support/generator/contract` answers "not published, **by design**" — support has no bounded backfill window, so no contract write is pending | `support/generator/tests/test_contract_route_scoping.py` (source, DB-free: also derives the publisher set from the engines) **and** `test_contract_route_reports_not_published_by_design` (live) |
 | the paginated routes page without losing or duplicating a row | `test_tickets_pagination_loses_no_rows`, `test_voice_calls_pagination_loses_no_rows` |
 | a scenario lever must run or refuse (`PATCH …/generator/config {"active_scenario": …}` → 400 naming `POST …/generator/scenarios`) | `test_patch_active_scenario_is_refused_and_names_the_scenario_route`, plus the volume/tick lever cases beside it |
 | the six interaction routes window an **insert clock** and project it | `test_every_interaction_route_takes_an_insert_clock` (live) and `test_the_six_interaction_routes_take_an_insert_clock` (source, `ast`) |
@@ -68,6 +69,15 @@ branch per industry and a copy-pasted projection is exactly the t_04e1e8be defec
   refuses `active_scenario` with a 400 that names `POST /{industry}/generator/scenarios`
   (`STATE_COLUMN_SCENARIO_INDUSTRIES` in `base/api/main.py`, t_5f448f49), while
   `volume_multiplier` and `tick_interval_seconds` remain live.
+* `GET /{industry}/generator/contract` is a shared route support serves but cannot
+  populate: it reports the **source-DB retention contract** grocery's generator
+  publishes into `control.generator_contract`, and this engine has no bounded
+  backfill window to state (its `config.py` refuses the knob). The answer is
+  `published: false` with `publishes_contract: false` and a note that says
+  *by design … no write is pending* — a permanent answer, not a container still
+  seeding (t_2a7996b5). Only grocery belongs in the API's
+  `CONTRACT_PUBLISHING_INDUSTRIES`; adding support to it without a publisher and a
+  clamp would make the route describe an engine that does not exist.
 
 ## The clocks, and the subsets the routes serve (t_d2f7dae5)
 

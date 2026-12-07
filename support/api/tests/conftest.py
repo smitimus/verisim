@@ -70,6 +70,10 @@ SUPPORT_ROUTES = (
     "/{industry}/generator/pause",
     "/{industry}/generator/resume",
     "/{industry}/generator/config",
+    # Served by support and honest about it: support publishes no retention
+    # contract, so the route answers `published: false, publishes_contract: false`
+    # by design (t_2a7996b5). Listed here so a strip that deleted it fails.
+    "/{industry}/generator/contract",
     "/{industry}/hr/locations",
     "/{industry}/hr/employees",
     "/{industry}/stats/generation",

@@ -32,7 +32,7 @@ Inside a container — or under a bare `docker run` without `-p 8010:8000` — i
 | Method | Path | Description |
 |--------|------|-------------|
 | POST | `/{industry}/generator/start` | reads `control.generator_state` |
-| GET | `/{industry}/generator/contract` | The source-DB retention contract, as published by the running generator. |
+| GET | `/{industry}/generator/contract` | The source-DB retention contract, for the industries that publish one. |
 | POST | `/{industry}/generator/stop` | reads `control.generator_state` |
 | POST | `/{industry}/generator/reset` | Destroy all generated data and have the generator rebuild it — the automation-over- manual-work lever this card is about. |
 | POST | `/{industry}/generator/pause` | reads `control.generator_state` |

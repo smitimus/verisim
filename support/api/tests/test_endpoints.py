@@ -241,6 +241,41 @@ def test_generator_control_routes_read_supports_own_ledger(client):
         )
 
 
+def test_contract_route_reports_not_published_by_design(client):
+    """`GET /support/generator/contract` must not promise a write that never comes.
+
+    The route is shared with grocery, the one industry whose generator publishes
+    `control.generator_contract`. Support has no bounded backfill window
+    (`support/generator/config.py` refuses the knob), so the honest answer is a
+    permanent `published: false` with `publishes_contract: false` — not the
+    "has not published the contract yet" note, which reads as a container still
+    seeding (t_2a7996b5). This is the live half: the DB-free half, including the
+    set's derivation from the engines, is
+    `support/generator/tests/test_contract_route_scoping.py`.
+    """
+    body = _get(client, "/support/generator/contract")
+
+    assert body["industry"] == "support"
+    assert body["published"] is False
+    assert body["publishes_contract"] is False, (
+        "/support/generator/contract claims support publishes a retention "
+        f"contract: {body['note']!r} — support's generator has no bounded "
+        "backfill window, so no contract write is coming"
+    )
+    assert body["contract"] == {}
+
+    window = body["backfill_window_days"]
+    assert isinstance(window, int) and window >= 1
+    assert body["min_source_retention_days"] == window + 1
+    assert body["backfill_floor_date"]
+
+    assert "by design" in body["note"]
+    assert "has not published the contract yet" not in body["note"], (
+        "the note calls support's missing contract PENDING — that write never "
+        "comes, so a reader cannot tell 'still seeding' from 'never'"
+    )
+
+
 # ── shape ────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("path", BARE_LIST_ROUTES)

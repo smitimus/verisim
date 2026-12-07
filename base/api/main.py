@@ -581,14 +581,40 @@ DEFAULT_BACKFILL_WINDOW_DAYS = 30
 _CONTRACT_MIN_RETENTION = "min_source_retention_days"
 _CONTRACT_WINDOW = "backfill_window_days"
 
+#: The industries whose generator OWNS a bounded backfill window, and therefore
+#: publishes `control.generator_contract`.
+#:
+#: The route below is shared (`/{industry}/generator/contract`), but the contract
+#: is not a platform fact — it is a statement about ONE engine's writer. Only
+#: grocery's generator clamps every writer (boot gap scan, `run_backfill`, and the
+#: API's own `backfill_start`) to `backfill_window_days`
+#: (`grocery/generator/contract.py`). gas-station and support generate with no
+#: floor at all — `support/generator/config.py` refuses to even accept the knob,
+#: because a configured key with no reader is the "configured and silently
+#: ignored" failure that file exists to prevent — so they could not honour a
+#: contract row if one existed.
+#:
+#: Before t_2a7996b5 the route answered `published: false` with "the generator has
+#: not published the contract yet" for EVERY industry, which on support is a
+#: pending write that never arrives: a reader could not tell "still seeding" from
+#: "this industry has no contract, by design" (data-lab's `docs/RETENTION.md` had
+#: already read it the second way — support and gas-station answer `published:
+#: false` because they do not implement it).
+#:
+#: An industry belongs here only while its engine publishes the table, and that is
+#: checked rather than asserted: `support/generator/tests/test_contract_route_scoping.py`
+#: derives this set from the shipped sources and fails on drift in either direction.
+CONTRACT_PUBLISHING_INDUSTRIES = frozenset({"grocery"})
+
 
 def _backfill_contract(industry: str) -> Dict[str, str]:
     """The published contract for `industry`, or {} when it has none.
 
-    A missing table is the normal state on an install that predates the contract
-    (or a different industry), so it is not an error: the caller falls back to
-    the default window. The pool slot is rolled back on failure because a failed
-    statement leaves the connection aborted for the next caller that gets it.
+    Only meaningful for a member of `CONTRACT_PUBLISHING_INDUSTRIES`; callers
+    check membership first. A missing table is also the normal state on an
+    install that predates the contract, so it is not an error: the caller falls
+    back to the default window. The pool slot is rolled back on failure because a
+    failed statement leaves the connection aborted for the next caller that gets it.
     """
     pool = pool_for(industry)
     conn = pool.getconn()
@@ -605,7 +631,19 @@ def _backfill_contract(industry: str) -> Dict[str, str]:
 
 
 def _backfill_floor(industry: str, today: date) -> Optional[date]:
-    """The oldest day this generator may write, or None when unbounded."""
+    """The oldest day this generator may write, or None when unbounded.
+
+    Gated on the same set as the route: a floor is real only where the WRITER
+    enforces it. For gas-station and support the answer is None — their engines
+    have no floor — and that must stay None even if a `control.generator_contract`
+    row is somehow present in their data dir (a leftover from an image that once
+    wrote it; `grocery/generator/docs/retention_contract.md` documents that a
+    control table can outlive its writer): clamping a support `backfill_start` to
+    a grocery-shaped row would refuse a range the support engine would honour,
+    so "no contract" is answered by the registry, not by the table.
+    """
+    if industry not in CONTRACT_PUBLISHING_INDUSTRIES:
+        return None
     contract = _backfill_contract(industry)
     if not contract:
         return None
@@ -1053,7 +1091,7 @@ def generator_start(industry: str, req: GeneratorStartRequest):
 
 @app.get("/{industry}/generator/contract", tags=["Generator Control"])
 def generator_contract(industry: str):
-    """The source-DB retention contract, as published by the running generator.
+    """The source-DB retention contract, for the industries that publish one.
 
     `backfill_window_days` is the oldest day a backfill will create, and
     `min_source_retention_days` (= window + 1) is the smallest delete-by-date
@@ -1061,17 +1099,45 @@ def generator_contract(industry: str):
     `control.generator_contract` in the DB (t_6bd8199e), served here so a caller
     that already speaks HTTP to this API does not need a second credential.
 
-    `published: false` means the generator has not written the table yet —
-    typically a container still seeding. The defaults returned are the values the
-    generator would start with, not a promise.
+    Two different falsehoods live in this route, so it answers with two flags.
+    `publishes_contract` is whether this industry's generator HAS such a contract
+    at all (today grocery only — `CONTRACT_PUBLISHING_INDUSTRIES`); `published`
+    is whether it has written it yet. So:
+
+    * `published: true` — the running generator published the numbers.
+    * `published: false, publishes_contract: true` — a container still seeding.
+      The defaults returned are what the generator would start with, not a
+      promise.
+    * `published: false, publishes_contract: false` — a PERMANENT answer, not a
+      pending write: gas-station and support have no bounded backfill window, so
+      their generator never publishes a contract and this route is answering
+      defaults by design (t_2a7996b5).
     """
     pool_for(industry)
+    if industry not in CONTRACT_PUBLISHING_INDUSTRIES:
+        window = DEFAULT_BACKFILL_WINDOW_DAYS
+        return {
+            "industry": industry,
+            "published": False,
+            "publishes_contract": False,
+            "backfill_window_days": window,
+            "backfill_floor_date": (date.today() - timedelta(days=window)).isoformat(),
+            "min_source_retention_days": window + 1,
+            "contract": {},
+            "note": (f"{industry}'s generator publishes no retention contract: it "
+                     f"has no bounded backfill window, so this route answers the "
+                     f"default window ({window} days) by design and no write is "
+                     f"pending. Only "
+                     f"{', '.join(sorted(CONTRACT_PUBLISHING_INDUSTRIES))} "
+                     f"publishes control.generator_contract (t_6bd8199e)."),
+        }
     contract = _backfill_contract(industry)
     if not contract:
         window = DEFAULT_BACKFILL_WINDOW_DAYS
         return {
             "industry": industry,
             "published": False,
+            "publishes_contract": True,
             "backfill_window_days": window,
             "backfill_floor_date": (date.today() - timedelta(days=window)).isoformat(),
             "min_source_retention_days": window + 1,
@@ -1091,6 +1157,7 @@ def generator_contract(industry: str):
     return {
         "industry": industry,
         "published": True,
+        "publishes_contract": True,
         "backfill_window_days": window,
         "backfill_floor_date": contract.get("backfill_floor_date"),
         "min_source_retention_days": minimum,

@@ -58,7 +58,13 @@ SELECT contract_key, contract_value, detail, updated_at
   `grocery/standalone/migrations/004_generator_contract.sql` (existing data dirs,
   applied every boot as `postgres`).
 * `GET /{industry}/generator/contract` serves the same rows over HTTP, so a caller
-  that already speaks to this API needs no second credential.
+  that already speaks to this API needs no second credential. It is served by all
+  three images, but **grocery is the only industry that publishes**: gas-station and
+  support have no bounded backfill window (`support/generator/config.py` refuses the
+  knob for exactly that reason, t_03d2f5c1), so they answer `published: false` with
+  `publishes_contract: false` and a by-design note — a permanent answer, not a
+  pending write (t_2a7996b5). `publishes_contract` is what separates "a container
+  still seeding" from "this engine never publishes one".
 * Nothing inserts rows from SQL: the running generator owns them, so the table
   always describes the process actually writing the database, not the checkout.
 
