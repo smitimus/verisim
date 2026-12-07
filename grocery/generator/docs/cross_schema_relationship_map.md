@@ -637,6 +637,30 @@ OUTSIDE the window that was asked for (the redemption clamp rewrites the
 surviving tail), so a consumer re-ingesting only the window should re-pull the
 whole `pos.loyalty_point_transactions` for the affected members.
 
+**An external delete owes the re-derive (t_fc63e4f3).** Because the chain is
+absolute, a source-side retention delete of a member's OLDEST ledger row is a
+legitimate PREFIX: every survivor stays pairwise-perfect and every one of them
+is wrong by the same constant. The generator's own settle cannot repair it —
+that runs only for the members a batch wrote — and data-lab measured the cost
+(dev/106, 2026-12-07: one 42-point row → HARD-42 = 76 offenders on one member,
+HARD-43 = 1 member at 4,940 vs a ledger total of 4,898), which is why it held the
+relation at the source (`SOURCE_HELD`, data-lab 6e55c7d). The published entry
+point is a DB function:
+
+```sql
+SELECT * FROM pos.rechain_loyalty_ledger(ARRAY[<member ids>]::uuid[]);
+--  rows_rechained | redemptions_reduced | members_rebalanced
+```
+
+It runs the same walk from zero for the named members (including the clamp),
+re-sets `points_balance` to the re-derived chain end (0 when no row remains) and
+is idempotent. `control.generator_contract.source_delete_requires_rederive`
+names it, so the contract states the requirement instead of implying that every
+relation is safe to prune. Delivered through `schema.sql` (fresh),
+`standalone/migrations/009_loyalty_rechain.sql` (every boot) and
+`ensure_loyalty_rechain_function` (a dev-stack volume that predates it); pinned
+by `grocery/generator/tests/test_loyalty_rechain.py`.
+
 
 ### Generation-order guarantee
 

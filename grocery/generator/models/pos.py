@@ -1600,6 +1600,216 @@ def settle_loyalty_ledger(conn, since, member_ids=None) -> Dict[str, int]:
     return stats
 
 
+# --------------------------------------------------------------------------- #
+# The published source-side re-derive (t_fc63e4f3)
+# --------------------------------------------------------------------------- #
+# `balance_after` (HARD-42) and `pos.loyalty_members.points_balance` (HARD-43)
+# are DERIVED from a member's whole chain, and until this card only the batch
+# writer above could re-derive them — for the members a batch happened to touch.
+# An external pruner therefore could not delete a ledger row without stranding a
+# PERMANENT drift: delete a member's OLDEST row and every survivor is wrong by
+# that row's net, which is a legitimate PREFIX — the survivors stay
+# pairwise-perfect, so no step/chain-suffix assertion can see it (data-lab's
+# `assert_loyalty_points_balance` carves out each member's first surviving row
+# by construction). Measured by data-lab on dev/106, 2026-12-07: one 42-point
+# row took HARD-42 from 0 to 76 offenders on one member and HARD-43 to 1 member
+# (`points_balance` 4,940 vs a ledger total of 4,898).
+#
+# data-lab responded by HOLDING the relation at the source (`SOURCE_HELD`,
+# data-lab 6e55c7d) — never pruning it, at any grain or window — while the EDW's
+# raw copy is still pruned. The hold is correct but unbounded, because
+# `control.generator_contract.min_source_retention_days` still advertised the
+# delete as supported for every relation.
+#
+# `pos.rechain_loyalty_ledger(member_ids uuid[])` is the missing half: delete
+# the rows, call this for the members the delete touched (in the same
+# transaction), and HARD-40/42/43 are green again. It is the
+# `scripts/fix_loyalty_balance_after_source.sql` closed form — the same walk
+# `settle_loyalty_ledger` does, including the unfundable-redemption clamp —
+# restricted to a member set, so a handful of members costs a handful of rows.
+#
+# THREE COPIES OF THIS DDL, ONE GATE. Here (the installation path for a
+# dev-stack volume that predates the card, via
+# `ensure_loyalty_rechain_function`), `schema.sql` (a fresh bootstrap, and the
+# schema-prefix sandbox the tests apply) and
+# `standalone/migrations/009_loyalty_rechain.sql` (every boot of the shipped
+# image, as `postgres`). `tests/test_loyalty_rechain.py` compares the three
+# bodies, so changing one copy without the others fails the suite.
+LOYALTY_RECHAIN_DDL = """
+CREATE OR REPLACE FUNCTION pos.rechain_loyalty_ledger(member_ids uuid[] DEFAULT NULL)
+RETURNS TABLE (rows_rechained integer, redemptions_reduced integer, members_rebalanced integer)
+LANGUAGE plpgsql
+AS $rechain$
+DECLARE
+    v_rows    integer := 0;
+    v_reduced integer := 0;
+    v_members integer := 0;
+BEGIN
+    -- The chain of every SURVIVING row, from zero, in the ledger's one
+    -- canonical order. Closed form of the row-by-row walk in
+    -- `settle_loyalty_ledger` / `fix_loyalty_balance_after_source.sql`:
+    --     b_i = s_i + GREATEST(0, MAX over j<=i of (earned_j - s_j))
+    -- with `s` the running sum of nets and `base` 0 (a re-derive from the rows
+    -- that remain). A redemption the chain cannot fund is cut back to what it
+    -- can, exactly as `_clamp_unfundable_redemptions` does.
+    WITH scoped AS (
+        SELECT lpt.pt_id,
+               lpt.member_id,
+               COALESCE(t.transaction_dt, TIMESTAMPTZ '-infinity') AS instant,
+               lpt.points_earned AS earned,
+               lpt.points_redeemed AS redeemed,
+               lpt.points_earned - lpt.points_redeemed AS net
+        FROM pos.loyalty_point_transactions lpt
+        LEFT JOIN pos.transactions t ON t.transaction_id = lpt.transaction_id
+        WHERE member_ids IS NULL
+           OR lpt.member_id = ANY(member_ids)
+    ), cum AS (
+        SELECT scoped.*,
+               SUM(net) OVER w AS running
+        FROM scoped
+        WINDOW w AS (PARTITION BY member_id ORDER BY instant, pt_id
+                     ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+    ), walk AS (
+        SELECT cum.*,
+               running + GREATEST(0, MAX(earned - running) OVER w) AS balance_after
+        FROM cum
+        WINDOW w AS (PARTITION BY member_id ORDER BY instant, pt_id
+                     ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+    ), fixed AS (
+        SELECT walk.*,
+               CASE WHEN redeemed = 0 THEN 0
+                    ELSE earned + LAG(balance_after, 1, 0) OVER w - balance_after
+               END AS redeemed_after
+        FROM walk
+        WINDOW w AS (PARTITION BY member_id ORDER BY instant, pt_id)
+    ), updated AS (
+        UPDATE pos.loyalty_point_transactions lpt
+        SET balance_after   = fixed.balance_after,
+            points_redeemed = fixed.redeemed_after
+        FROM fixed
+        WHERE lpt.pt_id = fixed.pt_id
+          AND (lpt.balance_after <> fixed.balance_after
+               OR lpt.points_redeemed <> fixed.redeemed_after)
+        RETURNING (fixed.redeemed <> fixed.redeemed_after) AS clamped
+    )
+    SELECT count(*)::integer,
+           (count(*) FILTER (WHERE clamped))::integer
+    INTO v_rows, v_reduced
+    FROM updated;
+
+    -- `points_balance` is DERIVED, not state: the member's ledger total, 0 when
+    -- no row remains. Driven from `pos.loyalty_members` (LEFT JOIN,
+    -- COALESCE(..., 0)) so a member whose rows were ALL deleted is zeroed
+    -- rather than skipped — the population bug
+    -- `fix_loyalty_balance_after_source.sql` step 2 had to be taught. `tier` is
+    -- deliberately untouched: a delete can only LOWER a balance and the
+    -- generator's tier rule is raise-only (`_raise_tier`).
+    WITH totals AS (
+        SELECT m.member_id,
+               COALESCE(SUM(l.points_earned - l.points_redeemed)::integer, 0) AS total
+        FROM pos.loyalty_members m
+        LEFT JOIN pos.loyalty_point_transactions l ON l.member_id = m.member_id
+        WHERE member_ids IS NULL
+           OR m.member_id = ANY(member_ids)
+        GROUP BY m.member_id
+    ), updated AS (
+        UPDATE pos.loyalty_members m
+        SET points_balance = totals.total,
+            updated_at     = NOW()
+        FROM totals
+        WHERE m.member_id = totals.member_id
+          AND m.points_balance <> totals.total
+        RETURNING m.member_id
+    )
+    SELECT count(*)::integer INTO v_members FROM updated;
+
+    rows_rechained      := v_rows;
+    redemptions_reduced := v_reduced;
+    members_rebalanced  := v_members;
+    RETURN NEXT;
+    RETURN;
+END;
+$rechain$;
+"""
+
+
+def ensure_loyalty_rechain_function(conn) -> bool:
+    """Install `pos.rechain_loyalty_ledger` on a data dir that predates it.
+
+    Same trap, same remedy as `customers.ensure_tables` and
+    `weather.ensure_table`: `schema.sql` only reaches a FRESH bootstrap, so a
+    dev-stack bind mount generated before this card has no function, and the
+    pruner's documented call would fail `function ... does not exist` at the
+    moment it matters. Idempotent and additive — one catalog probe per boot.
+
+    CREATE only when ABSENT, never REPLACE: on the shipped image the function is
+    created (and kept current) by `009_loyalty_rechain.sql` as `postgres`, and
+    the generator's role is not its owner — a REPLACE from here would raise
+    `must be owner of function` and take the boot down for no reason.
+
+    Returns True when it created the function on this call.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT to_regprocedure('pos.rechain_loyalty_ledger(uuid[])')"
+            " IS NOT NULL")
+        if cur.fetchone()[0]:
+            return False
+        cur.execute(LOYALTY_RECHAIN_DDL)
+    conn.commit()
+    log.info("Installed pos.rechain_loyalty_ledger on a data dir that "
+             "predated it (t_fc63e4f3)")
+    return True
+
+
+def rechain_loyalty_ledger(conn, member_ids=None) -> Dict[str, int]:
+    """Re-derive the loyalty chain of `member_ids` from the rows that remain.
+
+    THE PUBLISHED SOURCE-SIDE ENTRY POINT for an external pruner. A caller that
+    deletes `pos.loyalty_point_transactions` rows (data-lab's
+    `apply_retention.py --target source`) must call this for the members the
+    delete touched, in the same transaction, or the two derived columns it
+    orphaned stay drifted forever. `control.generator_contract` publishes that
+    requirement as `source_delete_requires_rederive`; the SQL signature is
+    `pos.rechain_loyalty_ledger(member_ids uuid[])` and this wrapper is the
+    same call for Python callers (the generator, the tests).
+
+    What it does, in the ledger's one canonical order
+    `(COALESCE(t.transaction_dt, '-infinity'), pt_id)`:
+
+    1. `balance_after` of every SURVIVING row of the named members = the running
+       sum from zero, with a redemption the chain cannot fund cut back to what
+       it can (deleting an opening row lowers every later balance, so a
+       redemption that was funded can become unfundable);
+    2. `pos.loyalty_members.points_balance` = the member's ledger total, 0 when
+       no row remains, and `updated_at` bumped only where it changed.
+
+    `member_ids=None` re-derives EVERY member (a whole-ledger repair); an empty
+    list is a no-op. Scoped and set-based: one window pass over the named
+    members' rows, so a handful of members is cheap.
+
+    Idempotent — a second call writes nothing (both UPDATEs skip equal rows), so
+    it is safe to run on a clean ledger as well as after a delete. The DB
+    function runs in the caller's transaction and cannot commit; this wrapper
+    commits, like its neighbours in this module.
+    """
+    members = None if member_ids is None else sorted({str(m) for m in member_ids})
+    stats = {'rows_rechained': 0, 'redemptions_reduced': 0,
+             'members_rebalanced': 0}
+    if members is not None and not members:
+        return stats
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT rows_rechained, redemptions_reduced, members_rebalanced"
+            "  FROM pos.rechain_loyalty_ledger(%(members)s::uuid[])",
+            {'members': members})
+        row = cur.fetchone()
+    conn.commit()
+    if row is not None:
+        stats = dict(zip(stats, (int(value or 0) for value in row)))
+    return stats
+
+
 def _record_loyalty_points(conn, txn_records: list, cfg: Config,
                            scenario=None) -> None:
     """

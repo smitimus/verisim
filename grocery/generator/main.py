@@ -459,6 +459,11 @@ def seed_all(conn, cfg):
     # change only reaches a fresh bootstrap, so an install generated before this
     # card has no `weather` schema at all. Idempotent and additive.
     weather.ensure_table(conn)
+    # Same trap, same remedy, for the published loyalty re-derive (t_fc63e4f3):
+    # a dev-stack bind mount generated before the card has no
+    # `pos.rechain_loyalty_ledger`, and an external pruner's documented call
+    # would fail at the moment it matters. Idempotent and additive.
+    pos.ensure_loyalty_rechain_function(conn)
     locations = hr.seed_locations(conn, cfg)
     employees = hr.seed_employees(conn, cfg, locations)
     departments = pos.seed_departments(conn, cfg)

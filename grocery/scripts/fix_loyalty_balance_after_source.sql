@@ -5,6 +5,18 @@
 -- column it feeds — on an EXISTING data dir, so HARD-40/42/43 go green without
 -- regenerating history.
 --
+-- THIS IS THE WHOLE-LEDGER MANUAL FORM. For the published, MEMBER-SCOPED entry
+-- point — the one an external pruner (data-lab's source retention) must call
+-- after deleting ledger rows, and the one the contract names as
+-- `source_delete_requires_rederive` — use the DB function instead (t_fc63e4f3):
+--
+--     SELECT * FROM pos.rechain_loyalty_ledger(ARRAY[<member ids>]::uuid[]);
+--
+-- It is the same walk, restricted to a member set, idempotent, and it also
+-- reports what it wrote. This file stays as the DBA's whole-ledger repair tool
+-- and as the readable derivation of the closed form below; if either changes,
+-- change both.
+--
 -- WHY THIS EXISTS (t_4df9f782). The ledger is a chain: a row's balance is the
 -- running sum of that member's rows up to it. The generator used to derive it
 -- from a whole-ledger SUM, so every row a BACKFILL wrote after realtime had

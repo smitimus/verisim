@@ -46,12 +46,13 @@ change (the floor moves at midnight):
 SELECT contract_key, contract_value, detail, updated_at
   FROM control.generator_contract;
 
- contract_key              | contract_value
----------------------------+---------------
- contract_version          | 1
- backfill_window_days      | 30
- backfill_floor_date       | 2026-10-16
- min_source_retention_days | 31
+ contract_key                       | contract_value
+------------------------------------+------------------------------------------
+ contract_version                   | 1
+ backfill_window_days               | 30
+ backfill_floor_date                | 2026-10-16
+ min_source_retention_days          | 31
+ source_delete_requires_rederive    | pos.rechain_loyalty_ledger(uuid[])
 ```
 
 * `control.generator_contract` — `grocery/generator/schema.sql` (fresh volumes) and
@@ -64,7 +65,8 @@ SELECT contract_key, contract_value, detail, updated_at
   knob for exactly that reason, t_03d2f5c1), so they answer `published: false` with
   `publishes_contract: false` and a by-design note — a permanent answer, not a
   pending write (t_2a7996b5). `publishes_contract` is what separates "a container
-  still seeding" from "this engine never publishes one".
+  still seeding" from "this engine never publishes one". The re-derive key rides
+  inside the route's `contract` map; the top-level fields are only the window's.
 * Nothing inserts rows from SQL: the running generator owns them, so the table
   always describes the process actually writing the database, not the checkout.
 
@@ -87,6 +89,71 @@ retention deletes everything before `today-31 05:00`, strictly below the floor.
 * **`grocery_retention`'s `report_source_window`** task runs the dry run nightly
   and now prints the contract next to the plan, so a slot whose windows drift
   apart is visible before anyone applies a delete.
+
+## A delete that needs a re-derive (t_fc63e4f3)
+
+`min_source_retention_days` answers "may a delete of day *D* be undone?" It does
+**not** answer "is a delete harmless?". For one relation it is not:
+
+`pos.loyalty_point_transactions` is **derived** data. `balance_after` (HARD-42)
+is the member's running sum from zero in the ledger's one canonical order
+`(COALESCE(t.transaction_dt, '-infinity'), pt_id)`, and
+`pos.loyalty_members.points_balance` (HARD-43) is the end of that chain. Deleting
+a member's **oldest** row is a legitimate *prefix*, so every survivor is wrong by
+that row's net and they are all still pairwise-perfect — no step or chain-suffix
+assertion can see it. Measured on dev/106, 2026-12-07: one 42-point row taken by
+a `--target source` delete left HARD-42 = **76** offenders on one member and
+HARD-43 = **1** member (4,940 vs a ledger total of 4,898). Nothing re-derived
+them: the only re-derive is the generator's batch writer
+(`settle_loyalty_ledger`), which touches only the members a batch wrote.
+
+The answer is a published entry point, and the contract now names it:
+
+```
+source_delete_requires_rederive | pos.rechain_loyalty_ledger(uuid[])
+```
+
+### The entry point
+
+```sql
+SELECT * FROM pos.rechain_loyalty_ledger(ARRAY[<member ids>]::uuid[]);
+--  rows_rechained | redemptions_reduced | members_rebalanced
+```
+
+| | |
+|---|---|
+| **name** | `pos.rechain_loyalty_ledger(member_ids uuid[])` |
+| **arguments** | the members whose ledger rows the caller deleted. `NULL` = **every** member (whole-ledger repair); `'{}'` = no-op. |
+| **scope** | exactly the named members' rows. Set-based — one window pass, no row-by-row loop — so a handful of members costs a handful of rows. |
+| **writes** | `pos.loyalty_point_transactions.balance_after` and, where the chain cannot fund one, `points_redeemed` cut back to what it can (the same clamp the batch writer applies); then `pos.loyalty_members.points_balance` = the member's ledger total, `0` when no row remains, `updated_at` bumped only where it changed. |
+| **does not write** | `tier` (raise-only rule; a delete can only lower a balance), and nothing outside the named members. |
+| **idempotent** | yes — a second call writes nothing (both UPDATEs skip equal rows). Safe on a clean ledger. |
+| **transaction** | a function, so it runs in the caller's transaction and cannot commit; call it right after the `DELETE`. |
+| **privileges** | `SECURITY INVOKER`: the caller applies its own rights, no escalation. |
+
+### How the pruning side uses it
+
+Delete the ledger rows, then — in the same transaction — call the function for
+the members the delete touched (a `DELETE … RETURNING member_id`, or the member
+ids read before the delete), then assert HARD-40/42/43 are green. The hold this
+card replaces (`SOURCE_HELD` in data-lab's `apply_retention.py`, data-lab
+6e55c7d) exists only because this entry point did not.
+
+### Where it is delivered
+
+* `grocery/generator/schema.sql` — a fresh bootstrap, and the schema-prefix
+  sandbox the tests apply.
+* `grocery/standalone/migrations/009_loyalty_rechain.sql` — every boot of the
+  shipped image, as `postgres`, so an existing volume (dev/106, test/107, a
+  release stack) has it before the generator process starts.
+* `models/pos.py` — `LOYALTY_RECHAIN_DDL` + `ensure_loyalty_rechain_function`,
+  for a **dev-stack** bind mount that predates the card (`schema.sql` never
+  reaches an existing dir) and `rechain_loyalty_ledger(conn, member_ids)`, the
+  same call for Python callers.
+
+Three copies of one body, one gate: `tests/test_loyalty_rechain.py` compares the
+three texts and, on a real Postgres, reproduces the prefix delete, proves
+HARD-40/42/43 go green and a second call writes nothing.
 
 ## Changing the window
 

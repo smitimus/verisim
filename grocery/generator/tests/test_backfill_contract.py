@@ -114,7 +114,8 @@ def test_contract_values_publishes_the_four_keys():
     values = contract.contract_values(_Cfg(), today=date(2026, 11, 15))
 
     assert set(values) == {contract.KEY_VERSION, contract.KEY_WINDOW,
-                           contract.KEY_FLOOR, contract.KEY_MIN_RETENTION}
+                           contract.KEY_FLOOR, contract.KEY_MIN_RETENTION,
+                           contract.KEY_REDERIVE}
     assert values[contract.KEY_VERSION]['value'] == contract.CONTRACT_VERSION
     assert values[contract.KEY_WINDOW]['value'] == '30'
     assert values[contract.KEY_FLOOR]['value'] == '2026-10-16'
@@ -123,6 +124,30 @@ def test_contract_values_publishes_the_four_keys():
     for row in values.values():
         assert row['value']
         assert row['detail']
+
+
+def test_contract_names_the_loyalty_rederive_requirement():
+    """t_fc63e4f3: a source delete of derived ledger rows needs a re-derive.
+
+    The card's third acceptance line — "the contract names the requirement" —
+    is pinned here rather than in prose: the KEY is what the pruning side reads,
+    and the VALUE is the callable it must issue, so a rename on either side is
+    the same defect the window keys already guard against.
+    """
+    class _Gen:
+        backfill_window_days = 30
+
+    class _Cfg:
+        generator = _Gen()
+
+    values = contract.contract_values(_Cfg(), today=date(2026, 11, 15))
+    row = values[contract.KEY_REDERIVE]
+    assert row['value'] == 'pos.rechain_loyalty_ledger(uuid[])'
+    assert 'pos.loyalty_point_transactions' in row['detail']
+    assert 'member' in row['detail']
+    # The version stays 1: data-lab's live suite pins it exactly and treats the
+    # key set as a subset, so an ADDITIVE key must not red a deployed reader.
+    assert contract.CONTRACT_VERSION == '1'
 
 
 # --------------------------------------------------------------------------- #

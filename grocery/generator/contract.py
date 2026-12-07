@@ -28,6 +28,7 @@ retention job can read with the same DSN it already has:
       backfill_window_days      30
       backfill_floor_date       2026-10-16      (today - window; moves daily)
       min_source_retention_days 31              (window + 1)
+      source_delete_requires_rederive           pos.rechain_loyalty_ledger(uuid[])
 
 THE ORDERING RULE, AND WHY IT IS window + 1
 -------------------------------------------
@@ -59,6 +60,32 @@ The retention job talks to the source DB and nothing else — no HTTP client, no
 filesystem mount into this image. The DB is the only surface both halves share,
 and the values are what the *running* generator actually enforces (a config
 change publishes on the next tick), not what a checkout claims.
+
+A DELETE THAT NEEDS A RE-DERIVE (t_fc63e4f3)
+--------------------------------------------
+`min_source_retention_days` says a source delete below the floor is permanent.
+It does not say a delete is *harmless*: `pos.loyalty_point_transactions` is
+DERIVED data (`balance_after` = HARD-42, `pos.loyalty_members.points_balance` =
+HARD-43, both the member's whole chain), so removing a member's OLDEST row
+leaves every survivor wrong by that row's net — a legitimate prefix, invisible
+to any pairwise assertion. data-lab measured it on dev/106 (2026-12-07: one
+42-point row -> HARD-42 = 76 offenders on one member, HARD-43 = 1 member) and
+responded by holding the relation at the source (`SOURCE_HELD`, data-lab
+6e55c7d), which is correct but unbounded.
+
+So the contract states the requirement rather than leaving a reader to infer
+it: `source_delete_requires_rederive` names the function an external delete must
+call for the members it touched (same transaction, after the delete), and it is
+published for the same reason as the window: the pruning side has only this
+DSN. `pos.rechain_loyalty_ledger(member_ids uuid[])` is idempotent and scoped,
+so calling it is cheap and calling it twice is free.
+
+CONTRACT_VERSION STAYS 1 FOR THIS KEY, deliberately: adding a key changes no
+existing key's shape or meaning, the pruning side reads the table as a
+key -> value dict, and data-lab's live suite pins `contract_version = '1'`
+*exactly* while treating the key set as a subset — bumping here would red a
+deployed suite before data-lab's reader had a chance to land. A bump is for a
+rename or a changed meaning, and that is the next card's call, not this one's.
 """
 from __future__ import annotations
 
@@ -84,6 +111,12 @@ KEY_VERSION = 'contract_version'
 KEY_WINDOW = 'backfill_window_days'
 KEY_FLOOR = 'backfill_floor_date'
 KEY_MIN_RETENTION = 'min_source_retention_days'
+
+#: The publish side of "a source delete that removes derived rows needs the
+#: re-derive". The VALUE is the callable, spelled the way the pruning side can
+#: paste it into a `SELECT`; the DETAIL names the relation and the columns.
+KEY_REDERIVE = 'source_delete_requires_rederive'
+REDERIVE_FUNCTION = 'pos.rechain_loyalty_ledger(uuid[])'
 
 CREATE_TABLE_SQL = f"""
 CREATE TABLE IF NOT EXISTS {TABLE} (
@@ -171,6 +204,15 @@ def contract_values(cfg, today: Optional[date] = None) -> Dict[str, dict]:
             'value': str(minimum),
             'detail': ('minimum retention --days for the source DB: a smaller '
                        'window deletes a day this generator may still write'),
+        },
+        KEY_REDERIVE: {
+            'value': REDERIVE_FUNCTION,
+            'detail': ('a source-side delete of pos.loyalty_point_transactions '
+                       'rows must call this for the deleted member ids, in the '
+                       'same transaction: balance_after (HARD-42) and '
+                       'pos.loyalty_members.points_balance (HARD-43) are the '
+                       "member's whole chain and nothing else re-derives them "
+                       '(t_fc63e4f3)'),
         },
     }
 
