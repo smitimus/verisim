@@ -988,6 +988,51 @@ def test_workflows_checker_bans_a_non_hub_login_target(tmp_path, capsys):
     assert "second publish target" in out, out
 
 
+# ── the CLI must check the tree it is POINTED AT (t_c11a6bf3) ────────────────
+# The docstring promised `python tools/check_workflows.py <checkout>` while the
+# `__main__` block threw argv away, so the CLI printed ITS OWN checkout's verdict.
+# A review-time mutation probe against a copy planted a gated ghcr.io login, ran the
+# CLI against the copy, read "OK — Docker Hub is the only publish target" and rc 0,
+# and concluded the guard was dead. Every shell-level RED/GREEN control built on that
+# invocation passes vacuously — the exact failure class this checker's own tests
+# exist to prevent. These run a REAL subprocess: `main(root)` was never broken, so
+# importing the module would test the half that already worked.
+
+def test_workflows_cli_checks_the_checkout_it_is_given(tmp_path):
+    """RED: a mutation planted in a copy must be seen by the shell invocation."""
+    tree = tmp_path / "copy"
+    wf_dir = tree / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "clean.yml").write_text(_CLEAN_WORKFLOW)
+    cli = str(TOOLS / "check_workflows.py")
+
+    clean = subprocess.run([sys.executable, cli, str(tree)], capture_output=True, text=True)
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+
+    (wf_dir / "regressed.yml").write_text(_HUB_ONLY_WORKFLOW)
+    mutated = subprocess.run([sys.executable, cli, str(tree)], capture_output=True, text=True)
+    assert mutated.returncode == 1, (
+        "the CLI ignored its <checkout> argument and checked its own tree, so the "
+        "mutation planted in the copy was never seen (t_c11a6bf3):\n"
+        f"{mutated.stdout}{mutated.stderr}"
+    )
+    assert "logs in to registry 'ghcr.io'" in mutated.stdout, mutated.stdout
+
+
+def test_workflows_cli_without_an_argument_checks_its_own_checkout():
+    """The default is unchanged: no argument means the tree this file lives in.
+
+    This is the shape CI uses (`run: .venv/bin/python tools/check_workflows.py`), so
+    it is pinned separately from the `main()` case the suite calls in-process.
+    """
+    result = subprocess.run(
+        [sys.executable, str(TOOLS / "check_workflows.py")],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "verisim-grocery.yml: OK" in result.stdout, result.stdout
+
+
 # ── the runner's disk: reclaim before build, own leftovers after (t_66c9f612) ──
 
 _DISK_REGRESSED_WORKFLOW = """\
@@ -1265,26 +1310,43 @@ def test_checkers_do_not_read_sys_argv_at_import(name):
     .../tests/.github/workflows" and exited 2.
 
     The local runner used during development chdir'd and rewrote argv itself,
-    so it reproduced the intended behaviour and never the real one. The check
-    is on the source text rather than a rerun, and it looks for argv being
-    *used* rather than merely mentioned — these checkers explain the rule in
-    their own comments, and a bare substring match would fail on that.
+    so it reproduced the intended behaviour and never the real one. The rule is
+    pinned on the source text: the checkout comes from `__file__`, and argv is
+    indexed only inside the `if __name__ == "__main__":` block, which an import
+    never executes. That boundary is deliberate — `python tools/<checker>.py
+    [checkout]` is a documented CLI contract (t_c11a6bf3: the docstring promised
+    one while the CLI discarded argv, so a mutation probe against a copy measured
+    the clean tree and exited 0), and pytest's argv is what must never become a
+    root. Comments and the module docstring are stripped first: these checkers
+    explain the rule in their own prose, and a bare substring match would fail
+    on that.
     """
     src = (TOOLS / f"{name}.py").read_text(encoding="utf-8")
 
-    # Strip comments and docstrings, then look for a real attribute access.
-    code = []
-    for line in src.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("#"):
-            continue
-        code.append(line.split("  # ", 1)[0])
-    body = "\n".join(code)
+    # Only the pre-`__main__` region runs on import, so only that half can pick up
+    # pytest's argv. Below the guard the CLI contract is allowed to read one.
+    import_time = src.split('if __name__ == "__main__":', 1)[0]
+
+    lines = import_time.splitlines()
+    if lines and lines[0].lstrip().startswith('"""'):
+        for end, line in enumerate(lines):
+            if end and line.strip().endswith('"""'):
+                lines = lines[end + 1:]
+                break
+    body = "\n".join(
+        line.split("  # ", 1)[0]
+        for line in lines
+        if not line.strip().startswith("#")
+    )
 
     assert "argv[" not in body, (
-        f"tools/{name}.py indexes argv — under `python -m pytest` that is the "
-        f"path pytest was given, not the repo root. Derive CHECKOUT from "
-        f"pathlib.Path(__file__).resolve().parents[1] instead."
+        f"tools/{name}.py indexes argv at import time — under `python -m pytest` "
+        f"that is the path pytest was given, not the repo root. Derive CHECKOUT "
+        f"from pathlib.Path(__file__).resolve().parents[1] instead."
+    )
+    assert "__file__" in body, (
+        f"tools/{name}.py must derive its checkout from its own location "
+        f"(`pathlib.Path(__file__).resolve()…`), not from the working directory"
     )
 
 

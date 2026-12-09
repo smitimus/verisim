@@ -23,7 +23,13 @@ parses every workflow and asserts the shape the release contract depends on:
   survive anywhere (ghcr.io and quay.io included — an "allowlist" of other hosts is
   a second target with a friendlier name).
 
-Usage:  python tools/check_workflows.py <checkout>
+Usage:  python tools/check_workflows.py [checkout]
+
+`checkout` defaults to the tree this file lives in. On the command line it is read
+from `sys.argv[1]` in the `__main__` block at the bottom — the ONLY place argv is
+consulted, because this module is imported by the test suite, where argv belongs to
+pytest and argv[1] is whatever path pytest was pointed at (t_a6ecb731). Code that
+imports the module points it at a copy with `main(root)`.
 """
 from __future__ import annotations
 
@@ -34,9 +40,13 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _offline_deps  # noqa: E402  (needs the sys.path insert above)
 
-# The repo root, derived from this file's location — NOT from sys.argv. This
-# module is imported by the test suite, where sys.argv belongs to pytest and
-# argv[1] is whatever path pytest was pointed at (t_a6ecb731, caught in CI).
+# The DEFAULT repo root, derived from this file's location. sys.argv is NOT read at
+# import time: this module is imported by the test suite, where sys.argv belongs to
+# pytest and argv[1] is whatever path pytest was pointed at (t_a6ecb731, caught in
+# CI), so a positional argument taken here would be pytest's. A command-line caller
+# can still name a checkout — that is read in the `__main__` block, which an import
+# never executes (t_c11a6bf3: the docstring promised it and argv was discarded, so a
+# shell-level mutation probe against a copy printed THIS tree's verdict and exited 0).
 CHECKOUT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOWS = CHECKOUT / ".github" / "workflows"
 
@@ -44,10 +54,12 @@ WORKFLOWS = CHECKOUT / ".github" / "workflows"
 REQUIRED_JOBS = ("test", "integration", "publish")
 
 
-def main(root: pathlib.Path | None = None) -> int:
-    # `root` exists so a test can point the checker at a mutated copy (same shape
-    # as tools/check_publish_tags.py::main); production callers pass nothing and
-    # get the checkout this file lives in.
+def main(root: pathlib.Path | str | None = None) -> int:
+    # `root` exists so a caller can point the checker at a mutated copy (same shape
+    # as tools/check_publish_tags.py::main): the test suite passes one positionally,
+    # and the CLI passes sys.argv[1]. Production callers pass nothing and get the
+    # checkout this file lives in.
+    root = pathlib.Path(root) if root is not None else None
     workflows_dir = (root / ".github" / "workflows") if root is not None else WORKFLOWS
     # yaml is a declared dependency of this project (pyproject/requirements), so
     # CI has it; the offline helper only matters on hosts that cannot pip install.
@@ -492,4 +504,9 @@ def main(root: pathlib.Path | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # The shell contract is `python tools/check_workflows.py [checkout]`. argv is
+    # read HERE and nowhere else: the test suite imports this module, and that never
+    # executes this block, so pytest's own argv can never become a root (t_a6ecb731).
+    # Discarding argv (t_c11a6bf3) made a shell-level mutation probe measure THIS
+    # checkout while its caller believed it had measured the copy — and exit 0.
+    raise SystemExit(main(pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else None))
