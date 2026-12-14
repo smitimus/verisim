@@ -134,7 +134,8 @@ class _FakeDB:
     test store, so a test that does not care about coverage still ships lines.
     """
 
-    def __init__(self, already=(), shelf=_UNSET, demand=None, visits=_UNSET):
+    def __init__(self, already=(), shelf=_UNSET, demand=None, visits=_UNSET,
+                 schedule_active=True, supplier_active=True):
         self.writes = []          # (statement, params) as `execute` saw them
         self.batches = []         # (sql, rows, template) as execute_values saw them
         self.already = set(already)
@@ -147,6 +148,10 @@ class _FakeDB:
         self.demand = dict(demand or {})
         # {(supplier_id, location_id): visits_per_week}
         self.visits = ({(SUPPLIER, STORE): 4} if visits is _UNSET else dict(visits))
+        # The two `is_active` flags the candidates query reads (t_92b4e8b9):
+        # ds.is_active (the schedule) and s.is_active (its supplier).
+        self.schedule_active = schedule_active
+        self.supplier_active = supplier_active
 
     def cursor(self, *args, **kwargs):
         return _RecordingCursor(self)
@@ -162,7 +167,8 @@ class _FakeDB:
         if 'from inv.supplier_delivery_schedules' in lowered:
             if 'delivery_weekday' in lowered:
                 return [(SCHEDULE, SUPPLIER, STORE, 'dsd', 'FreshFields Produce',
-                         WINDOW_START)]
+                         WINDOW_START, self.schedule_active,
+                         self.supplier_active)]
             # The visits-per-week read (GROUP BY supplier, location).
             return [(supplier, location, per_week)
                     for (supplier, location), per_week in self.visits.items()]
@@ -341,6 +347,112 @@ def test_a_second_pass_over_the_same_day_writes_nothing(recording_execute_values
 
 
 # ---------------------------------------------------------------------------
+# The vendor wind-down — t_92b4e8b9
+# ---------------------------------------------------------------------------
+# A schedule with `is_active = FALSE` is dead, EXCEPT while its vendor is
+# winding down: the truck keeps landing against the OLD, closed schedules for
+# `wind_down_days` so `inv.dsd_deliveries` rows exist against an inactive
+# schedule (`mart_vendor_performance.dsd_deliveries_on_inactive_schedule`).
+#
+# The dates are pinned by monkeypatching the contract floor: with
+# oldest_writable_day = 2026-10-01 and FreshFields' retires_after_days = 20 and
+# wind_down_days = 7, the schedule closes on 2026-10-21 and the wind-down runs
+# to 2026-10-28 ("today" after it is 2026-10-29 onwards).
+FLOOR = date(2026, 10, 1)
+IN_WIND_DOWN = datetime(2026, 10, 25, 23, 30)
+AFTER_WIND_DOWN = datetime(2026, 10, 29, 23, 30)
+
+
+def _pin_floor(monkeypatch):
+    monkeypatch.setattr(suppliers.contract, 'oldest_writable_day',
+                        lambda cfg, today=None: FLOOR)
+
+
+def test_a_closed_schedule_still_delivers_while_its_vendor_winds_down(
+        recording_execute_values, monkeypatch):
+    _pin_floor(monkeypatch)
+    db = _FakeDB(schedule_active=False, supplier_active=True)
+
+    counts = _run(db, sim_dt=IN_WIND_DOWN)
+
+    assert counts['deliveries'] == 1, (
+        'a closed schedule in its vendor wind-down wrote no delivery')
+    assert db.statements_containing('INSERT INTO inv.dsd_deliveries')
+
+
+def test_a_retired_suppliers_old_schedule_still_delivers_inside_the_wind_down(
+        recording_execute_values, monkeypatch):
+    """The same drop after the supplier row went inactive (a replayed
+    wind-down day): the delivery still lands against the old schedule."""
+    _pin_floor(monkeypatch)
+    db = _FakeDB(schedule_active=False, supplier_active=False)
+
+    counts = _run(db, sim_dt=IN_WIND_DOWN)
+
+    assert counts['deliveries'] == 1
+
+
+def test_a_closed_schedule_is_skipped_once_the_wind_down_has_ended(
+        recording_execute_values, monkeypatch):
+    _pin_floor(monkeypatch)
+    db = _FakeDB(schedule_active=False, supplier_active=False)
+
+    counts = _run(db, sim_dt=AFTER_WIND_DOWN)
+
+    assert counts['deliveries'] == 0, (
+        'a retired vendor kept delivering after its wind-down ended')
+    assert db.statements_containing('INSERT INTO inv.dsd_deliveries') == []
+
+
+def test_a_deactivated_schedule_without_a_retirement_policy_is_still_skipped(
+        recording_execute_values, monkeypatch):
+    """Only a vendor configured to retire gets wind-down drops. An ordinary
+    schedule someone deactivated stays dead."""
+    _pin_floor(monkeypatch)
+    cfg = Config()
+    for vendor in cfg.vendors.vendors:
+        vendor.pop('retires_after_days', None)
+        vendor.pop('wind_down_days', None)
+    db = _FakeDB(schedule_active=False, supplier_active=True)
+
+    counts = _run(db, sim_dt=IN_WIND_DOWN, cfg=cfg)
+
+    assert counts['deliveries'] == 0
+
+
+def test_the_drop_query_reads_both_is_active_flags_instead_of_filtering_them(
+        recording_execute_values):
+    """The candidate read can no longer filter `ds.is_active AND s.is_active`
+    in SQL — the wind-down decision needs both flags in Python, because a
+    closed schedule is still eligible while its vendor is winding down."""
+    db = _FakeDB()
+    _run(db)
+
+    candidates = [sql for sql in db.statements_containing(
+        'FROM inv.supplier_delivery_schedules ds')
+        if 'delivery_weekday' in sql]
+    assert candidates, 'the drop pass never read its schedules'
+    sql = candidates[0]
+    assert 'ds.is_active' in sql and 's.is_active' in sql, sql
+    assert 'AND ds.is_active AND s.is_active' not in sql, (
+        'the candidate query still filters closed schedules in SQL, so a '
+        'wind-down drop can never be generated:\n%s' % sql)
+
+
+def test_the_visits_read_counts_closed_schedules_too(recording_execute_values):
+    """A wind-down drop is sized against the cadence the schedule was SEEDED
+    with; counting only active rows would fall back to one visit a week and
+    size every drop for a seven-day gap."""
+    db = _FakeDB()
+    _run(db)
+
+    visits = [sql for sql in db.statements_containing(
+        'FROM inv.supplier_delivery_schedules') if 'COUNT(*)' in sql]
+    assert visits, 'the drop pass never read its visit cadence'
+    assert 'WHERE is_active' not in visits[0], visits[0]
+
+
+# ---------------------------------------------------------------------------
 # The phase, as main.py runs it
 # ---------------------------------------------------------------------------
 def test_the_vendor_phase_writes_the_days_dsd_deliveries(monkeypatch):
@@ -352,11 +464,11 @@ def test_the_vendor_phase_writes_the_days_dsd_deliveries(monkeypatch):
     # different module object from `grocery.generator.models.suppliers` under
     # the repo-root layout — patch the one the caller actually holds.
     monkeypatch.setattr(gen_main.suppliers, 'fetch_suppliers',
-                        lambda conn: [_vendor()])
+                        lambda conn, **kwargs: [_vendor()])
     monkeypatch.setattr(
         gen_main.suppliers, 'advance_credit_memos',
         lambda *a, **k: {'submitted': 0, 'paid': 0, 'rejected': 0,
-                         'expired': 0})
+                         'expired': 0, 'written_off': 0})
     random.seed(20261019)
 
     deliveries, memos = gen_main._run_vendor_phase(
@@ -372,6 +484,7 @@ def test_the_vendor_phase_writes_the_days_dsd_deliveries(monkeypatch):
     assert memos['opened'] == 0
     assert memos['submitted'] == 0 and memos['paid'] == 0
     assert memos['rejected'] == 0 and memos['expired'] == 0
+    assert memos['written_off'] == 0
 
 
 def test_the_vendor_phase_still_contains_a_real_failure(monkeypatch):
@@ -402,7 +515,7 @@ def test_the_vendor_phase_still_contains_a_real_failure(monkeypatch):
 
     assert deliveries == {'deliveries': 0, 'lines': 0, 'short_lines': 0}
     assert memos == {'opened': 0, 'submitted': 0, 'paid': 0, 'rejected': 0,
-                     'expired': 0}
+                     'expired': 0, 'written_off': 0}
     assert any('Vendor phase failed' in record.getMessage()
                for record in records), (
         'a swallowed vendor-phase failure must leave a log line; got %r'

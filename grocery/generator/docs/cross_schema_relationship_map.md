@@ -376,6 +376,70 @@ and did it ever" is the question a claims-aging mart exists to answer. The
 filed inside the window, and that an `expired` / `written_off` memo never also
 claims a vendor resolution.
 
+**`written_off` has a writer (t_92b4e8b9).** It was in the `memo_status` CHECK
+and in the API docs from the start, and nothing ever set it: `advance_credit_memos`
+had only `open`→`submitted`, `open`→`expired` and `submitted`→`paid|rejected`, so
+`mart_vendor_performance.memos_written_off` counted a status the source could not
+produce and read 0 on every dataset (671 memos on pr-1/140, 0 written off).
+`WRITE_OFF_REASONS` names the short reasons the store does not chase — a
+`quality_reject` is OUR fault (goods picked and rejected at our own dock), so it
+is not a claim worth filing with the vendor. When the daily claim decision passes
+on filing such a claim (`credit_claim_rate`), the memo is written off at once; an
+open one that ever reached its claim deadline is written off rather than expired.
+
+The transition is `open` → `written_off` and no other, because the schema's
+`credit_terminal_has_no_vendor_resolution` CHECK requires a written-off memo to
+carry neither `submitted_dt` nor `resolved_dt` (it was never sent and never
+answered — it was settled by not paying), and data-lab's
+`assert_credit_memo_timeline_is_coherent` restates the same rule. So the
+rejection path (`submitted`→`rejected`→…) can never be written off, and the
+write-off UPDATE must never stamp either column.
+
+**A vendor can retire: schedules close first, the supplier goes inactive after
+the wind-down (t_92b4e8b9).** `inv.suppliers.is_active` and
+`inv.supplier_delivery_schedules.is_active` were both seeded TRUE and nothing
+ever set either FALSE — `seed_suppliers` even re-asserted `is_active = TRUE` on
+every boot's upsert — so `mart_vendor_performance.dsd_deliveries_on_inactive_schedule`
+(a delivery joined to a schedule whose `is_active` is false) was unrepresentable
+on generated data (7 suppliers, 0 inactive; 24 schedule rows, 0 on an inactive
+supplier; 47 deliveries, 0 on an inactive schedule, pr-1/140 2026-12-14).
+
+A `vendors.vendors[]` config entry may now carry two integers:
+
+  * `retires_after_days` — counted from the OLDEST WRITABLE DAY
+    (`contract.oldest_writable_day`, i.e. today − `generator.backfill_window_days`):
+    the day the vendor's delivery schedules close (`is_active = FALSE`);
+  * `wind_down_days` — days after that on which the vendor's truck still lands
+    against its OLD, closed schedules. The supplier row itself is deactivated the
+    day after the wind-down ends.
+
+`advance_vendor_lifecycle` runs at the start of `_run_vendor_phase` (before the
+day's drops) and only ever sets `is_active` FALSE, so a replayed day is
+idempotent and a restart cannot revive a retired vendor — which is why
+`seed_suppliers` no longer touches `is_active` on conflict, and still returns the
+inactive rows (a list of active vendors only would make `seed_supplier_assignments`
+re-draw a retired vendor's departments onto another vendor).
+
+The order is load-bearing: while the supplier row is still active, `ordering`
+still treats its SKUs as DSD and raises no store order for them, so the
+wind-down drops on the closed schedule remain the shelf's ONE replenishment
+channel — the rule this map states under "One shelf, ONE replenishment channel".
+Only after the wind-down ends does the supplier go inactive and its SKUs fall
+back to the warehouse, exactly as `ordering.py` already anticipated for a
+deactivated DSD vendor (`SEMA-30` filters `s.is_active`). `generate_dsd_deliveries`
+therefore reads the two `is_active` flags as columns and decides in Python
+(a closed schedule stays eligible only inside a configured wind-down window),
+and its visit-cadence read counts closed schedules too so a wind-down drop is
+sized against the cadence the schedule was seeded with. `fetch_suppliers`
+defaults to active-only for the inbound attribution paths (a retired vendor's
+SKUs are nobody's DSD channel) and `_run_vendor_phase` asks for
+`include_inactive=True` so it can still draw the winding-down vendor's drops.
+
+The shipped `grocery/config.yaml` and the `config.py` default catalogue put both
+keys on FreshFields Produce only (20 / 7 days on a 30-day window) — the one
+vendor that retires in the simulated window. An entry without them never
+retires, which is every vendor's behaviour before this card.
+
 ### Promotion validity windows (temporal — also NOT FK-enforced)
 
 The FK guarantees `pos.transaction_items.coupon_id` / `deal_id` resolves to a
@@ -548,6 +612,27 @@ were never written:
 
 Neither change alters the DDL: `max_uses` and `points_redeemed` were already
 there, they simply had no writer.
+
+### The loyalty card pool is re-read per simulated day (t_92b4e8b9)
+
+`pos.generate_pos_transactions` picks a ticket's `member_id` from the `members`
+list its caller hands it. `run_backfill` received ONE snapshot of that list and
+writes the whole 30-day window in a single call, so the pool never grew: the same
+300 seeded cards took every member ticket of every day (~290-300 of them active
+daily, ~95 % of the seeded cohort transacting every single day), while the ~6,000
+cards `signup_rate` created during the window were never eligible for any
+transaction. Measured pr-1/140 2026-12-14: 6,676 members, 585 distinct ever
+active across 31 activity dates, `mart_loyalty_rfm.recency_days = 0` for all 585
+(and NULL for the 6,091 who never transacted) — the RFM recency axis carried no
+signal, and the "daily cohort" was an artefact of the frozen snapshot rather than
+a generator design.
+
+`run_backfill` now re-reads `pos.fetch_loyalty_members(conn)` at the top of each
+simulated day — the same refresh the realtime loop does every `REFRESH_EVERY`
+ticks — so a card signed up on day D transacts from day D+1 onward and daily
+activity is spread across the membership. This is a deliberate DISTRIBUTION
+change, not a schema change: no column is added or altered, but the population
+with a last activity date and the shape of `recency_days` both move.
 
 ### The loyalty ledger is a CHAIN, and a forced backfill owns it (t_4df9f782)
 

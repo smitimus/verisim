@@ -33,10 +33,20 @@ WHAT IT DOES NOW
    `receive_delivered_loads` already excluded into `inv.short_ship_events`.
 5. `open_credit_memo` / `advance_credit_memos` — the claim and its lifecycle:
    open → submitted → paid | rejected, with expiry against the vendor's claim
-   window and a settlement delay drawn from the vendor's payment terms.
+   window and a settlement delay drawn from the vendor's payment terms. A claim
+   the store decides not to pursue is WRITTEN OFF instead (see
+   `WRITE_OFF_REASONS` below); `open` → `written_off` is the only transition the
+   schema's `credit_terminal_has_no_vendor_resolution` CHECK allows for it.
 6. `generate_dsd_deliveries` — DSD vendors deliver to the shelf on their own
    truck: `inv.dsd_deliveries` + items, stock on hand, and their own short-ship
    → credit path.
+7. `advance_vendor_lifecycle` — the vendor wind-down (t_92b4e8b9): a DSD vendor
+   can be configured to stand down late in the simulated window. Its delivery
+   schedules close first, its old schedules keep receiving its drops for a
+   short wind-down, and only then is the supplier row itself deactivated — the
+   only way `inv.suppliers.is_active` and
+   `inv.supplier_delivery_schedules.is_active` ever become FALSE, and the reason
+   `dsd_deliveries_on_inactive_schedule` is measurable on generated data.
 
 PLACEMENT IN THE TICK
 ---------------------
@@ -59,12 +69,13 @@ resolves is a real finding rather than a missing value.
 import hashlib
 import logging
 import random
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 
 from psycopg2.extras import execute_values
 
+import contract
 from config import Config
 from models import ordering
 
@@ -116,6 +127,30 @@ REASON_PAY_PROFILE = {
     'delivery_missed':       (0.55, 'Delivery window missed — claim disputed'),
     'quality_reject':        (0.30, 'Goods rejected at our dock — claim denied'),
 }
+
+# Which short reasons the store does NOT chase, and the memo it writes when it
+# passes on the claim (t_92b4e8b9).
+#
+# `memo_status = 'written_off'` was in the schema CHECK and in the API docs
+# from the start, and NOTHING ever wrote it: `advance_credit_memos` had only
+# open→submitted, open→expired and submitted→paid|rejected, so
+# `mart_vendor_performance.memos_written_off` counted a state the source could
+# not produce and read 0 on every dataset (671 memos on pr-1, 0 written off).
+#
+# A `quality_reject` is OUR fault — the goods were picked and rejected at our
+# own dock — so it is not a claim worth filing with the vendor; the store
+# absorbs it. The transition is `open` → `written_off`, and it is the ONLY
+# transition the schema allows: `credit_terminal_has_no_vendor_resolution`
+# requires a written-off memo to carry neither `submitted_dt` nor `resolved_dt`
+# (it was never sent and never answered — it was settled by not paying), and
+# data-lab's `assert_credit_memo_timeline_is_coherent` restates the same rule.
+# So the rejection path (submitted→rejected→...) can never be written off.
+#
+# The trigger is the same claim decision that decides submission: when the
+# store passes on filing a claim (`credit_claim_rate`), a reason in this tuple
+# is written off instead of being left open for a later pass. A reason NOT in
+# the tuple is left open, exactly as before.
+WRITE_OFF_REASONS = ('quality_reject',)
 
 
 def _validate_reason_pay_profile(profile=None):
@@ -375,9 +410,16 @@ def seed_suppliers(conn, cfg: Config) -> List[Dict]:
     at a supplier_id. Name and code are unique keys, so the update is keyed on
     whichever one the config carries.
 
-    Returns the vendor rows (id + every behaviour column), which the seeding
-    path needs to assign products and the inbound path needs to draw from — so
-    no caller has to re-read them.
+    `is_active` IS NOT TOUCHED ON CONFLICT (t_92b4e8b9). It is LIFECYCLE state,
+    owned by `advance_vendor_lifecycle` (a retired vendor is deactivated there),
+    and reviving it here would undo every retirement on the next container
+    start. A row this seed inserts defaults to TRUE; an existing row keeps
+    whatever the lifecycle left it at.
+
+    Returns EVERY vendor row — inactive ones included — because the seeding
+    path still has to resolve the incumbent vendor of a department whose
+    supplier has retired (a list of active vendors only would re-draw that
+    department onto another vendor and re-point the whole catalogue).
     """
     entries = [v for v in (cfg.vendors.vendors or []) if v and v.get('name')]
     if not entries:
@@ -420,15 +462,15 @@ def seed_suppliers(conn, cfg: Config) -> List[Dict]:
                 credit_window_days = EXCLUDED.credit_window_days,
                 credit_settle_mean_days = EXCLUDED.credit_settle_mean_days,
                 credit_settle_stddev_days = EXCLUDED.credit_settle_stddev_days,
-                is_active = TRUE,
                 updated_at = NOW()
         """, rows, template=(
             "(%s,%s,%s,%s::numeric,%s::numeric,%s::numeric,%s,%s,%s,%s)"))
     conn.commit()
 
-    vendors = fetch_suppliers(conn)
-    log.info("Seeded %d vendors (%d DSD)", len(vendors),
-             sum(1 for v in vendors if v['fulfillment_model'] == 'dsd'))
+    vendors = fetch_suppliers(conn, include_inactive=True)
+    log.info("Seeded %d vendors (%d DSD, %d inactive)", len(vendors),
+             sum(1 for v in vendors if v['fulfillment_model'] == 'dsd'),
+             sum(1 for v in vendors if not v.get('is_active', True)))
     return vendors
 
 
@@ -438,29 +480,37 @@ def _code_for(name: str) -> str:
     return (letters[:8] or 'VEN').upper()
 
 
-def fetch_suppliers(conn) -> List[Dict]:
+def fetch_suppliers(conn, include_inactive: bool = False) -> List[Dict]:
     """
-    Every active vendor, with every column the inbound path draws from.
+    Vendors, with every column the inbound path draws from.
 
     One read per seed / per daily pass — not one per line — so a 500-SKU
     backfill day is not 500 lookups.
+
+    Default is ACTIVE ONLY — what the inbound path (receiving short-ships,
+    product→vendor attribution) must see, because a retired vendor's SKUs are
+    nobody's DSD channel any more. The vendor phase asks for
+    `include_inactive=True` so it can still see the vendor behind a wind-down
+    schedule it is delivering against (t_92b4e8b9).
     """
+    where = "" if include_inactive else "WHERE is_active"
     with conn.cursor() as cur:
-        cur.execute("""
+        cur.execute(f"""
             SELECT supplier_id::text, supplier_name, supplier_code,
                    fulfillment_model, lead_time_mean_days,
                    lead_time_stddev_days, short_ship_rate, credit_eligible,
                    credit_window_days, credit_settle_mean_days,
-                   credit_settle_stddev_days
+                   credit_settle_stddev_days, is_active
             FROM inv.suppliers
-            WHERE is_active
+            {where}
             ORDER BY supplier_name
         """)
         columns = ['supplier_id', 'supplier_name', 'supplier_code',
                    'fulfillment_model', 'lead_time_mean_days',
                    'lead_time_stddev_days', 'short_ship_rate',
                    'credit_eligible', 'credit_window_days',
-                   'credit_settle_mean_days', 'credit_settle_stddev_days']
+                   'credit_settle_mean_days', 'credit_settle_stddev_days',
+                   'is_active']
         return [dict(zip(columns, row)) for row in cur.fetchall()]
 
 
@@ -474,8 +524,13 @@ def seed_dsd_schedules(conn, cfg: Config, suppliers: List[Dict],
     changed every boot would make "did the vendor deliver on schedule?"
     unanswerable, which is the only question a delivery schedule exists to
     answer. Idempotent on (supplier, location, weekday).
+
+    A retired vendor (`is_active = FALSE`) gets no NEW schedules — its old rows
+    stay on disk for its wind-down and for the delivery history that points at
+    them.
     """
-    dsd = [s for s in suppliers if s['fulfillment_model'] == 'dsd']
+    dsd = [s for s in suppliers if s['fulfillment_model'] == 'dsd'
+           and s.get('is_active', True)]
     if not dsd or not store_locations:
         return 0
 
@@ -508,6 +563,182 @@ def seed_dsd_schedules(conn, cfg: Config, suppliers: List[Dict],
     conn.commit()
     log.info("Seeded %d DSD delivery schedules", len(records))
     return len(records)
+
+
+# ---------------------------------------------------------------------------
+# Vendor wind-down (t_92b4e8b9)
+# ---------------------------------------------------------------------------
+# WHY THIS EXISTS
+# ---------------
+# `inv.suppliers.is_active` and `inv.supplier_delivery_schedules.is_active`
+# were both seeded TRUE and nothing ever set either FALSE, so
+# `mart.mart_vendor_performance.dsd_deliveries_on_inactive_schedule` — a
+# delivery joined to a schedule whose `is_active` is false — could only ever
+# read 0 on generated data. The column is a real measure for a vendor that
+# retires, so the source has to be able to retire one.
+#
+# HOW A VENDOR RETIRES
+# --------------------
+# A vendor's `vendors.vendors[]` config entry may carry two integers:
+#
+#   retires_after_days   the simulated day, counted from the OLDEST WRITABLE
+#                        DAY (`contract.oldest_writable_day` = today minus
+#                        `generator.backfill_window_days`), on which the
+#                        vendor's delivery schedules are closed.
+#   wind_down_days       days after that on which the vendor's truck still
+#                        lands against its OLD, now-inactive schedules; the
+#                        supplier row itself is deactivated the day after the
+#                        wind-down ends.
+#
+# Both are optional; an entry that omits them never retires, which is every
+# vendor's behaviour before this card.
+#
+# WHY TWO STAGES, IN THIS ORDER
+# -----------------------------
+# The schedule closes BEFORE the supplier does. While the supplier is still
+# `is_active`, `ordering.check_and_create_orders` still treats its SKUs as DSD
+# and does not raise a store order for them — so the wind-down drops landing on
+# the closed schedule remain the shelf's ONE replenishment channel (t_d59b551f).
+# Closing the supplier first would let the warehouse start ordering the same
+# SKUs while the old schedule was still delivering: two channels on one shelf.
+# The supplier row goes inactive only once the wind-down has ended, at which
+# point its SKUs fall back to the warehouse exactly as `ordering.py` already
+# anticipates for a deactivated DSD vendor.
+#
+# The dates are a pure function of (config, backfill window, today) — not of
+# row history a retention trim could delete — so a replayed backfill day
+# resolves the same closure date and a replay of a pre-retirement day still
+# produces that day's DSD deliveries.
+
+def _retirement_policy(entry: Optional[Dict]) -> Optional[Tuple[int, int]]:
+    """`(retires_after_days, wind_down_days)` for a config entry, or None.
+
+    A malformed value is ignored rather than raising: a config typo must not
+    stop the vendor phase (which is non-raising by design) on every tick.
+    """
+    if not entry:
+        return None
+    raw = entry.get('retires_after_days')
+    if raw is None:
+        return None
+    try:
+        after = int(raw)
+    except (TypeError, ValueError):
+        log.warning("Vendor %s: retires_after_days=%r is not an integer — "
+                    "ignored", entry.get('name'), raw)
+        return None
+    if after < 0:
+        log.warning("Vendor %s: retires_after_days=%d is negative — ignored",
+                    entry.get('name'), after)
+        return None
+    try:
+        down = int(entry.get('wind_down_days') or 0)
+    except (TypeError, ValueError):
+        down = 0
+    return after, max(0, down)
+
+
+def vendor_config_entry(cfg: Config, *keys: Optional[str]) -> Optional[Dict]:
+    """The `vendors.vendors[]` entry for a supplier row, or None.
+
+    Matched on the seeded supplier code first, then on the supplier name, so a
+    caller can pass whichever the row it holds carries. The code of an entry
+    that omits `code` is derived exactly as `seed_suppliers` derives it.
+    """
+    wanted = {str(k) for k in keys if k}
+    if not wanted:
+        return None
+    for entry in (getattr(getattr(cfg, 'vendors', None), 'vendors', None) or []):
+        if not entry or not entry.get('name'):
+            continue
+        code = str(entry.get('code') or _code_for(str(entry['name'])))
+        if code in wanted or str(entry['name']) in wanted:
+            return entry
+    return None
+
+
+def vendor_schedule_closed_on(entry: Optional[Dict], cfg: Config,
+                              today: Optional[date] = None) -> Optional[date]:
+    """The simulated day the vendor's delivery schedules close, or None."""
+    policy = _retirement_policy(entry)
+    if policy is None:
+        return None
+    return (contract.oldest_writable_day(cfg, today)
+            + timedelta(days=policy[0]))
+
+
+def vendor_wind_down_until(entry: Optional[Dict], cfg: Config,
+                           today: Optional[date] = None) -> Optional[date]:
+    """The last simulated day a closed schedule still receives deliveries."""
+    policy = _retirement_policy(entry)
+    closed = vendor_schedule_closed_on(entry, cfg, today)
+    if policy is None or closed is None:
+        return None
+    return closed + timedelta(days=policy[1])
+
+
+def vendor_supplier_inactive_on(entry: Optional[Dict], cfg: Config,
+                                today: Optional[date] = None) -> Optional[date]:
+    """The simulated day the supplier row itself goes inactive, or None."""
+    until = vendor_wind_down_until(entry, cfg, today)
+    return None if until is None else until + timedelta(days=1)
+
+
+def advance_vendor_lifecycle(conn, cfg: Config, sim_dt: datetime) -> Dict[str, int]:
+    """
+    Close the schedule, then the contract, for a vendor that is retiring.
+
+    Runs once per simulated day in the vendor phase, BEFORE the day's drops, so
+    a day on which the schedule closes already delivers against the closed one.
+
+    Idempotent: each step is a conditional UPDATE on `is_active`, so a
+    replayed day updates nothing it already updated and a retired vendor is
+    never revived (the supplier is only ever set FALSE here, and
+    `seed_suppliers` no longer touches `is_active` on conflict).
+
+    Returns `{'schedules_closed': n, 'suppliers_retired': m}` — the rows this
+    pass flipped, which is 0 on every day that is not a retirement day.
+    """
+    day = sim_dt.date() if hasattr(sim_dt, 'date') else sim_dt
+    counts = {'schedules_closed': 0, 'suppliers_retired': 0}
+
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT supplier_id::text, supplier_code, supplier_name, is_active
+            FROM inv.suppliers
+            WHERE fulfillment_model = 'dsd'
+            ORDER BY supplier_name
+        """)
+        rows = cur.fetchall()
+
+    for supplier_id, supplier_code, supplier_name, is_active in rows:
+        entry = vendor_config_entry(cfg, supplier_code, supplier_name)
+        closed_on = vendor_schedule_closed_on(entry, cfg)
+        until = vendor_wind_down_until(entry, cfg)
+        if closed_on is None or until is None:
+            continue
+        with conn.cursor() as cur:
+            if day >= closed_on:
+                cur.execute("""
+                    UPDATE inv.supplier_delivery_schedules
+                    SET is_active = FALSE
+                    WHERE supplier_id = %s::uuid AND is_active
+                """, (supplier_id,))
+                counts['schedules_closed'] += cur.rowcount
+            if day > until and is_active:
+                cur.execute("""
+                    UPDATE inv.suppliers
+                    SET is_active = FALSE, updated_at = NOW()
+                    WHERE supplier_id = %s::uuid AND is_active
+                """, (supplier_id,))
+                counts['suppliers_retired'] += cur.rowcount
+        conn.commit()
+
+    if any(counts.values()):
+        log.info("Vendor lifecycle: %d schedule row(s) closed, %d supplier(s) "
+                 "retired", counts['schedules_closed'],
+                 counts['suppliers_retired'])
+    return counts
 
 
 def _stable_rng(*parts) -> random.Random:
@@ -942,25 +1173,38 @@ def advance_credit_memos(conn, cfg: Config, sim_dt: datetime,
     a 10-day settlement inside 10 ticks and make the "days to pay" column
     meaningless.
 
-    The three transitions:
-      open       -> submitted  inside the claim window (usually), else expired
+    The transitions:
+      open       -> submitted  inside the claim window (usually)
+      open       -> written_off  a reason the store does not chase
+                                 (`WRITE_OFF_REASONS`) when the claim decision
+                                 passes on filing it, or when it is still open
+                                 and its deadline arrives
+      open       -> expired    any other reason whose claim window closed
+                                 unfiled
       submitted  -> paid | rejected  once the vendor's settlement time has
                                     passed and the chase delay is up
 
     An `open` memo past its deadline EXPIRES rather than being submitted: the
     vendor's terms have closed the window, which is exactly the finding a
     claims-aging mart exists to surface, so it is recorded instead of being
-    silently prevented from ever existing.
+    silently prevented from ever existing. A `quality_reject` is the exception:
+    it is our own fault, not a claim the store pursues, so it is written off
+    rather than left to look like a lapsed vendor window (t_92b4e8b9 — see
+    `WRITE_OFF_REASONS`). The schema's `credit_terminal_has_no_vendor_resolution`
+    CHECK forbids a `submitted_dt` / `resolved_dt` on a written-off memo, so
+    `open` is the only status it can be reached from.
     """
     today = sim_dt.date() if hasattr(sim_dt, 'date') else sim_dt
     chase_after = max(0, int(getattr(cfg.vendors, 'credit_chase_after_days', 3)))
     tag = getattr(scenario, 'scenario_tag', None) if scenario else None
-    counts = {'submitted': 0, 'paid': 0, 'rejected': 0, 'expired': 0}
+    counts = {'submitted': 0, 'paid': 0, 'rejected': 0, 'expired': 0,
+              'written_off': 0}
 
-    # 1) open -> submitted, or open -> expired
+    # 1) open -> submitted, or open -> written_off | expired
     with conn.cursor() as cur:
         cur.execute("""
-            SELECT m.credit_memo_id::text, m.claim_deadline, m.created_at
+            SELECT m.credit_memo_id::text, m.claim_deadline, m.created_at,
+                   m.short_reason
             FROM inv.supplier_credit_memos m
             JOIN inv.suppliers s ON s.supplier_id = m.supplier_id
             WHERE m.memo_status = 'open'
@@ -968,16 +1212,20 @@ def advance_credit_memos(conn, cfg: Config, sim_dt: datetime,
               AND m.claim_deadline <= %s::date
         """, (today,))
         expired = cur.fetchall()
-        for memo_id, deadline, _created in expired:
+        for memo_id, deadline, _created, short_reason in expired:
+            # Our own quality rejection is written off, not described as a
+            # vendor window that lapsed — the store never meant to file it.
+            status = ('written_off' if short_reason in WRITE_OFF_REASONS
+                      else 'expired')
             cur.execute("""
                 UPDATE inv.supplier_credit_memos
-                SET memo_status = 'expired', updated_at = NOW()
+                SET memo_status = %s, updated_at = NOW()
                 WHERE credit_memo_id = %s::uuid AND memo_status = 'open'
-            """, (memo_id,))
-            counts['expired'] += cur.rowcount
+            """, (status, memo_id))
+            counts[status] += cur.rowcount
 
         cur.execute("""
-            SELECT m.credit_memo_id::text, m.claim_deadline
+            SELECT m.credit_memo_id::text, m.claim_deadline, m.short_reason
             FROM inv.supplier_credit_memos m
             JOIN inv.suppliers s ON s.supplier_id = m.supplier_id
             WHERE m.memo_status = 'open'
@@ -986,8 +1234,19 @@ def advance_credit_memos(conn, cfg: Config, sim_dt: datetime,
         """, (today,))
         # Only claim what the vendor's terms actually credit — and a claim is
         # filed the same day the short-ship was found, so these are all fresh.
-        for memo_id, deadline in cur.fetchall():
+        for memo_id, deadline, short_reason in cur.fetchall():
             if random.random() >= float(getattr(cfg.vendors, 'credit_claim_rate', 0.7)):
+                # The store passed on this claim. When the reason is one it
+                # does not chase, that is a write-off decision, recorded now
+                # rather than left as an open memo that would only age out.
+                # Any other reason stays open and gets another pass tomorrow.
+                if short_reason in WRITE_OFF_REASONS:
+                    cur.execute("""
+                        UPDATE inv.supplier_credit_memos
+                        SET memo_status = 'written_off', updated_at = NOW()
+                        WHERE credit_memo_id = %s::uuid AND memo_status = 'open'
+                    """, (memo_id,))
+                    counts['written_off'] += cur.rowcount
                 continue
             cur.execute("""
                 UPDATE inv.supplier_credit_memos
@@ -1048,9 +1307,10 @@ def advance_credit_memos(conn, cfg: Config, sim_dt: datetime,
 
     conn.commit()
     if any(counts.values()):
-        log.info("Credit memos: %d submitted, %d paid, %d rejected, %d expired",
+        log.info("Credit memos: %d submitted, %d paid, %d rejected, "
+                 "%d expired, %d written off",
                  counts['submitted'], counts['paid'], counts['rejected'],
-                 counts['expired'])
+                 counts['expired'], counts['written_off'])
     return counts
 
 
@@ -1199,6 +1459,16 @@ def generate_dsd_deliveries(conn, cfg: Config, sim_dt: datetime,
     Idempotent per (schedule, delivery_date) — the UNIQUE is not on the delivery
     table, so idempotence is enforced by a NOT EXISTS on the schedule's weekday,
     which is what a re-run of the same day re-derives.
+
+    WIND-DOWN DELIVERIES (t_92b4e8b9). A schedule whose `is_active` is false is
+    normally skipped, with one exception: a vendor configured to retire
+    (`retires_after_days` / `wind_down_days` — see `advance_vendor_lifecycle`)
+    keeps delivering against its OLD, closed schedules until its wind-down
+    ends. That is what makes `inv.dsd_deliveries` rows exist against a schedule
+    with `is_active = FALSE` — `mart_vendor_performance.dsd_deliveries_on_
+    inactive_schedule` before this could only ever be 0 — and the date bound is
+    a pure function of the config and the window, so replaying a day still
+    produces the deliveries that day had.
     """
     today = sim_dt.date() if hasattr(sim_dt, 'date') else sim_dt
     weekday = today.weekday()
@@ -1209,16 +1479,39 @@ def generate_dsd_deliveries(conn, cfg: Config, sim_dt: datetime,
     if not vendors or not store_locations or not products:
         return counts
 
+    vendor_by_id = {str(v['supplier_id']): v for v in vendors}
+
     with conn.cursor() as cur:
         cur.execute("""
             SELECT ds.schedule_id::text, ds.supplier_id::text,
                    ds.location_id::text, s.fulfillment_model, s.supplier_name,
-                   ds.delivery_window_start
+                   ds.delivery_window_start, ds.is_active, s.is_active
             FROM inv.supplier_delivery_schedules ds
             JOIN inv.suppliers s ON s.supplier_id = ds.supplier_id
-            WHERE ds.delivery_weekday = %s AND ds.is_active AND s.is_active
+            WHERE ds.delivery_weekday = %s
+            ORDER BY ds.schedule_id
         """, (weekday,))
-        drops = cur.fetchall()
+        candidates = cur.fetchall()
+
+    drops = []
+    for row in candidates:
+        (schedule_id, supplier_id, location_id, model, supplier_name,
+         window_start, schedule_active, supplier_active) = row
+        if schedule_active and supplier_active:
+            drops.append(row[:6])
+            continue
+        # A closed schedule is dead unless its vendor is winding down (see the
+        # docstring). `vendor_wind_down_until` is None for every vendor that is
+        # not configured to retire, so an ordinary deactivated schedule is
+        # still skipped.
+        vendor = vendor_by_id.get(str(supplier_id))
+        if vendor is None:
+            continue
+        entry = vendor_config_entry(cfg, vendor.get('supplier_code'),
+                                    vendor.get('supplier_name'), supplier_name)
+        until = vendor_wind_down_until(entry, cfg)
+        if until is not None and today <= until:
+            drops.append(row[:6])
 
     if not drops:
         return counts
@@ -1260,12 +1553,14 @@ def generate_dsd_deliveries(conn, cfg: Config, sim_dt: datetime,
     # How often each (vendor, store) is actually visited, from the schedules
     # themselves rather than the config: the cadence the drop is sized for must
     # be the cadence the schedule keeps, or a config change silently restocks
-    # too little for the gap it just widened.
+    # too little for the gap it just widened. Counted over ALL schedule rows,
+    # closed or not: a wind-down drop is still sized against the weekdays the
+    # schedule was seeded with (t_92b4e8b9), and a closed row has not forgotten
+    # its cadence.
     with conn.cursor() as cur:
         cur.execute("""
             SELECT supplier_id::text, location_id::text, COUNT(*)::int
             FROM inv.supplier_delivery_schedules
-            WHERE is_active
             GROUP BY 1, 2
         """)
         visits = {(supplier_id, location_id): int(per_week)
@@ -1281,7 +1576,6 @@ def generate_dsd_deliveries(conn, cfg: Config, sim_dt: datetime,
     demand = ordering.expected_daily_demand(
         conn, window_days, today - timedelta(days=1))
 
-    vendor_by_id = {str(v['supplier_id']): v for v in vendors}
     already = set()
     with conn.cursor() as cur:
         cur.execute("""

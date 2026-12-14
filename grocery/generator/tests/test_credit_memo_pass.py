@@ -415,10 +415,11 @@ def test_a_nonsense_window_still_allows_a_claim(window, expected):
 class _MemoDB(_DB):
     """The claim book's cursor, plus the lifecycle's reads and resolution writes."""
 
-    def __init__(self, submitted=(), open_unexpired=(), **kwargs):
+    def __init__(self, submitted=(), open_unexpired=(), open_expired=(), **kwargs):
         super().__init__(**kwargs)
         self.submitted = list(submitted)
         self.open_unexpired = list(open_unexpired)
+        self.open_expired = list(open_expired)
         self.updates = []
 
     def cursor(self, *args, **kwargs):
@@ -432,7 +433,7 @@ class _MemoDB(_DB):
             return self.submitted
         if "m.memo_status = 'open'" in flat:
             if 'm.claim_deadline <= %s::date' in flat:
-                return []
+                return self.open_expired
             return self.open_unexpired
         return super().answer(flat, params)
 
@@ -526,3 +527,135 @@ def test_a_rejection_always_writes_the_profiles_reason_text(reason):
 
     pytest.fail(f'{reason} never disputed in 600 draws — the sample cannot show '
                 f'what its reject branch writes')
+
+
+# ---------------------------------------------------------------------------
+# 8. The WRITE-OFF transition — t_92b4e8b9
+# ---------------------------------------------------------------------------
+# `memo_status = 'written_off'` was in the schema CHECK and in the API docs
+# from the start and nothing ever wrote it: `advance_credit_memos` had only
+# open→submitted, open→expired and submitted→paid|rejected. Measured pr-1/140:
+# 671 memos — paid 376, submitted 183, rejected 104, open 8 — and 0 written
+# off, so `mart_vendor_performance.memos_written_off` counted a status the
+# source could not produce.
+#
+# The writer is the claim decision the store already makes: when it passes on
+# filing a claim (`credit_claim_rate`) and the reason is one it does not chase
+# (`WRITE_OFF_REASONS` — our own `quality_reject`), the memo is written off.
+# The schema's `credit_terminal_has_no_vendor_resolution` CHECK requires a
+# written-off memo to carry neither `submitted_dt` nor `resolved_dt`, so `open`
+# is the only status it can be reached from — and the UPDATE must not stamp
+# either.
+PASS_DT_WRITE_OFF = datetime(2026, 10, 25, 23, 30)
+FUTURE_DEADLINE = date(2026, 11, 5)
+PAST_DEADLINE = date(2026, 10, 20)
+
+
+def _cfg_with_claim_rate(rate):
+    cfg = Config()
+    cfg.vendors.credit_claim_rate = rate
+    return cfg
+
+
+def test_an_unclaimed_quality_reject_is_written_off():
+    """The card's measurement: a `quality_reject` the store passes on becomes
+    `written_off` instead of staying open for a later pass."""
+    db = _MemoDB(open_unexpired=[('memo-1', FUTURE_DEADLINE, 'quality_reject')])
+
+    counts = suppliers.advance_credit_memos(
+        db, _cfg_with_claim_rate(0.0), PASS_DT_WRITE_OFF)
+
+    assert counts['written_off'] == 1, (
+        'a quality_reject the store did not claim was not written off: %r'
+        % (counts,))
+    assert counts['submitted'] == 0
+    writes = [(sql, params) for sql, params in db.statements
+              if 'UPDATE inv.supplier_credit_memos' in sql]
+    assert len(writes) == 1, writes
+    sql, params = writes[0]
+    assert "memo_status = 'written_off'" in sql, sql
+    assert params == ('memo-1',), params
+
+
+def test_a_written_off_update_never_stamps_a_vendor_resolution():
+    """`credit_terminal_has_no_vendor_resolution` forbids a `submitted_dt` or
+    `resolved_dt` on a written-off memo — data-lab's
+    `assert_credit_memo_timeline_is_coherent` restates it. The writer must not
+    set either, and must not touch them."""
+    db = _MemoDB(open_unexpired=[('memo-1', FUTURE_DEADLINE, 'quality_reject')])
+
+    suppliers.advance_credit_memos(db, _cfg_with_claim_rate(0.0),
+                                   PASS_DT_WRITE_OFF)
+
+    sql = [s for s, _ in db.statements if 'written_off' in s][0]
+    assert 'submitted_dt' not in sql, sql
+    assert 'resolved_dt' not in sql, sql
+
+
+def test_a_claimed_quality_reject_is_still_submitted():
+    """The reason does not veto a claim the store DOES file — 70% of them are
+    submitted and then paid or rejected on the vendor's terms, as before."""
+    db = _MemoDB(open_unexpired=[('memo-1', FUTURE_DEADLINE, 'quality_reject')])
+
+    counts = suppliers.advance_credit_memos(
+        db, _cfg_with_claim_rate(1.0), PASS_DT_WRITE_OFF)
+
+    assert counts['submitted'] == 1
+    assert counts['written_off'] == 0
+
+
+def test_an_unclaimed_warehouse_shortage_stays_open():
+    """Only a `WRITE_OFF_REASONS` reason is written off. Any other claim the
+    store passes on stays `open`, exactly as before — it gets another pass."""
+    db = _MemoDB(open_unexpired=[('memo-1', FUTURE_DEADLINE, 'warehouse_shortage')])
+
+    counts = suppliers.advance_credit_memos(
+        db, _cfg_with_claim_rate(0.0), PASS_DT_WRITE_OFF)
+
+    assert counts['written_off'] == 0 and counts['expired'] == 0
+    assert counts['submitted'] == 0
+    assert db.updates == [], 'a non-write-off reason was resolved'
+
+
+def test_an_open_quality_reject_past_its_deadline_is_written_off_not_expired():
+    """A quality_reject that reaches its claim deadline still open is written
+    off, not called an expired vendor window — the store was never going to
+    file it."""
+    deadline_row = ('memo-1', PAST_DEADLINE,
+                    datetime(2026, 10, 10, 0, 0), 'quality_reject')
+    db = _MemoDB(open_expired=[deadline_row])
+
+    counts = suppliers.advance_credit_memos(
+        db, _cfg_with_claim_rate(1.0), PASS_DT_WRITE_OFF)
+
+    assert counts['written_off'] == 1, counts
+    assert counts['expired'] == 0, (
+        'a quality_reject past its deadline was recorded as a lapsed vendor '
+        'window instead of a write-off')
+    sql, params = [(s, p) for s, p in db.statements
+                   if 'UPDATE inv.supplier_credit_memos' in s][0]
+    assert params[0] == 'written_off', params
+
+
+def test_an_open_warehouse_shortage_past_its_deadline_still_expires():
+    deadline_row = ('memo-1', PAST_DEADLINE,
+                    datetime(2026, 10, 10, 0, 0), 'warehouse_shortage')
+    db = _MemoDB(open_expired=[deadline_row])
+
+    counts = suppliers.advance_credit_memos(
+        db, _cfg_with_claim_rate(1.0), PASS_DT_WRITE_OFF)
+
+    assert counts['expired'] == 1 and counts['written_off'] == 0
+    sql, params = [(s, p) for s, p in db.statements
+                   if 'UPDATE inv.supplier_credit_memos' in s][0]
+    assert params[0] == 'expired', params
+
+
+def test_every_write_off_reason_is_a_known_short_reason():
+    """A typo in `WRITE_OFF_REASONS` makes the writer unreachable again — the
+    column would silently go back to 0."""
+    known = {reason for reason, _weight in suppliers.SHORT_REASONS}
+    for reason in suppliers.WRITE_OFF_REASONS:
+        assert reason in known, f'{reason!r} is not a short_reason value'
+        assert reason in suppliers.REASON_PAY_PROFILE, reason
+

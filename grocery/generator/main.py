@@ -804,11 +804,15 @@ def _ensure_realtime(conn):
 
 def _run_vendor_phase(conn, cfg, sim_dt, locations, products, scenario):
     """
-    DSD deliveries, the day's claims, then the credit-memo lifecycle. Never raises.
+    Vendor wind-down, DSD deliveries, the day's claims, then the memo
+    lifecycle. Never raises.
 
     Order matters and is the reason this is one function rather than three calls
     at each call site:
 
+      0. `advance_vendor_lifecycle` closes the schedule (then the supplier) of
+         a vendor configured to retire (t_92b4e8b9) — BEFORE the drops, so the
+         day the schedule closes already delivers against the closed one.
       1. DSD drops stock the shelf and record their own short-ships.
       2. The claim pass files a memo for every creditable short-ship with no
          memo yet — which is the DAY's claims, from BOTH sources: a warehouse
@@ -825,15 +829,22 @@ def _run_vendor_phase(conn, cfg, sim_dt, locations, products, scenario):
     second gate, the chase), which is deliberate — the claim is filed and
     submitted on the day the shortfall is found.
 
+    The vendor read is `include_inactive=True`: a vendor winding down is still
+    delivering against its old (now inactive) schedules and the drop pass needs
+    its row to draw the drop from (t_92b4e8b9). The claim queries filter
+    `s.is_active` themselves, so an inactive vendor's short-ships are still not
+    claimed.
+
     Returns the three result dicts, or empty ones if the vendor tables are not
     there — a data dir generated before t_57b1a1ab keeps generating instead of
     crashing on every midnight.
     """
     empty = {'deliveries': 0, 'lines': 0, 'short_lines': 0}
     empty_memos = {'opened': 0, 'submitted': 0, 'paid': 0, 'rejected': 0,
-                   'expired': 0}
+                   'expired': 0, 'written_off': 0}
     try:
-        vendors = suppliers.fetch_suppliers(conn)
+        suppliers.advance_vendor_lifecycle(conn, cfg, sim_dt)
+        vendors = suppliers.fetch_suppliers(conn, include_inactive=True)
         if vendors:
             deliveries = suppliers.generate_dsd_deliveries(
                 conn, cfg, sim_dt, vendors, locations['stores'], products,
@@ -1248,6 +1259,21 @@ def run_backfill(conn, cfg, state, locations, employees, departments,
         weather_cache = {}
         if cfg.weather.enabled:
             weather.ensure_day(conn, cfg, cur_date)
+
+        # THE LOYALTY CARD POOL IS RE-READ PER SIMULATED DAY (t_92b4e8b9).
+        # `members` arrives as one snapshot (the 300 seeded cards) and a
+        # backfill writes the whole 30-day window in THIS one call, so before
+        # this the pool never grew: the same 300 cards took every member
+        # transaction of every day (290-300 of them active daily, ~95% of the
+        # seeded cohort transacting every single day), while the ~6,000 cards
+        # `signup_rate` created during the window were never eligible for any
+        # transaction — `mart_loyalty_rfm.recency_days` was 0 for every active
+        # member because every active member transacted on the newest day.
+        # Re-reading once per day lets a card signed up on day D transact from
+        # day D+1 onward, which is the same ten-minute refresh the realtime
+        # loop does every REFRESH_EVERY ticks — and spreads activity across the
+        # membership instead of pinning it to the seeded cohort.
+        members = pos.fetch_loyalty_members(conn)
 
         # Which hours of this day still need a writer (`plan_day_write`). The
         # rule is the same for every day — resume after the newest row on disk,

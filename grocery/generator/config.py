@@ -454,9 +454,21 @@ class VendorConfig:
         # DSD vendors own the perishable departments — they bring it to the
         # store rather than to our warehouse, so they move faster and are
         # credited on the spot.
+        #
+        # FreshFields is the one vendor that RETIRES inside the simulated
+        # window (t_92b4e8b9). `retires_after_days` counts from the OLDEST
+        # WRITABLE DAY (`generator.backfill_window_days` before today): on day
+        # 20 its delivery schedules close, its truck keeps landing against
+        # them for `wind_down_days` = 7 days, and the supplier row goes
+        # inactive the day after that. That is the only path by which
+        # inv.suppliers.is_active / inv.supplier_delivery_schedules.is_active
+        # become FALSE and mart_vendor_performance's
+        # dsd_deliveries_on_inactive_schedule can be non-zero. Drop either key
+        # (or the entry) and no vendor retires.
         {'name': 'FreshFields Produce', 'code': 'FRFP', 'fulfillment_model': 'dsd',
          'lead_time_mean_days': 1.0, 'lead_time_stddev_days': 0.3,
-         'short_ship_rate': 0.08, 'credit_eligible': True, 'credit_window_days': 7},
+         'short_ship_rate': 0.08, 'credit_eligible': True, 'credit_window_days': 7,
+         'retires_after_days': 20, 'wind_down_days': 7},
         {'name': "KeHE Distributors", 'code': 'KEHE', 'fulfillment_model': 'dsd',
          'lead_time_mean_days': 1.5, 'lead_time_stddev_days': 0.4,
          'short_ship_rate': 0.04, 'credit_eligible': True, 'credit_window_days': 14},

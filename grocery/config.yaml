@@ -386,6 +386,16 @@ vendors:
       short_ship_rate: 0.08
       credit_eligible: true
       credit_window_days: 7
+      # The one vendor that RETIRES inside the simulated window (t_92b4e8b9).
+      # `retires_after_days` counts from the oldest writable day (today -
+      # generator.backfill_window_days): on that day its delivery schedules close
+      # (is_active = FALSE), its truck keeps landing against the old schedules
+      # for `wind_down_days` more days, and the supplier row goes inactive the day
+      # after that. This is what makes inv.suppliers.is_active and
+      # inv.supplier_delivery_schedules.is_active ever FALSE, and
+      # mart_vendor_performance.dsd_deliveries_on_inactive_schedule non-zero.
+      retires_after_days: 20
+      wind_down_days: 7
     - name: KeHE Distributors
       code: KEHE
       fulfillment_model: dsd
