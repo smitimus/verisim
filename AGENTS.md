@@ -6,33 +6,33 @@ Multi-industry mock data generation platform. Primary product: `smiti/verisim-gr
 
 | Directory | Purpose |
 |-----------|---------|
-| `/opt/verisim/base/` | Shared platform source: the API every image is built from, plus the legacy shared stack |
-| `/opt/verisim/grocery/` | Grocery generator — **primary product** |
-| `/opt/verisim/gas-station/` | Gas station generator — self-contained, **active** (t_a6ecb731) |
-| `/opt/verisim/support/` | Customer-support generator — self-contained |
+| `base/` | Shared platform source: the API every image is built from, plus the legacy shared stack |
+| `grocery/` | Grocery generator — **primary product** |
+| `gas-station/` | Gas station generator — self-contained, **active** (t_a6ecb731) |
+| `support/` | Customer-support generator — self-contained |
 | `*/standalone/` | All-in-one Docker build (postgres + api + ui + generator via supervisord) |
 | `*/generator/` | Data generation logic + models |
 | `*/api/` | Per-industry Dockerfile that builds the stripped-down API |
-| `/opt/verisim/tools/` | Build/consistency checkers, run as part of the test suites |
+| `tools/` | Build/consistency checkers, run as part of the test suites |
 
 ## switch.sh — Dev Mode Management
 
-From `/opt/verisim/`:
+From the repo root:
 
 ```bash
 ./switch.sh dev      # Multi-container from source (postgres + api + ui + generator)
 ./switch.sh test     # Build standalone → verisim-grocery:local
-./switch.sh release  # Pull Docker Hub image (what stacks/verisim-grocery/ uses)
+./switch.sh release  # Pull Docker Hub image (what the Docker Hub deploy stack runs)
 ./switch.sh status   # Show current mode
 ```
 
-- Dev stack runs on same ports as prod (5499/8010/8501) — bring down stacks/verisim-grocery/ first
+- Dev stack runs on same ports as prod (5499/8010/8501) — bring down the deploy stack first
 - After code changes in dev: `docker compose -f grocery/compose.yaml build <service> && docker compose -f grocery/compose.yaml up -d <service>`
 - Config changes (`grocery/config.yaml`) take effect next tick — no rebuild needed
 
 ## Docker Hub Releases
 
-From `/opt/verisim/`:
+From the repo root:
 
 ```bash
 bash build-and-push.sh grocery            # builds smiti/verisim-grocery:latest
@@ -41,7 +41,7 @@ bash build-and-push.sh gas-station        # builds smiti/verisim-gas-station:lat
 ```
 
 - Platform: `linux/amd64`
-- Build context is `verisim/` (needs access to both `base/` and industry source)
+- Build context is the repo root (needs access to both `base/` and industry source)
 
 ### The published tag is the VERSION file, not the commit SHA
 
@@ -72,8 +72,11 @@ exactly how the two workflows drifted and how the SHA tag survived.
 - the ref is neither `refs/heads/main` nor `refs/tags/v*`.
 
 **To cut a release:** bump `VERSION` *and* `pyproject.toml` in one commit (the gate
-fails otherwise). A main push then publishes the new version automatically; if you
-also want a git tag, `git tag -a v<VERSION>` must match `VERSION` or the tag push fails.
+fails otherwise). A release-shaped main push **holds on Gitea** with one notice and
+publishes from the public GitHub mirror, which holds the Docker Hub credential; set
+the `PUBLISH_HERE` repository variable to `true` on a host that should publish
+itself (`.github/CI-RUNNER.md` section 4). If you also want a git tag,
+`git tag -a v<VERSION>` must match `VERSION` or the tag push fails.
 
 **This gate is real** (t_4b05829c, which found 18 of 28 tags on
 `smiti/verisim-grocery` were bare 40-char SHAs and the last versioned release was
@@ -738,7 +741,7 @@ Still open:
 
 Both confirmed fixed on fresh backfill data:
 - **Timeclock pairing**: `generate_events()` queries the day's existing events before inserting, and so does `generate_day_events()` — a day that already holds punches is **completed, never rewritten**, one row per `(employee_id, event_type, event_dt)` (t_251755f7). Without that, a backfill replay of a day realtime had partly written (the generator died at 11:09 on 2026-10-07, the restart's gap-fill replayed the day on 10-11) wrote a second full shift for every employee whose shift had started: 105 doubled rows with fresh `event_id`s, 55 employee-days with `ins = 2, outs = 1`, and `assert_labor_net_hours_agree` red on 22 of them. `test_timeclock_day_write_once.py` pins it. `clock_out` is still clamped to 23:30 same day. Since t_ca6642e0 the realtime path writes the day from a pure `(date, employee)` shift plan, one instant at a time, and the two halves of a break are written by the ticks that reach them — t_a24cfbc6's "closed pair in one tick" was replaced because writing the pair at once back-dates `break_start` below data-lab's `event_dt` ingest watermark. `test_timeclock_breaks.py` and `test_timeclock_realtime.py` pin that.
-- **Loyalty points balance**: `_record_loyalty_points()` uses `FOR UPDATE` row lock; dbt test orders by `(transaction_dt, points_balance_after)` for same-tick tiebreaks
+- **Loyalty points balance**: `_record_loyalty_points()` uses `FOR UPDATE` row lock; dbt test orders by `(transaction_dt, pt_id)` for same-tick tiebreaks — `pt_id` is handed out in write order within a batch, so a redemption sorts before its earn row; the old `points_balance_after` tiebreak was retracted (t_ccbf19f0) because it sorted by the value under test
 - **The credit-memo book was empty on every seed** (t_d74d67a3): 147 `inv.short_ship_events` over an 8-day backfill and **0** `inv.supplier_credit_memos`, with the vendor phase green. Two independent causes, both now closed. *First*, `open_credit_memo` had one caller (`generate_dsd_deliveries`), so a WAREHOUSE vendor's shortfall — the receiving path — was recorded and never claimed; `suppliers.open_pending_credit_memos()` now runs once per simulated day in `_run_vendor_phase` and files a memo for every creditable, unclaimed event inside the vendor book's longest claim window, taking `claim_deadline` from the EVENT's date so a gap-fill pass cannot re-date an old shortfall. *Second*, the DSD short-ship path computed `short_quantity(quantity, quantity)` (identically 0) and, had that been fixed alone, would have died on `fulfillment_item_id`/`fulfillment_id`, which were NOT NULL FKs it fed fabricated uuids — because a DSD drop has no fulfillment. Those two columns are now nullable with `short_ship_requires_its_parents` tying them to `detected_source`. **Do not** "simplify" the DSD INSERT back to non-NULL parents, and do not remove the boot migration. `test_credit_memo_pass.py`, `test_vendor_phase_dsd.py` and `test_supplier_schema.py` pin all of it.
 
 ## Gas Station Status
