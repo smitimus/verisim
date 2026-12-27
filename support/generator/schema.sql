@@ -359,6 +359,7 @@ CREATE INDEX idx_cat_queue         ON support.categories (queue_id);
 CREATE INDEX idx_cust_email        ON support.customers (email);
 
 CREATE INDEX idx_ticket_created    ON support.tickets (created_dt);
+CREATE INDEX idx_ticket_created_id ON support.tickets (created_dt DESC, ticket_id DESC);
 CREATE INDEX idx_ticket_status     ON support.tickets (status, queue_id);
 CREATE INDEX idx_ticket_agent      ON support.tickets (assigned_agent_id, status);
 CREATE INDEX idx_ticket_customer   ON support.tickets (customer_id);
@@ -366,20 +367,25 @@ CREATE INDEX idx_ticket_channel    ON support.tickets (channel, created_dt);
 CREATE INDEX idx_ticket_scenario   ON support.tickets (scenario_tag);
 
 CREATE INDEX idx_tcom_ticket       ON support.ticket_comments (ticket_id, created_dt);
+CREATE INDEX idx_tcom_created      ON support.ticket_comments (created_dt DESC, comment_id DESC);
 CREATE INDEX idx_tact_ticket       ON support.ticket_actions (ticket_id, created_dt);
 CREATE INDEX idx_tact_type         ON support.ticket_actions (action_type, created_dt);
+CREATE INDEX idx_tact_created      ON support.ticket_actions (created_dt DESC, action_id DESC);
 
 CREATE INDEX idx_call_offered      ON voice.calls (offered_dt);
+CREATE INDEX idx_call_offered_id   ON voice.calls (offered_dt DESC, call_id DESC);
 CREATE INDEX idx_call_queue        ON voice.calls (queue_id, offered_dt);
 CREATE INDEX idx_call_agent        ON voice.calls (agent_id, offered_dt);
 CREATE INDEX idx_call_abandoned    ON voice.calls (abandoned, offered_dt);
 
 CREATE INDEX idx_chat_started      ON chat.sessions (started_dt);
+CREATE INDEX idx_chat_started_id   ON chat.sessions (started_dt DESC, session_id DESC);
 CREATE INDEX idx_chat_agent        ON chat.sessions (agent_id, started_dt);
 CREATE INDEX idx_chat_status       ON chat.sessions (status);
 CREATE INDEX idx_msg_session       ON chat.messages (session_id, sent_dt);
 
 CREATE INDEX idx_srv_channel       ON survey.surveys (channel, sent_dt);
+CREATE INDEX idx_srv_sent          ON survey.surveys (sent_dt DESC, survey_id DESC);
 CREATE INDEX idx_srv_customer      ON survey.surveys (customer_id);
 CREATE INDEX idx_srv_agent         ON survey.surveys (agent_id);
 CREATE INDEX idx_srv_interaction   ON survey.surveys (interaction_id);
@@ -387,3 +393,4 @@ CREATE INDEX idx_srv_interaction   ON survey.surveys (interaction_id);
 CREATE INDEX idx_trn_agent         ON training.assignments (agent_id, status);
 CREATE INDEX idx_trn_course        ON training.assignments (course_id, status);
 CREATE INDEX idx_trn_due           ON training.assignments (due_dt, status);
+CREATE INDEX idx_trn_assigned      ON training.assignments (assigned_dt DESC, assignment_id DESC);
