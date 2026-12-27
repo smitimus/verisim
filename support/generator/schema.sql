@@ -366,8 +366,10 @@ CREATE INDEX idx_ticket_channel    ON support.tickets (channel, created_dt);
 CREATE INDEX idx_ticket_scenario   ON support.tickets (scenario_tag);
 
 CREATE INDEX idx_tcom_ticket       ON support.ticket_comments (ticket_id, created_dt);
+CREATE INDEX idx_tcom_created      ON support.ticket_comments (created_dt DESC, comment_id DESC);
 CREATE INDEX idx_tact_ticket       ON support.ticket_actions (ticket_id, created_dt);
 CREATE INDEX idx_tact_type         ON support.ticket_actions (action_type, created_dt);
+CREATE INDEX idx_tact_created      ON support.ticket_actions (created_dt DESC, action_id DESC);
 
 CREATE INDEX idx_call_offered      ON voice.calls (offered_dt);
 CREATE INDEX idx_call_queue        ON voice.calls (queue_id, offered_dt);
