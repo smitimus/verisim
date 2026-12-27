@@ -120,6 +120,16 @@ def test_schema_declares_the_session_order_index():
                   'started_dt DESC, session_id DESC')
 
 
+def test_schema_no_longer_declares_the_superseded_single_column_indexes():
+    schema = _read(SCHEMA)
+    for name, table in (('idx_ticket_created', 'support.tickets'),
+                        ('idx_call_offered', 'voice.calls'),
+                        ('idx_chat_started', 'chat.sessions')):
+        pattern = rf'CREATE INDEX {name}\s+ON {re.escape(table)}\s*\([^,)]*\);'
+        assert not re.search(pattern, schema), \
+            f'schema.sql still declares the superseded {name} on {table}'
+
+
 # ── 2. an existing data dir gets them on boot, idempotently ─────────────────
 
 def test_migration_creates_the_survey_order_index_if_not_exists():
@@ -155,6 +165,21 @@ def test_migration_is_not_concurrently():
     body = _read(os.path.join(MIGRATIONS, files[0]))
     assert re.search(r'CREATE INDEX IF NOT EXISTS', body)
     assert not re.search(r'CREATE INDEX CONCURRENTLY', body, re.IGNORECASE)
+
+
+def test_migration_drops_the_superseded_single_column_indexes():
+    # idx_ticket_created / idx_call_offered / idx_chat_started are strict
+    # prefixes of the new composites; while they existed the planner chose
+    # `Index Scan Backward on idx_ticket_created + Incremental Sort` for
+    # /support/tickets instead of the composite index.
+    files = _paging_migration_files()
+    assert files
+    body = _read(os.path.join(MIGRATIONS, files[0]))
+    for table, name in (('support', 'idx_ticket_created'),
+                        ('voice', 'idx_call_offered'),
+                        ('chat', 'idx_chat_started')):
+        pattern = rf'DROP INDEX IF EXISTS\s+{table}\.{name}\s*;'
+        assert re.search(pattern, body), f'{files[0]} does not drop {table}.{name}'
 
 
 def test_migration_files_do_not_share_a_number():

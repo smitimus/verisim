@@ -30,11 +30,19 @@
 --
 -- Each index below carries the ORDER BY key exactly, so the page becomes an
 -- index scan with no Sort node (and no temp spill) instead of a full scan plus
--- sort. The single-column idx_ticket_created / idx_call_offered /
--- idx_chat_started are kept: they still serve bare range predicates on the
--- date column, and this change is additive only. The routes keep their
--- limit/offset contract unchanged (option A; keyset paging stays the data-lab
--- follow-up).
+-- sort. The three single-column indexes idx_ticket_created (created_dt),
+-- idx_call_offered (offered_dt) and idx_chat_started (started_dt) are DROPPED:
+-- each is a strict prefix of its new composite index, so the composite serves
+-- every predicate the single-column one did (a bare date range still plans as
+-- an index-only scan on the composite — measured: `COUNT(*) FROM support.tickets
+-- WHERE created_dt >= ...` -> `Index Only Scan using idx_ticket_created_id`),
+-- and keeping them let the planner pick `Index Scan Backward on
+-- idx_ticket_created + Incremental Sort` for /support/tickets instead of the
+-- composite index (measured on test/107: OFFSET 0/2000/8000/12000 all chose
+-- Incremental Sort until the old index was gone). The other existing indexes
+-- (idx_srv_channel, idx_ticket_status, ...) are untouched.
+-- The routes keep their limit/offset contract unchanged (option A; keyset
+-- paging stays the data-lab follow-up).
 --
 -- `schema.sql` reaches only a first run (`entrypoint.sh` gates it on
 -- `$PG_DATA/PG_VERSION`; `bootstrap_database` gates it on
@@ -45,8 +53,9 @@
 -- `ON_ERROR_STOP=1`.
 --
 -- IDEMPOTENT: it runs on EVERY boot of EVERY volume, including one this image
--- just bootstrapped (where `schema.sql` already created all five indexes).
--- `CREATE INDEX IF NOT EXISTS` is a no-op there. It is not CONCURRENTLY: the
+-- just bootstrapped (where `schema.sql` already created all five indexes and
+-- never created the three dropped ones). `CREATE INDEX IF NOT EXISTS` and
+-- `DROP INDEX IF EXISTS` are no-ops there. It is not CONCURRENTLY: the
 -- entrypoint applies migrations before supervisord starts, so there are no
 -- writers to block, and a plain build is cheapest on a cold data dir.
 -- =============================================================================
@@ -65,3 +74,8 @@ CREATE INDEX IF NOT EXISTS idx_call_offered_id
 
 CREATE INDEX IF NOT EXISTS idx_chat_started_id
     ON chat.sessions (started_dt DESC, session_id DESC);
+
+-- Superseded single-column indexes (strict prefixes of the composites above).
+DROP INDEX IF EXISTS support.idx_ticket_created;
+DROP INDEX IF EXISTS voice.idx_call_offered;
+DROP INDEX IF EXISTS chat.idx_chat_started;
