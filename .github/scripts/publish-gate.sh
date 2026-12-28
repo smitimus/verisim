@@ -29,31 +29,33 @@
 # and the reason is legible in the log. It exits non-zero only when it cannot decide
 # (the VERSION file is missing or the ancestry check errored) — that is a real fault.
 #
-# WHICH HOST PUBLISHES (t_e9b274b6). TWO hosts run this workflow and only one of them
-# holds the Docker Hub credential:
+# WHICH HOST PUBLISHES (t_e9b274b6, t_823eb90c). Two hosts run this workflow and
+# ONLY GitHub IS AN IMAGE PUBLISHER:
 #
-#   * the internal source (Gitea) — every main push lands here automatically. It has
-#     no DOCKER_* secret, so a release-shaped push used to go publish=true and die at
-#     the credential guard. That is a correct refusal in the wrong place: a red `main`
-#     after every release, on the source of truth, for a credential that host will
-#     never hold.
-#   * the public GitHub mirror — the operator's reconcile of it, and the host the
-#     credential lives on.
+#   * the internal source (Gitea, admin/verisim) — TESTS ONLY. It has no working
+#     DOCKER_* credential, and a release-shaped push there used to go publish=true and
+#     die at the credential guard. That is a correct refusal in the wrong place: a red
+#     `main` after every release, on the source of truth, for a credential that host
+#     will never hold. Chris's decision on t_9892b9f2 (2026-12-28) retired the Gitea
+#     publish path outright.
+#   * GitHub (smitimus/verisim) — the ONLY image publisher, and the host the Docker
+#     Hub credential lives on.
 #
 # So the release decision is split from the host decision, and this script makes both:
 #
-#   PUBLISH_HERE=true    this host publishes (the escape hatch if the credential is
-#                        ever mirrored onto the internal source)
-#   PUBLISH_HERE=false   this host never publishes
-#   unset                the PUBLIC MIRROR publishes — github.com. Any other server
-#                        URL is the internal source and HOLDS with a notice.
+#   PUBLISH_HERE=false   an explicit HOLD on any host
+#   PUBLISH_HERE=true    NOT an escape hatch: only github.com publishes, so on every
+#                        other identified host the variable is ignored with a printed
+#                        notice (t_823eb90c)
+#   unset                github.com publishes — any other server URL HOLDS with a
+#                        notice naming GitHub as the only publisher
 #   no server URL at all -> publish. A host we cannot identify keeps the old, loud
 #                        behaviour: a missing signal must never turn a real release
 #                        into a green no-op (the t_44f5663e failure class).
 #
 # A release-shaped push on a host that does not publish is emitted as
 # publish=false with `publishes_elsewhere=true`, which the workflow turns into a
-# single notice naming where the image actually goes. The credential guard itself is
+# single notice naming GitHub as the only publisher. The credential guard itself is
 # untouched: on the publishing host an absent credential still FAILS the run.
 #
 # usage: bash .github/scripts/publish-gate.sh <base-sha> <head-sha> <ref> <event>
@@ -61,7 +63,7 @@
 #   ref        GITHUB_REF, e.g. refs/heads/main or refs/tags/v1.3.4
 #   event      GITHUB_EVENT_NAME, e.g. push or pull_request
 #   env        GITHUB_SERVER_URL / GITHUB_API_URL identify the host;
-#              PUBLISH_HERE (repository variable) overrides the identification
+#              PUBLISH_HERE=false (repository variable) forces a HOLD on any host
 #
 # outputs (GITHUB_OUTPUT): publish=true|false  reason=<short>  version=<n>
 #                          publishes_elsewhere=true|false
@@ -103,14 +105,14 @@ fi
 HOST_URL="${HOST_URL%/}"
 
 publishes_here() {
+  # PUBLISH_HERE can only HOLD a host, never make one a publisher (t_823eb90c).
   case "${PUBLISH_HERE:-}" in
-    true|TRUE|True|1)  return 0 ;;   # explicit: this host publishes
-    false|FALSE|False|0) return 1 ;; # explicit: this host never publishes
+    false|FALSE|False|0) return 1 ;;   # explicit hold on any host
   esac
   case "$HOST_URL" in
-    "")                                  return 0 ;;  # unidentified -> publish (loud)
-    https://github.com|https://api.github.com) return 0 ;;  # the public mirror
-    *)                                   return 1 ;;  # a self-hosted/internal source
+    "")                                        return 0 ;;  # unidentified -> publish (loud)
+    https://github.com|https://api.github.com) return 0 ;;  # GitHub is the only publisher
+    *)                                         return 1 ;;  # every other host is tests-only
   esac
 }
 
@@ -122,11 +124,19 @@ else
   HERE=false
 fi
 echo "publish-gate: host=${HOST_URL:-unknown} publishing_host=${HERE} PUBLISH_HERE=${PUBLISH_HERE:-<unset>}"
+# A PUBLISH_HERE=true on a host that cannot publish must not no-op silently: the Gitea
+# publish path was retired (t_823eb90c), not merely paused.
+case "${PUBLISH_HERE:-}" in
+  true|TRUE|True|1)
+    if [ "$HERE" = false ]; then
+      echo "publish-gate: PUBLISH_HERE=true IGNORED — only https://github.com publishes images; this host (${HOST_URL:-unknown}) is tests-only (t_823eb90c)"
+    fi ;;
+esac
 
 # A release-shaped push that this host is not the publisher for: a HOLD, not a failure,
 # with the one fact a reader needs (where the image does go) in the reason.
 emit_release_elsewhere() { # reason version
-  emit false "${1} — this host is not the publishing host; the public GitHub mirror builds and pushes the image" "${2}" true
+  emit false "${1} — this host is tests-only; GitHub (smitimus/verisim) is the only image publisher and builds and pushes the image" "${2}" true
 }
 
 # --- a pull request never publishes -------------------------------------------------
@@ -137,9 +147,9 @@ if [ "$EVENT" = "pull_request" ]; then
 fi
 
 # --- a v* tag is an explicit release act: publish, naming the version ----------------
-# On a host that does not publish it is still a release act — it just belongs to the
-# mirror, so it HOLDS with publishes_elsewhere rather than going red for a credential
-# this host does not hold (t_e9b274b6).
+# On a host that does not publish it is still a release act — it just belongs to GitHub
+# (the only publisher), so it HOLDS with publishes_elsewhere rather than going red for a
+# credential this host does not hold (t_e9b274b6).
 if [ "${REF#refs/tags/}" != "$REF" ]; then
   TAG="${REF#refs/tags/}"
   case "$TAG" in

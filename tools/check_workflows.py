@@ -10,9 +10,10 @@ parses every workflow and asserts the shape the release contract depends on:
 * the credential guard is present and is NOT gated on the secret being non-empty —
   the t_44f5663e regression, where a publish reported success while publishing
   nothing for three weeks;
-* the release/host split is declared (t_e9b274b6): the gate receives PUBLISH_HERE, a
-  release held for the mirror becomes a notice rather than a red job, and the
-  "not a release" notice does not fire on a release;
+* the release/host split is declared (t_e9b274b6, t_823eb90c): the gate receives
+  PUBLISH_HERE (hold-only), a release held for GitHub becomes a notice that names
+  GitHub as the only publisher and preaches no `PUBLISH_HERE=true` escape hatch, and
+  the "not a release" notice does not fire on a release;
 * a held release cannot REACH the credential or the push (t_c8e6edbe): every step in
   `publish` that logs in, builds, tags, pushes, verifies or spends DOCKER_* requires
   `steps.gate.outputs.publish == 'true'` — otherwise a Gitea release is red again at the
@@ -208,17 +209,21 @@ def main(root: pathlib.Path | str | None = None) -> int:
             print(f"{name}: OK — Docker Hub is the only publish target")
 
         # ── the release/host split is DECLARED, not left to a red job (t_e9b274b6) ──
-        # Two hosts run this workflow and only the public GitHub mirror holds the Docker
-        # Hub credential. A release push on the other host used to go red at the
-        # credential guard after every release — on the source of truth, chasing a secret
-        # it will never have. `publish-gate.sh` now emits `publishes_elsewhere` and the
-        # job turns it into one notice naming the mirror. Three ways to lose that, all
-        # silent without this check:
-        #   * the gate stops receiving PUBLISH_HERE, so the host's own declaration
-        #     cannot override the identification;
+        # Two hosts run this workflow and only GitHub publishes images. A release push on
+        # the other host used to go red at the credential guard after every release — on
+        # the source of truth, chasing a secret it will never have. `publish-gate.sh`
+        # emits `publishes_elsewhere` and the job turns it into one notice naming GitHub
+        # as the only publisher. Four ways to lose that, all silent without this check:
+        #   * the gate stops receiving PUBLISH_HERE, so no host can declare an explicit
+        #     hold;
         #   * the notice step disappears — a green hold with no explanation, which is
         #     the "green publish that published nothing" failure class wearing a
         #     different hat;
+        #   * the notice stops naming GitHub as the only publisher (t_823eb90c) — a
+        #     held release then reads like an accident rather than the retired path;
+        #   * a step invites `PUBLISH_HERE=true` again — the escape hatch t_823eb90c
+        #     retired (a non-GitHub host holds regardless, but the invitation must not
+        #     come back);
         #   * the plain "held — not a release" notice starts firing on a release too,
         #     printing two contradictory lines about the same push.
         gate_step = next((s for s in publish_steps
@@ -229,8 +234,8 @@ def main(root: pathlib.Path | str | None = None) -> int:
             rc = 1
         elif "vars.PUBLISH_HERE" not in str(gate_step.get("env") or {}):
             print(f"{name}: FAIL — the gate step does not pass PUBLISH_HERE "
-                  f"(${{{{ vars.PUBLISH_HERE }}}}); the host that publishes cannot "
-                  f"declare itself (t_e9b274b6)")
+                  f"(${{{{ vars.PUBLISH_HERE }}}}); no host can then declare an "
+                  f"explicit hold (t_823eb90c)")
             rc = 1
         else:
             print(f"{name}: OK — the gate step receives PUBLISH_HERE")
@@ -242,15 +247,33 @@ def main(root: pathlib.Path | str | None = None) -> int:
              and "::notice" in str(s.get("run") or "")),
             None,
         )
+        notice_run = str(elsewhere_notice.get("run") or "") if elsewhere_notice else ""
         if elsewhere_notice is None:
             print(f"{name}: FAIL — no publish step turns "
                   f"`steps.gate.outputs.publishes_elsewhere == 'true'` into a notice. "
-                  f"A release held for the mirror then passes with no line saying where "
-                  f"it is published — the t_e9b274b6 symptom with the red removed and "
-                  f"nothing put in its place.")
+                  f"A release held on Gitea then passes with no line saying GitHub is "
+                  f"the only publisher — the t_e9b274b6 symptom with the red removed "
+                  f"and nothing put in its place.")
+            rc = 1
+        elif "GitHub" not in notice_run or "only image publisher" not in notice_run:
+            print(f"{name}: FAIL — the held-release notice does not name GitHub as the "
+                  f"only image publisher (t_823eb90c). A held release then reads like an "
+                  f"accident instead of the retired Gitea publish path.")
+            rc = 1
+        elif any(
+            isinstance(s, dict)
+            and ("Set the PUBLISH_HERE" in str(s.get("run") or "")
+                 or "PUBLISH_HERE repository variable to 'true'" in str(s.get("run") or ""))
+            for s in publish_steps
+        ):
+            print(f"{name}: FAIL — a publish step still invites the "
+                  f"`PUBLISH_HERE=true` escape hatch. That path was retired "
+                  f"(t_823eb90c): only GitHub publishes, and a non-GitHub host holds "
+                  f"regardless of the variable.")
             rc = 1
         else:
-            print(f"{name}: OK — a held release says where it is published instead")
+            print(f"{name}: OK — a held release names GitHub as the only publisher and "
+                  f"invites no PUBLISH_HERE escape hatch")
 
         held = next((s for s in publish_steps
                      if isinstance(s, dict) and "Publishing held" in str(s.get("name") or "")),

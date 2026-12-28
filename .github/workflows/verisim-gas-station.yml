@@ -303,9 +303,10 @@ jobs:
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
-          # The gate also decides WHICH HOST publishes (t_e9b274b6). Only the public
-          # GitHub mirror holds the Docker Hub credential, so a release push on the
-          # internal source holds with a notice naming the mirror instead of going red.
+          # The gate also decides WHICH HOST publishes (t_e9b274b6, t_823eb90c).
+          # GitHub (smitimus/verisim) is the ONLY image publisher; Gitea runs tests
+          # only, so a release push there holds with a notice naming GitHub instead of
+          # going red. PUBLISH_HERE is hold-only: 'true' cannot make this host publish.
           PUBLISH_HERE: ${{ vars.PUBLISH_HERE }}
         run: |
           bash .github/scripts/publish-gate.sh \
@@ -378,7 +379,7 @@ jobs:
       - name: Publishing held — not a release
         if: github.event_name != 'pull_request' && steps.gate.outputs.publish != 'true' && steps.gate.outputs.publishes_elsewhere != 'true'
         run: |
-          echo "::notice title=Docker Hub publishing held::${GATE_REASON}. Gitea is the source of truth and this commit landed there automatically; the public GitHub mirror is published separately by the operator, and Docker Hub follows only a versioned release."
+          echo "::notice title=Docker Hub publishing held::${GATE_REASON}. Gitea (admin/verisim) runs tests only; GitHub (smitimus/verisim) is the only image publisher, and Docker Hub follows only a versioned release."
         env:
           GATE_REASON: ${{ steps.gate.outputs.reason }}
 
@@ -386,11 +387,11 @@ jobs:
       # a declared HOLD, not a failure (t_e9b274b6). Before this step, every release left
       # `main` red here at `Require Docker Hub credentials`, for a secret this host does not
       # have. One line now says where the image actually goes; the refusal is unchanged on
-      # the publishing host.
-      - name: Publishing happens on the public mirror
+      # GitHub (the only publisher).
+      - name: Publishing happens on GitHub
         if: github.event_name != 'pull_request' && steps.gate.outputs.publishes_elsewhere == 'true'
         run: |
-          echo "::notice title=Docker Hub publishing happens on the public mirror::${GATE_REASON}. Nothing is published from this run; a versioned release is built and pushed from the public GitHub mirror, which holds the Docker Hub credential. Set the PUBLISH_HERE repository variable to 'true' here only if this host should hold that credential and publish."
+          echo "::notice title=Docker Hub publishing happens on GitHub::${GATE_REASON}. Nothing is published from this run; a versioned release is built and pushed from GitHub (smitimus/verisim), the only image publisher, which holds the Docker Hub credential. This host is tests-only — PUBLISH_HERE cannot make it publish."
         env:
           GATE_REASON: ${{ steps.gate.outputs.reason }}
 

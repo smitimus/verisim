@@ -10,6 +10,8 @@
 # one is what keeps a release push on the internal source GREEN with a notice instead
 # of red on a credential that host does not hold (t_e9b274b6) — but it must never
 # swallow a real fault, so the "missing VERSION" case is asserted on BOTH hosts.
+# Only github.com publishes: the PUBLISH_HERE escape hatch was retired (t_823eb90c),
+# so the internal host holds even when the variable says true.
 #
 # usage: bash .github/scripts/publish-gate-tests.sh
 # exit  0  every case behaved as required
@@ -70,6 +72,7 @@ result_elsewhere() { # label expected_publish expected_exit expected_elsewhere c
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 REPO="$TMP/repo"
 GATE_OUT="$TMP/gate-out"
+GATE_LOG="$TMP/gate-log"
 mkdir -p "$REPO"; git -C "$REPO" init -q .
 git -C "$REPO" config user.email t@t; git -C "$REPO" config user.name t
 
@@ -99,8 +102,19 @@ run_on() { # server_url publish_here base head ref event
   : >"$GATE_OUT"
   ( cd "$REPO" && GITHUB_OUTPUT="$GATE_OUT" GITHUB_REPOSITORY="smitimus/verisim" \
       GITHUB_SERVER_URL="$url" GITHUB_API_URL= PUBLISH_HERE="$ph" \
-      bash "$GATE" "$base" "$head" "$ref" "$event" ) >/dev/null 2>&1
+      bash "$GATE" "$base" "$head" "$ref" "$event" ) >"$GATE_LOG" 2>&1
   return $?     # the gate's OWN exit status must survive to `result`
+}
+
+# One extra assertion, read off the gate's printed transcript (GATE_LOG) rather than
+# its verdict file: the retired escape hatch must SAY it was ignored.
+note_contains() { # label needle
+  local label="$1" needle="$2"
+  if grep -qF "$needle" "$GATE_LOG" 2>/dev/null; then
+    printf '  PASS  %-58s (log named it)\n' "$label"; pass=$((pass+1))
+  else
+    printf '  FAIL  %-58s (missing %q in the gate output)\n' "$label" "$needle"; fail=$((fail+1))
+  fi
 }
 
 # The default cases run as the PUBLISHING host — the public mirror, which holds the
@@ -148,12 +162,13 @@ V4="$(git -C "$REPO" rev-parse HEAD)"
 r() { run "$V3" "$V4" refs/heads/main push; }
 result "missing VERSION FAILS (no SHA tag)" false 1 r
 
-# ── the host rule (t_e9b274b6) ────────────────────────────────────────────────
-# A release push on a host that does not hold the publishing credential HOLDS with a
-# notice naming the host that does, instead of going red. Each direction is asserted:
-# the internal source holds, its escape hatch publishes, the mirror's explicit opt-out
-# holds, and an unidentified host keeps the old loud behaviour rather than silently
-# skipping a release.
+# ── the host rule (t_e9b274b6, t_823eb90c) ────────────────────────────────────
+# A release push on a host that does not publish HOLDS with a notice naming GitHub,
+# instead of going red. Each direction is asserted: the internal source holds,
+# PUBLISH_HERE=true no longer publishes off GitHub (t_823eb90c retired the escape
+# hatch) and the gate says the variable was ignored, GitHub's explicit opt-out holds,
+# and an unidentified host keeps the old loud behaviour rather than silently skipping
+# a release.
 
 # 8. the internal source: a release-shaped main push is held FOR the mirror
 r() { run_on "https://git.internal.invalid" "" "$V2" "$V3" refs/heads/main push; }
@@ -163,10 +178,17 @@ result_elsewhere "internal host: release holds for the mirror" false 0 true r
 r() { run_on "https://git.internal.invalid" "" "$V1" "$V3" refs/tags/v1.3.4 push; }
 result_elsewhere "internal host: v* tag holds for the mirror"  false 0 true r
 
-# 10. the escape hatch: PUBLISH_HERE=true on that host publishes, and an absent
-#     credential then FAILS the run — the loud refusal stays where a publish is expected
+# 10. the RETIRED escape hatch (t_823eb90c): PUBLISH_HERE=true on a non-GitHub host
+#     must NOT publish — GitHub is the only publisher — and the gate must print that
+#     the variable was ignored rather than no-op silently.
 r() { run_on "https://git.internal.invalid" "true" "$V2" "$V3" refs/heads/main push; }
-result "internal host + PUBLISH_HERE=true publishes" true 0 r
+result_elsewhere "internal host + PUBLISH_HERE=true still holds" false 0 true r
+note_contains "the ignored PUBLISH_HERE=true is named in the log" "PUBLISH_HERE=true IGNORED"
+
+# 10b. PUBLISH_HERE=true on GitHub is harmless — the variable can only HOLD a host, and
+#      GitHub is the host that publishes anyway.
+r() { run_on "https://github.com" "true" "$V2" "$V3" refs/heads/main push; }
+result "GitHub + PUBLISH_HERE=true publishes"        true  0 r
 
 # 11. the mirror's explicit opt-out
 r() { run_on "https://github.com" "false" "$V2" "$V3" refs/heads/main push; }

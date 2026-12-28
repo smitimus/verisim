@@ -367,6 +367,12 @@ def test_workflows_gate_publish_on_both_test_jobs():
      "the notice naming where a held release is published was removed"),
     ("&& steps.gate.outputs.publishes_elsewhere != 'true'", "",
      "the not-a-release notice also fires on a held release"),
+    ("This host is tests-only — PUBLISH_HERE cannot make it publish.",
+     "Set the PUBLISH_HERE repository variable to 'true' here only if this host should hold that credential and publish.",
+     "a step invites the retired PUBLISH_HERE escape hatch again"),
+    ("GitHub (smitimus/verisim), the only image publisher",
+     "GitHub (smitimus/verisim), a publisher",
+     "the held-release notice stops naming GitHub as the only publisher"),
     ("github.event_name != 'pull_request' && steps.gate.outputs.publish == 'true'",
      "github.event_name != 'pull_request'",
      "a held release still runs the credential guard (the t_c8e6edbe false red)"),
@@ -864,9 +870,9 @@ jobs:
       - name: Publishing held — not a release
         if: steps.gate.outputs.publish != 'true' && steps.gate.outputs.publishes_elsewhere != 'true'
         run: echo "held"
-      - name: Publishing happens on the public mirror
+      - name: Publishing happens on GitHub
         if: steps.gate.outputs.publishes_elsewhere == 'true'
-        run: echo "::notice title=mirror::the public GitHub mirror publishes this release"
+        run: echo "::notice title=GitHub::GitHub is the only image publisher for this release"
 """
 
 # Everything the three new checks are supposed to catch, in one file: the image

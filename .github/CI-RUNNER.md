@@ -249,14 +249,14 @@ step and a non-`3.11` pin and requires the checker to fail on each; and it runs 
 gate script against a `python` shim that answers `Python 3.12.3` and requires the
 `::error::` that names 3.11.
 
-## 4. Two hosts run these workflows; only one of them publishes (t_e9b274b6)
+## 4. Two hosts run these workflows; GitHub is the only publisher (t_e9b274b6, t_823eb90c)
 
-The same three workflows run on **two** hosts:
+The same three workflows run on **two** hosts, and **only GitHub publishes images**:
 
 | host | repo | holds `DOCKER_*`? | a release push |
 |---|---|---|---|
-| the internal source (Gitea) | `admin/verisim` | no | **holds** with a notice |
-| the public GitHub mirror | `smitimus/verisim` | yes | **publishes** (or fails loudly) |
+| the internal source (Gitea) — **tests only** | `admin/verisim` | no (stale unused secrets) | **holds** with a notice (`publish=false`) |
+| GitHub — **the only image publisher** | `smitimus/verisim` | yes | **publishes** (or fails loudly) |
 
 Before this split, every release push left the internal host's `main` red at
 `Require Docker Hub credentials` — a correct refusal in the wrong place, because that host
@@ -265,17 +265,25 @@ will never hold the Hub credential. Measured twice: run 329 / job 867 (`6c38d36`
 then `::error::Missing publish credential`, while the same commit published green from
 the mirror. gas-station's publish job (jobs 864 and 944) failed identically.
 
-`publish-gate.sh` now decides release **and** host, and prints both on every run:
+Chris's decision on t_9892b9f2 (2026-12-28, option 1) settled the host question:
+**GitHub stays the publishing host — Gitea's publish path is retired** (t_823eb90c).
+Gitea (`admin/verisim`) runs tests only; it cannot publish whatever its repository
+variables say.
+
+`publish-gate.sh` decides release **and** host, and prints both on every run:
 
 ```
 publish-gate: host=<server URL> publishing_host=false PUBLISH_HERE=<unset>
-publish-gate: publish=false reason=VERSION 1.3.7 -> 1.3.8 in this push — this host is not the publishing host; …
+publish-gate: publish=false reason=VERSION 1.3.7 -> 1.3.8 in this push — this host is tests-only; GitHub (smitimus/verisim) is the only image publisher and builds and pushes the image …
 ```
 
-* `PUBLISH_HERE` (repository **variable**) — `true` makes this host the publisher,
-  `false` forbids it. Unset means "the public mirror publishes": anything that is not
-  `github.com` holds. An unidentified host (no server URL at all) still **publishes**,
-  so a missing signal can never turn a release into a green no-op (t_44f5663e's class).
+* `PUBLISH_HERE` (repository **variable**) is **hold-only**: `false` forbids a publish
+  on any host. `true` is not an escape hatch — only `github.com` publishes, so on every
+  other identified host the gate prints `PUBLISH_HERE=true IGNORED` and still HOLDS
+  (`publish=false`, `publishes_elsewhere=true`). Unset means "GitHub publishes":
+  anything that is not `github.com` holds. An unidentified host (no server URL at all)
+  still **publishes**, so a missing signal can never turn a release into a green no-op
+  (t_44f5663e's class).
 * The credential guard is untouched. On the publishing host an absent credential still
   fails the run, by name — that half is what keeps a green publish from publishing
   nothing.
@@ -283,7 +291,8 @@ publish-gate: publish=false reason=VERSION 1.3.7 -> 1.3.8 in this push — this 
 The gate's own self-test (`publish-gate-tests.sh`) asserts both directions plus the
 lifecycle case that runs on the host it is actually executing on, and
 `tools/check_workflows.py` fails the blocking `test` job if the gate stops receiving
-`PUBLISH_HERE`, if the notice step disappears, or if the "not a release" notice starts
-firing on a held release too (two contradictory lines about one push).
+`PUBLISH_HERE`, if the notice step disappears or stops naming GitHub as the only
+publisher, if a step invites `PUBLISH_HERE=true`, or if the "not a release" notice
+starts firing on a held release too (two contradictory lines about one push).
 
 
