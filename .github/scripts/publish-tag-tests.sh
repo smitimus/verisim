@@ -7,7 +7,8 @@
 # every branch of the contract:
 #
 #   * a main push publishes the TRACKED VERSION, never a bare 40-char SHA
-#   * no tag is ever a 40-character SHA standing in for a version
+#   * no tag is EVER a 40-character commit SHA — decision B (t_1841cfbb) dropped
+#     the commit tag; the commit lives in the OCI revision label + provenance
 #   * a v* tag push must agree with VERSION, or it fails
 #   * a malformed / missing / disagreeing VERSION fails loudly
 #   * `latest` is always present (switch.sh release pulls it)
@@ -104,11 +105,11 @@ run "${d}" refs/heads/main main
   || bad "main push succeeds" "$(err)"
 
 tags="$(field tags)"
-version_tag="$(echo "${tags}" | tr ',' '\n' | grep -v ':latest$' | grep -v ":${SHA}\$" | head -1 | cut -d: -f2-)"
+version_tag="$(echo "${tags}" | tr ',' '\n' | grep -v ':latest$' | head -1 | cut -d: -f2-)"
 
 is_version_tag "${version_tag}" \
   && ok "main push publishes a semver tag (${version_tag})" \
-  || bad "main push publishes a semver tag" "the non-latest, non-sha tag is '${version_tag}' out of tags=${tags}"
+  || bad "main push publishes a semver tag" "the non-latest tag is '${version_tag}' out of tags=${tags}"
 
 [ "$(field version)" = "1.3.4" ] \
   && ok "version comes from the VERSION file, not the ref" \
@@ -122,24 +123,37 @@ has_tag "smiti/verisim-grocery:latest" \
   && ok "latest is present (switch.sh release pulls it)" \
   || bad "latest is present" "tags=${tags}"
 
-has_tag "smiti/verisim-grocery:${SHA}" \
-  && ok "the sha tag is kept for traceability" \
-  || bad "the sha tag is kept for traceability" "tags=${tags}"
+# Decision B (t_1841cfbb): the 40-character commit tag is gone from the publish.
+# The commit lives in the image config (`org.opencontainers.image.revision`) and
+# in the SLSA provenance attestation, so no tag may be a bare commit SHA.
+sha_refs="$(printf '%s\n' "${tags//,/$'\n'}" | grep -E ':([0-9a-f]{40})$' || true)"
+[ -z "${sha_refs}" ] \
+  && ok "no 40-character commit tag is emitted" \
+  || bad "no 40-character commit tag is emitted" "commit-sha ref(s): ${sha_refs} (tags=${tags})"
 
-[ "$(echo "${tags}" | tr ',' '\n' | wc -l)" -eq 3 ] \
-  && ok "main pushes exactly 3 tags (latest + version + sha)" \
-  || bad "main pushes exactly 3 tags" "tags=${tags}"
+[ "$(echo "${tags}" | tr ',' '\n' | wc -l)" -eq 2 ] \
+  && ok "main pushes exactly 2 tags (latest + version)" \
+  || bad "main pushes exactly 2 tags" "tags=${tags}"
 
 [ "$(field release)" = "false" ] \
   && ok "a main push is not a release" \
   || bad "a main push is not a release" "release=$(field release)"
 
 # The card's headline complaint, asserted directly on the emitted list: every
-# tag other than latest and the sha must be a version number.
-echo "${tags}" | tr ',' '\n' | grep -v ':latest$' | grep -v ":${SHA}\$" \
-  | grep -qvE '^[a-z0-9.-]+(/[a-z0-9._-]+)*:[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$' \
-  && bad "no tag is an opaque identifier standing in for a version" "tags=${tags}" \
-  || ok "no tag is an opaque identifier standing in for a version"
+# tag other than latest must be a version number. Any 40-character SHA is an
+# opaque identifier and must now FAIL (it used to be tolerated).
+opaque=""
+IFS=',' read -r -a _tag_refs <<< "${tags}"
+for _ref in "${_tag_refs[@]}"; do
+  [ -z "${_ref}" ] && continue
+  _tag="${_ref##*:}"
+  [ "${_tag}" = "latest" ] && continue
+  is_version_tag "${_tag}" && continue
+  opaque="${opaque} ${_ref}"
+done
+[ -z "${opaque}" ] \
+  && ok "no tag is an opaque identifier standing in for a version" \
+  || bad "no tag is an opaque identifier standing in for a version" "offending refs:${opaque} (tags=${tags})"
 
 # ── 2. A version tag push ───────────────────────────────────────────────────
 d="$(fixture rel 1.3.4 1.3.4)"
@@ -153,9 +167,9 @@ has_tag "smiti/verisim-grocery:v1.3.4" \
   && ok "the historic v-prefixed tag shape still publishes" \
   || bad "the historic v-prefixed tag shape still publishes" "tags=$(field tags)"
 
-[ "$(echo "$(field tags)" | tr ',' '\n' | wc -l)" -eq 4 ] \
-  && ok "a release pushes 4 tags (adds its own v* name)" \
-  || bad "a release pushes 4 tags" "tags=$(field tags)"
+[ "$(echo "$(field tags)" | tr ',' '\n' | wc -l)" -eq 3 ] \
+  && ok "a release pushes 3 tags (latest + version + its v* name)" \
+  || bad "a release pushes 3 tags" "tags=$(field tags)"
 
 # ── 3. A v* tag that disagrees with VERSION must fail ────────────────────────
 # Shipping it would put a version in the registry that the repo does not claim.
