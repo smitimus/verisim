@@ -44,13 +44,41 @@ def _load(name):
 
 
 def _mini_tree(tmp_path: pathlib.Path, name: str) -> pathlib.Path:
-    """A checkout copy holding everything check_configs.py reads."""
+    """A checkout copy holding everything check_configs.py reads.
+
+    `.venv` is the CI job's virtualenv (built inside the checkout by
+    `.github/scripts/setup-python311.sh`), never repo content. It must NOT be
+    copied: this helper is called once per teeth case (~30x per suite run) and
+    the gas-station job now installs streamlit/pandas/plotly there for the UI
+    `/health` contract test (t_892482aa) — a ~600 MB venv copied 20+ times into
+    `tmp_path` filled the act runner's shared 40 G volume and turned every
+    later test into `OSError: [Errno 28] No space left on device` (run 760,
+    job 3238). `.pytest_cache` is likewise runtime state, not source.
+    """
     tree = tmp_path / name
     shutil.copytree(REPO, tree, ignore=shutil.ignore_patterns(
-        "__pycache__", "*.pyc", ".git",
+        "__pycache__", "*.pyc", ".git", ".venv", ".pytest_cache",
     ))
     assert all((tree / i / "generator" / "schema.sql").exists() for i in INDUSTRIES)
     return tree
+
+
+def test_mini_tree_does_not_copy_the_ci_virtualenv(tmp_path):
+    """The repo-copy fixture must never drag `.venv` into `tmp_path` (t_892482aa).
+
+    In CI `setup-python311.sh` builds `.venv` inside the checkout, so a
+    `copytree(REPO, …)` that forgets to ignore it copies the whole venv for
+    every teeth case — ~600 MB each once streamlit/pandas/plotly are installed
+    for `test_gas_ui_health_contract.py`. That exhausted the runner's disk on
+    run 760 (job 3238: 25 failed + 55 errors, all `Errno 28`). Deleting
+    `.venv` from the ignore list reproduces the failure.
+    """
+    tree = _mini_tree(tmp_path, "repo_mini_ignore")
+    assert not (tree / ".venv").exists(), (
+        "_mini_tree copied the CI virtualenv — 30+ repo copies will exhaust "
+        "the runner's tmp/disk (t_892482aa)")
+    assert not (tree / ".git").exists()
+    assert not (tree / ".pytest_cache").exists()
 
 
 # ── check_configs ────────────────────────────────────────────────────────────

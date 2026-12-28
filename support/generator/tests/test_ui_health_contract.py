@@ -44,6 +44,12 @@ TWO HALVES, AS IN `test_contract_route_scoping.py`
 Support's blocking generator-test job installs fastapi, streamlit, pandas and
 plotly and runs both halves; the grocery workflow's generator job (no fastapi)
 still runs the source half.
+
+Gas-station has its own copy — `gas-station/generator/tests/test_gas_ui_health_contract.py`
+(t_892482aa) — because its blocking CI job runs only `gas-station/generator/tests/`;
+that job now installs the same UI deps so both halves run there too. The two files
+pin the SAME shared pair (`base/api/main.py::health` → `base/ui/app.py`), so a change
+to either side must be carried into both.
 """
 import ast
 import importlib.util
