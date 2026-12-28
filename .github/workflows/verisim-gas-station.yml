@@ -56,11 +56,22 @@ jobs:
       # route set as unverified if those are missing (t_a6ecb731 — it failed the
       # first CI run of this branch for exactly that reason). Installing them keeps
       # the check at full strength instead of half-skipped.
+      #
+      # streamlit/pandas/plotly are the UI's own imports, installed HERE (not in
+      # the generator suite's runtime deps) because
+      # gas-station/generator/tests/test_gas_ui_health_contract.py executes
+      # base/ui/app.py through streamlit.testing.v1.AppTest against the payload
+      # base/api/main.py::health() returns (t_892482aa, porting the t_5797360b
+      # contract that lived only in the support suite). Without them that half is
+      # skipped and the /health payload shape could drift again while the
+      # gas-station dashboard died on every published image. The versions match
+      # base/ui/requirements.txt, same as verisim-support.yml.
       - name: Install test deps
         run: |
           .venv/bin/python -m pip install pytest pytest-cov httpx \
             "psycopg2-binary==2.9.10" "faker==24.0.0" "pyyaml==6.0.1" \
-            "fastapi==0.169.1" "uvicorn[standard]==0.34.0" "pydantic==2.10.4"
+            "fastapi==0.169.1" "uvicorn[standard]==0.34.0" "pydantic==2.10.4" \
+            "streamlit==1.69.0" "pandas==2.2.3" "plotly==5.24.1"
 
       # Blocking, and the gas-station suite now carries the build/config
       # consistency checks (tools/check_*.py) as tests of its own — the strip
