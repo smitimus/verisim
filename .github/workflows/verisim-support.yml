@@ -72,11 +72,21 @@ jobs:
       # gas-station workflow: tools/check_strip_scripts (exercised by the
       # build-check suite) imports each stripped API to prove the output is
       # loadable, and reports the route set as unverified when those are missing.
+      #
+      # streamlit/pandas/plotly are the UI's own imports, installed HERE (not in
+      # the generator suite's runtime deps) because
+      # support/generator/tests/test_ui_health_contract.py executes
+      # base/ui/app.py through streamlit.testing.v1.AppTest against the payload
+      # base/api/main.py::health() returns (t_5797360b). Without them that half
+      # is skipped and the /health payload shape could drift again while the
+      # dashboard died on every published image. The versions match
+      # base/ui/requirements.txt.
       - name: Install test deps
         run: |
           .venv/bin/python -m pip install pytest pytest-cov httpx \
             "psycopg2-binary==2.9.10" "faker==24.0.0" "pyyaml==6.0.1" \
-            "fastapi==0.169.1" "uvicorn[standard]==0.34.0" "pydantic==2.10.4"
+            "fastapi==0.169.1" "uvicorn[standard]==0.34.0" "pydantic==2.10.4" \
+            "streamlit==1.69.0" "pandas==2.2.3" "plotly==5.24.1"
 
       - name: Run support generator tests (blocking)
         run: .venv/bin/python -m pytest support/generator/tests/ -v
