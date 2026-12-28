@@ -50,12 +50,22 @@ INDUSTRY_ORDER = ["grocery", "support", "gas-station"]  # preferred display orde
 def get_available_industries():
     """
     Returns all DB-healthy industries from /health.
+
+    `/health` reports per-industry DB reachability in its `details` map —
+    `{"status": "healthy", "details": {"support": "healthy"}}` (or
+    `"unhealthy: <error>"` per industry, HTTP 503 when any is down). data-lab's
+    readiness sensor (`verisim_readiness.py`) reads the same key, so that key is
+    the contract. The boolean `industries` shape this used to expect was never
+    served by the API: the lookup always came back empty, `available` was [],
+    and every page load died on the "Cannot reach API" guard below while
+    Streamlit's own `/_stcore/health` still answered 200 (t_5797360b).
     Generator running/stopped state does not affect availability.
     """
     try:
         r = requests.get(f"{API}/health", timeout=5)
         r.raise_for_status()
-        db_healthy = [slug for slug, ok in r.json().get("industries", {}).items() if ok]
+        statuses = r.json().get("details", {})
+        db_healthy = [slug for slug, status in statuses.items() if status == "healthy"]
     except Exception:
         return []
 

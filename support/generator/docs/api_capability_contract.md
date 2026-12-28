@@ -13,6 +13,7 @@ this card establishes live here instead.
 | Claim | Enforced by |
 |---|---|
 | the image serves exactly support's routes (strip script did not over/under-delete) | `tools/check_strip_scripts.py` (static, runs the script) **and** `support/api/tests/test_endpoints.py::test_docs_is_customer_support_only` (live `/openapi.json`) |
+| `GET /health` answers in the shape the Streamlit UI reads — `{"status", "details": {<industry>: "healthy" \| "unhealthy: …"}}`, the same `details` map data-lab's readiness sensor reads | `support/generator/tests/test_ui_health_contract.py`: parses both `base/api/main.py::health()` and `base/ui/app.py::get_available_industries` with `ast`, then (where fastapi + streamlit are installed) executes `health()` and drives `base/ui/app.py` through `streamlit.testing.v1.AppTest` — either side drifting fails the suite (t_5797360b) |
 | the committed route table matches the build product | `tools/gen_api_docs.py --check` from `gas-station/generator/tests/test_build_checks.py`; regenerate with `python3 tools/gen_api_docs.py --industry support` |
 | every support route answers **200, not 500**, on a real data dir | `support/api/tests/test_endpoints.py` (`test_support_route_answers`, `test_shared_route_answers_on_a_support_data_dir`) |
 | the ledger is read with **support's own** `control.generation_stats` columns | `test_generator_control_routes_read_supports_own_ledger` |
