@@ -60,7 +60,7 @@ jobs:
         run: |
           .venv/bin/python -m pip install pytest pytest-cov httpx \
             "psycopg2-binary==2.9.10" "faker==24.0.0" "pyyaml==6.0.1" \
-            "fastapi==0.115.6" "uvicorn[standard]==0.34.0" "pydantic==2.10.4"
+            "fastapi==0.169.1" "uvicorn[standard]==0.34.0" "pydantic==2.10.4"
 
       # Blocking, and the gas-station suite now carries the build/config
       # consistency checks (tools/check_*.py) as tests of its own — the strip

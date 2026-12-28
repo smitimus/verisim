@@ -29,7 +29,9 @@ FROM python:3.11-slim AS deps
 WORKDIR /build
 COPY grocery/standalone/requirements.txt .
 RUN python -m venv /app/venv \
- && /app/venv/bin/pip install --no-cache-dir --upgrade pip \
+ # upgrade setuptools too: the venv's ensurepip ships an old one whose vendored
+ # jaraco.context 5.3.0 / wheel 0.45.1 carry fixable Trivy HIGHs (t_bdfbdb9e)
+ && /app/venv/bin/pip install --no-cache-dir --upgrade pip setuptools \
  && /app/venv/bin/pip install --no-cache-dir -r requirements.txt
 
 
