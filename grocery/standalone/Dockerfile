@@ -26,13 +26,34 @@
 # ── Stage 1: Python dependencies ─────────────────────────────────────────────
 FROM python:3.11-slim AS deps
 
+# `--no-compile`, then delete what pip left behind (t_1440eff1).
+#
+# pip byte-compiles every module it installs: 194 MB of .pyc in this image, for a
+# stack that imports a fraction of it once per boot. Python recompiles lazily on
+# first import, so shipping the bytecode buys nothing but bytes.
+#
+# The prune also drops each dependency's own test suite (51 MB — pyarrow alone
+# ships 6.7 MB of tests) and pip itself (the venv is a runtime artifact here, not
+# a place anyone installs into). setuptools STAYS: pkg_resources is reachable
+# from lazy import paths in third-party packages, and 11 MB is not worth that
+# failure mode. Verified: `import streamlit, plotly.express, pandas, pyarrow,
+# fastapi, psycopg2, faker` succeeds in the pruned venv, and the container boots
+# healthy with all four supervisord programs RUNNING.
+#
+# Do NOT put comments inside the RUN's continuation — a `#` line after a `\`
+# comments out the rest of the joined command.
 WORKDIR /build
 COPY grocery/standalone/requirements.txt .
 RUN python -m venv /app/venv \
  # upgrade setuptools too: the venv's ensurepip ships an old one whose vendored
  # jaraco.context 5.3.0 / wheel 0.45.1 carry fixable Trivy HIGHs (t_bdfbdb9e)
  && /app/venv/bin/pip install --no-cache-dir --upgrade pip setuptools \
- && /app/venv/bin/pip install --no-cache-dir -r requirements.txt
+ && /app/venv/bin/pip install --no-cache-dir --no-compile -r requirements.txt \
+ && find /app/venv -name '__pycache__' -type d -prune -exec rm -rf {} + \
+ && find /app/venv/lib/python3.11/site-packages -maxdepth 2 -type d \
+        \( -name tests -o -name test \) -prune -exec rm -rf {} + \
+ && rm -rf /app/venv/lib/python3.11/site-packages/pip \
+           /app/venv/bin/pip /app/venv/bin/pip3 /app/venv/bin/pip3.11
 
 
 # ── Final image ───────────────────────────────────────────────────────────────
@@ -54,6 +75,17 @@ LABEL org.opencontainers.image.title="Verisim Grocery" \
 #     that dies mid-body with (56), which is exactly this failure; and
 #   * `gpg --show-keys` on the result, so a bad keyring fails HERE, by name, rather
 #     than as a confusing `apt-get update` signature error two layers down.
+#
+# Bytes nothing reads, deleted in the same layer that creates them (t_1440eff1):
+#   * gnupg/curl — build tools for the key above, never used again at runtime.
+#   * /var/lib/postgresql/18 — the cluster `apt install postgresql-18` creates on
+#     install. It is NOT the one that runs: entrypoint.sh initdb's into
+#     /var/lib/postgresql/data (the volume), so this copy is 39 MB of dead weight.
+#   * /usr/share/i18n — needed only until `locale-gen` above has run; the generated
+#     locale in /usr/lib/locale stays.
+#   * docs/man/info — 3 MB of package documentation in a server image.
+#   Verified after all of it: postgres --version, supervisord --version and a
+#   healthy boot (4/4 programs RUNNING, /health 200) on a fresh volume.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
     gnupg curl ca-certificates lsb-release supervisor locales \
@@ -69,7 +101,10 @@ RUN apt-get update \
     > /etc/apt/sources.list.d/pgdg.list \
  && apt-get update \
  && apt-get install -y --no-install-recommends postgresql-18 \
- && rm -rf /var/lib/apt/lists/*
+ && apt-get purge -y gnupg gnupg-l10n curl \
+ && rm -rf /var/lib/apt/lists/* \
+           /var/lib/postgresql/18 \
+           /usr/share/i18n /usr/share/doc /usr/share/man /usr/share/info
 
 # Python venv from stage 1
 COPY --from=deps /app/venv /app/venv

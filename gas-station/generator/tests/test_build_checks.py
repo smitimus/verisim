@@ -2296,3 +2296,163 @@ def test_initdb_guard_is_not_vacuous(tmp_path, capsys):
     (no_sql / "base" / "db" / "init.sql").unlink()
     assert check.main(no_sql) == 1, "no top-level *.sql must fail, not pass quietly"
     assert "no top-level *.sql" in capsys.readouterr().out
+
+
+# ── image size: nothing unread ships (t_1440eff1) ────────────────────────────
+#
+# Measured on grocery 1.3.8 before this gate existed: the published image was
+# 1451 MB and 345 MB of it was bytes no runtime path reads — pip-compiled .pyc
+# (194 MB), each dependency's own test suite (51 MB), gcc + libpq-dev installed
+# for a psycopg2-binary wheel that compiles nothing (187 MB in the split api
+# images, which never removed them), and the 39 MB PostgreSQL cluster apt creates
+# that entrypoint.sh never uses — it initdb's into /var/lib/postgresql/data.
+#
+# Textual gates on purpose, for the same reason test_boot_gate_wiring.py is
+# textual: a Dockerfile has no unit test, and this regression is invisible until
+# somebody measures the image again. Every case below has teeth — each one
+# mutates real Dockerfile text and asserts the detector names the offence.
+
+def _dockerfiles(root=None):
+    """Every Dockerfile in the checkout, as (relative path, text)."""
+    root = pathlib.Path(root or REPO)
+    files = sorted(root.glob("*/*/Dockerfile"))
+    assert len(files) >= 9, f"found only {len(files)} Dockerfiles — the glob is wrong"
+    return [(f.relative_to(root).as_posix(), f.read_text()) for f in files]
+
+
+def _code_only(text):
+    """The Dockerfile without its comment lines.
+
+    Scanning prose too would let a comment that MENTIONS --no-compile keep the
+    gate green after the flag itself was dropped, and would let the word "gcc" in
+    an explanation of this very change read as a toolchain install.
+    """
+    return "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+
+
+def _image_size_offences(text):
+    """Deletions this Dockerfile is missing, as short reasons. Empty = clean."""
+    code = _code_only(text)
+    bad = []
+    if "pip install" in code and "--no-compile" not in code:
+        bad.append("pip install without --no-compile (pip writes .pyc for a stack "
+                   "that loads a fraction of it once per boot)")
+    # A toolchain is only needed when something compiles. psycopg2-binary ships
+    # its own libpq, so gcc/libpq-dev here is 187 MB of unused compiler.
+    if re.search(r"apt-get\s+install[\s\S]{0,400}?(libpq-dev|\bgcc\b)", code):
+        bad.append("installs gcc/libpq-dev (psycopg2-binary compiles nothing at "
+                   "build time)")
+    return bad
+
+
+def _standalone_offences(text):
+    """The deletions a published image needs, as reasons when one is absent."""
+    code = _code_only(text)
+    required = (
+        ("--no-compile", "the venv installs bytecode nothing reads"),
+        ("-name '__pycache__'", "pip's .pyc is never deleted"),
+        ("apt-get purge -y gnupg gnupg-l10n curl",
+         "the PGDG key tools (gnupg/curl) stay in the runtime layer"),
+        ("/var/lib/postgresql/18",
+         "apt's unused PostgreSQL cluster stays in the image"),
+        ("/usr/share/i18n", "locale source data stays after locale-gen"),
+    )
+    return [why for needle, why in required if needle not in code]
+
+
+def _control_panel_offences(root):
+    """Owner decision (Chris, 2026-12-07): the Streamlit control panel is product
+    surface, not dead weight. An image without it is a separate headless build,
+    never a size win — so a prune that deletes it has to fail here first."""
+    bad = []
+    for rel, text in _dockerfiles(root):
+        if not rel.endswith("/standalone/Dockerfile"):
+            continue
+        product = rel.split("/")[0]
+        requirements = (pathlib.Path(root) / product / "standalone" / "requirements.txt").read_text()
+        conf = (pathlib.Path(root) / product / "standalone" / "supervisord.conf").read_text()
+        if "streamlit" not in requirements:
+            bad.append(f"{product}: streamlit dropped from the image requirements")
+        if "COPY base/ui/app.py /app/ui/app.py" not in _code_only(text):
+            bad.append(f"{product}: the UI app is no longer copied into the image")
+        if "[program:ui]" not in conf:
+            bad.append(f"{product}: supervisord no longer runs the UI")
+    return bad
+
+
+def test_no_dockerfile_ships_unread_bytes():
+    offences = {rel: bad for rel, text in _dockerfiles() if (bad := _image_size_offences(text))}
+    assert not offences, offences
+
+
+def test_standalone_images_delete_what_apt_and_pip_leave_behind():
+    standalone = [(rel, t) for rel, t in _dockerfiles() if rel.endswith("/standalone/Dockerfile")]
+    assert [rel for rel, _ in standalone] == [
+        "gas-station/standalone/Dockerfile",
+        "grocery/standalone/Dockerfile",
+        "support/standalone/Dockerfile",
+    ], standalone
+    offences = {rel: bad for rel, text in standalone if (bad := _standalone_offences(text))}
+    assert not offences, offences
+
+
+def test_standalone_images_still_ship_the_control_panel():
+    assert _control_panel_offences(REPO) == []
+
+
+@pytest.mark.parametrize("needle, why", [
+    ("--no-compile ", "a deps install without --no-compile"),
+    ("-name '__pycache__'", "the .pyc prune"),
+    ("apt-get purge -y gnupg gnupg-l10n curl", "the PGDG tool purge"),
+    ("/var/lib/postgresql/18", "the unused-cluster deletion"),
+    ("/usr/share/i18n", "the i18n deletion"),
+])
+def test_standalone_size_detector_has_teeth(needle, why):
+    text = (REPO / "grocery" / "standalone" / "Dockerfile").read_text()
+    assert needle in text, f"fixture drift: {why} is not in the Dockerfile to remove"
+    # Remove EVERY occurrence: a mention in a comment must not keep the gate green
+    # once the real line is gone, and most of these needles are documented too.
+    mutated = text.replace(needle, "")
+    assert mutated != text
+    assert _standalone_offences(mutated), f"{why} must be detected, not waved through"
+    assert _standalone_offences(text) == [], "the real file must be clean"
+
+
+def test_toolchain_detector_has_teeth():
+    """Re-adding the apt toolchain to an api image must fail the gate."""
+    text = (REPO / "grocery" / "api" / "Dockerfile").read_text()
+    assert _image_size_offences(text) == []
+    # Rebuild the block this change deleted, as real Dockerfile text. chr(92) is
+    # the line-continuation backslash, written this way to keep the fixture honest
+    # about what it contains.
+    bs = chr(92)
+    toolchain = "\n".join([
+        "RUN apt-get update && apt-get install -y --no-install-recommends " + bs,
+        "    gcc " + bs,
+        "    libpq-dev " + bs,
+        "    && rm -rf /var/lib/apt/lists/*",
+        "",
+        "WORKDIR /app",
+    ])
+    mutated = text.replace("WORKDIR /app", toolchain, 1)
+    assert mutated != text
+    assert "installs gcc/libpq-dev" in " ".join(_image_size_offences(mutated))
+
+
+def test_no_compile_detector_has_teeth():
+    text = (REPO / "base" / "ui" / "Dockerfile").read_text()
+    assert _image_size_offences(text) == []
+    mutated = text.replace("--no-compile ", "", 1)
+    assert mutated != text
+    assert "without --no-compile" in " ".join(_image_size_offences(mutated))
+
+
+def test_control_panel_detector_has_teeth(tmp_path):
+    """A prune that removes the UI must fail, not pass as a size win."""
+    tree = _mini_tree(tmp_path, "repo_no_ui")
+    requirements = tree / "grocery" / "standalone" / "requirements.txt"
+    requirements.write_text(
+        "\n".join(ln for ln in requirements.read_text().splitlines() if "streamlit" not in ln) + "\n"
+    )
+    felt = _control_panel_offences(tree)
+    assert any("streamlit" in reason for reason in felt), felt

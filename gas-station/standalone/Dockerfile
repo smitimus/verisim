@@ -26,13 +26,24 @@
 # ── Stage 1: Python dependencies ─────────────────────────────────────────────
 FROM python:3.11-slim AS deps
 
+# Image size (t_1440eff1): `--no-compile` plus a prune of what pip leaves behind.
+# 194 MB of .pyc and 51 MB of dependency test suites were shipping in the published
+# image, neither of which any runtime path reads; Python recompiles lazily. pip
+# itself goes too — the venv is a runtime artifact, not an install target.
+# setuptools STAYS (lazy pkg_resources imports). Verified: the four runtime
+# programs boot healthy out of the pruned venv.
 WORKDIR /build
 COPY gas-station/standalone/requirements.txt .
 RUN python -m venv /app/venv \
  # upgrade setuptools too: the venv's ensurepip ships an old one whose vendored
  # jaraco.context 5.3.0 / wheel 0.45.1 carry fixable Trivy HIGHs (t_bdfbdb9e)
  && /app/venv/bin/pip install --no-cache-dir --upgrade pip setuptools \
- && /app/venv/bin/pip install --no-cache-dir -r requirements.txt
+ && /app/venv/bin/pip install --no-cache-dir --no-compile -r requirements.txt \
+ && find /app/venv -name '__pycache__' -type d -prune -exec rm -rf {} + \
+ && find /app/venv/lib/python3.11/site-packages -maxdepth 2 -type d \
+        \( -name tests -o -name test \) -prune -exec rm -rf {} + \
+ && rm -rf /app/venv/lib/python3.11/site-packages/pip \
+           /app/venv/bin/pip /app/venv/bin/pip3 /app/venv/bin/pip3.11
 
 
 # ── Final image ───────────────────────────────────────────────────────────────
@@ -42,7 +53,13 @@ LABEL org.opencontainers.image.title="Verisim Gas Station" \
       org.opencontainers.image.description="Gas station / convenience store mock data generator — PostgreSQL + API + UI + Generator" \
       org.opencontainers.image.source="https://github.com/smiti/verisim"
 
-# Install PostgreSQL 18 from the official PGDG apt repository + supervisor
+# Install PostgreSQL 18 from the official PGDG apt repository + supervisor.
+#
+# gnupg/curl are build tools for the key below, the /var/lib/postgresql/18
+# cluster apt creates is NOT the one that runs (entrypoint.sh initdb's into
+# /var/lib/postgresql/data), /usr/share/i18n is only needed until locale-gen
+# has run, and docs/man are dead weight in a server image — all removed in
+# the same layer that creates them (t_1440eff1).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
     gnupg curl ca-certificates lsb-release supervisor locales \
@@ -55,7 +72,10 @@ RUN apt-get update \
     > /etc/apt/sources.list.d/pgdg.list \
  && apt-get update \
  && apt-get install -y --no-install-recommends postgresql-18 \
- && rm -rf /var/lib/apt/lists/*
+ && apt-get purge -y gnupg gnupg-l10n curl \
+ && rm -rf /var/lib/apt/lists/* \
+           /var/lib/postgresql/18 \
+           /usr/share/i18n /usr/share/doc /usr/share/man /usr/share/info
 
 # Python venv from stage 1
 COPY --from=deps /app/venv /app/venv

@@ -1,14 +1,19 @@
 FROM python:3.11-slim
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    libpq-dev \
-    && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# No build toolchain in this image (t_1440eff1): it used to apt-install gcc +
+# libpq-dev and never remove them — 187 MB (measured: python:3.11-slim 130 MB
+# -> 317 MB with, 130 MB purged). Nothing compiles here: psycopg2-binary ships
+# its own libpq, so the headers and the compiler were never used.
+#
+# `--no-compile` + the prune drop the .pyc pip would otherwise write and each
+# dependency's test suite; Python recompiles lazily on first import.
+RUN pip install --no-cache-dir --no-compile -r requirements.txt \
+ && find /usr/local/lib/python3.11 -name '__pycache__' -type d -prune -exec rm -rf {} + \
+ && find /usr/local/lib/python3.11/site-packages -maxdepth 2 -type d \
+        \( -name tests -o -name test \) -prune -exec rm -rf {} +
 
 COPY . .
 
