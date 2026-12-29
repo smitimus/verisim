@@ -684,12 +684,19 @@ def vendor_supplier_inactive_on(entry: Optional[Dict], cfg: Config,
     return None if until is None else until + timedelta(days=1)
 
 
-def advance_vendor_lifecycle(conn, cfg: Config, sim_dt: datetime) -> Dict[str, int]:
+def advance_vendor_lifecycle(conn, cfg: Config, sim_dt: datetime,
+                             today: Optional[date] = None) -> Dict[str, int]:
     """
     Close the schedule, then the contract, for a vendor that is retiring.
 
     Runs once per simulated day in the vendor phase, BEFORE the day's drops, so
     a day on which the schedule closes already delivers against the closed one.
+
+    `sim_dt` is the simulated day being advanced. `today` anchors the
+    retirement calendar (the contract floor is `today -
+    generator.backfill_window_days`); it defaults to the wall-clock day, which
+    is what a realtime or backfill run uses. It exists so a test can pin the
+    reference day instead of depending on the date the suite happens to run.
 
     Idempotent: each step is a conditional UPDATE on `is_active`, so a
     replayed day updates nothing it already updated and a retired vendor is
@@ -713,8 +720,8 @@ def advance_vendor_lifecycle(conn, cfg: Config, sim_dt: datetime) -> Dict[str, i
 
     for supplier_id, supplier_code, supplier_name, is_active in rows:
         entry = vendor_config_entry(cfg, supplier_code, supplier_name)
-        closed_on = vendor_schedule_closed_on(entry, cfg)
-        until = vendor_wind_down_until(entry, cfg)
+        closed_on = vendor_schedule_closed_on(entry, cfg, today)
+        until = vendor_wind_down_until(entry, cfg, today)
         if closed_on is None or until is None:
             continue
         with conn.cursor() as cur:

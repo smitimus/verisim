@@ -41,7 +41,7 @@ from grocery.generator import main as gen_main
 from grocery.generator.config import Config
 from grocery.generator.models import suppliers
 
-TODAY = date(2026, 12, 14)
+TODAY = date(2026, 12, 14)   # reference day the fixtures pin; never the wall clock
 
 
 def _cfg(window=30):
@@ -214,7 +214,8 @@ def _db():
 def test_nothing_is_closed_before_the_retirement_day():
     db = _db()
     counts = suppliers.advance_vendor_lifecycle(
-        db, _cfg(), datetime(2026, 12, 3, 23, 30))     # day before closed (12-04)
+        db, _cfg(), datetime(2026, 12, 3, 23, 30),
+        today=TODAY)     # day before closed (12-04)
 
     assert counts == {'schedules_closed': 0, 'suppliers_retired': 0}
     assert db.schedules[SUPPLIER_ID] == 12
@@ -226,7 +227,7 @@ def test_the_schedule_closes_on_the_retirement_day_and_the_supplier_does_not():
     down, so `ordering` keeps treating its SKUs as DSD (one channel)."""
     db = _db()
     counts = suppliers.advance_vendor_lifecycle(
-        db, _cfg(), datetime(2026, 12, 4, 23, 30))
+        db, _cfg(), datetime(2026, 12, 4, 23, 30), today=TODAY)
 
     assert counts == {'schedules_closed': 12, 'suppliers_retired': 0}
     assert db.schedules[SUPPLIER_ID] == 0
@@ -241,20 +242,24 @@ def test_the_schedule_closes_on_the_retirement_day_and_the_supplier_does_not():
 def test_the_supplier_retires_the_day_after_the_wind_down_ends():
     """Wind-down runs through 2026-12-11; the supplier goes inactive 12-12."""
     db = _db()
-    suppliers.advance_vendor_lifecycle(db, _cfg(), datetime(2026, 12, 11, 23, 30))
+    suppliers.advance_vendor_lifecycle(
+        db, _cfg(), datetime(2026, 12, 11, 23, 30), today=TODAY)
     assert db.suppliers[0][3] is True, 'retired before its wind-down ended'
 
     counts = suppliers.advance_vendor_lifecycle(
-        db, _cfg(), datetime(2026, 12, 12, 23, 30))
+        db, _cfg(), datetime(2026, 12, 12, 23, 30), today=TODAY)
     assert counts == {'schedules_closed': 0, 'suppliers_retired': 1}
     assert db.suppliers[0][3] is False
 
 
 def test_the_lifecycle_is_idempotent_on_a_replayed_day():
     db = _db()
-    first = suppliers.advance_vendor_lifecycle(db, _cfg(), datetime(2026, 12, 12, 23, 30))
-    second = suppliers.advance_vendor_lifecycle(db, _cfg(), datetime(2026, 12, 12, 23, 30))
-    third = suppliers.advance_vendor_lifecycle(db, _cfg(), datetime(2026, 12, 13, 23, 30))
+    first = suppliers.advance_vendor_lifecycle(
+        db, _cfg(), datetime(2026, 12, 12, 23, 30), today=TODAY)
+    second = suppliers.advance_vendor_lifecycle(
+        db, _cfg(), datetime(2026, 12, 12, 23, 30), today=TODAY)
+    third = suppliers.advance_vendor_lifecycle(
+        db, _cfg(), datetime(2026, 12, 13, 23, 30), today=TODAY)
 
     assert first == {'schedules_closed': 12, 'suppliers_retired': 1}
     assert second == {'schedules_closed': 0, 'suppliers_retired': 0}
@@ -265,7 +270,8 @@ def test_the_lifecycle_is_idempotent_on_a_replayed_day():
 def test_a_vendor_already_inactive_is_never_revived():
     db = _LifecycleDB([[SUPPLIER_ID, 'FRFP', 'FreshFields Produce', False]],
                       schedules={SUPPLIER_ID: 0})
-    counts = suppliers.advance_vendor_lifecycle(db, _cfg(), datetime(2026, 12, 20, 23, 30))
+    counts = suppliers.advance_vendor_lifecycle(
+        db, _cfg(), datetime(2026, 12, 20, 23, 30), today=TODAY)
     assert counts == {'schedules_closed': 0, 'suppliers_retired': 0}
     assert db.suppliers[0][3] is False
     assert not any('SET is_active = TRUE' in sql.upper() for sql, _ in db.statements)
