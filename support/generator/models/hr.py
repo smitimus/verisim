@@ -18,6 +18,19 @@ fake = Faker('en_US')
 
 CENTER_STATES = ['TX', 'FL', 'GA', 'TN', 'OH', 'IN', 'IL', 'PA', 'NY', 'NC']
 
+# Departments that can be routed contacts. This is the same pair the source's
+# own agent-performance endpoint treats as an agent (base/api/main.py:
+# `WHERE e.status = 'active' AND e.department IN ('agent','team_lead')`) and
+# the pair data-lab's mart_support_agent_scorecard counts, so the generated
+# source and the API/mart agree on who takes contacts. team_lead employees are
+# seeded with every queue code in skill_groups (see _build_employee_record), so
+# the ordinary queue-skill routing in tickets/voice/chat applies unchanged;
+# qa, training and management are deliberately not in this tuple even though
+# some of them carry skills. Card t_4b597c40: the routing filters used to pin
+# department = 'agent', which left all 11 active team leads with zero
+# interactions on every channel and made the scorecard's department constant.
+CONTACT_DEPARTMENTS = ('agent', 'team_lead')
+
 DEPARTMENT_WEIGHTS = [
     'agent', 'agent', 'agent', 'agent', 'agent', 'agent',  # weighted majority
     'team_lead', 'qa', 'training', 'management',
