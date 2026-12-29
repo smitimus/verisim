@@ -105,8 +105,8 @@ Inside a container — or under a bare `docker run` without `-p 8010:8000` — i
 |--------|------|-------------|
 | GET | `/support/tickets` | Tickets, with **three** independent time windows. |
 | GET | `/support/tickets/{ticket_id}` | reads `support.tickets`, `support.queues`, `support.customers`, `support.ticket_comments`, `support.ticket_actions` |
-| GET | `/support/ticket-comments` | reads `support.ticket_comments` |
-| GET | `/support/ticket-actions` | reads `support.ticket_actions` |
+| GET | `/support/ticket-comments` | Ticket comments, newest first, paged by OFFSET or by the keyset cursor. |
+| GET | `/support/ticket-actions` | Ticket actions, newest first, paged by OFFSET or by the keyset cursor. |
 
 ## Support — Voice ACD
 

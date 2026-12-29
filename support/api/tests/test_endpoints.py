@@ -37,6 +37,7 @@ Runs against a live container. What is asserted, and why each one is here:
 """
 import time
 import uuid
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -714,3 +715,155 @@ def test_the_scorecard_states_its_own_denominator(client):
         expected = round(100.0 * card["responses"] / card["surveys_sent"], 1)
         assert card["response_rate_pct"] == pytest.approx(expected, abs=0.15)
 
+
+
+# ── t_194a7be7: keyset cursor paging on the two ticket-table routes ─────────
+#
+# /support/ticket-comments and /support/ticket-actions paged by OFFSET over
+# ~3M-row tables, so a deep page walked every skipped entry (950 ms in-DB at
+# offset 2.8M vs 3.4 ms at offset 0, t_cbf61112) and the nightly walk grew
+# quadratically. The cursor pair `created_before` + `created_before_id` runs the
+# literal two-column row comparison at OFFSET 0 against idx_tcom_created /
+# idx_tact_created. The offset path is unchanged. These are the live checks;
+# the SQL shape and the mid-walk-prepend semantics are pinned DB-free in
+# support/generator/tests/test_support_ticket_keyset_paging.py.
+
+TICKET_PAGE_ROUTES = (
+    ("/support/ticket-comments", "comment_id"),
+    ("/support/ticket-actions", "action_id"),
+)
+
+
+def _as_pair(row, id_key):
+    return (datetime.fromisoformat(row["created_dt"]), uuid.UUID(row[id_key]))
+
+
+def _cursor_walk(client, path, id_key, limit, **params):
+    """First page by OFFSET, then every page by the envelope's next cursor.
+
+    Returns (rows, first_page_total, cursor_pages_served).
+    """
+    first = _get(client, path, limit=limit, offset=0, **params)
+    rows = list(first["data"])
+    total = first["total"]
+    cursor_pages = 0
+    if not rows:
+        return rows, total, cursor_pages
+    cursor = (rows[-1]["created_dt"], rows[-1][id_key])
+    more = len(rows) == limit
+    while more:
+        body = _get(client, path, limit=limit, count="false",
+                    created_before=cursor[0], created_before_id=cursor[1], **params)
+        cursor_pages += 1
+        assert body["offset"] == 0, f"{path} cursor page echoed offset={body['offset']}"
+        assert "total" not in body, f"{path} count=false cursor page still carried total"
+        assert "next_created_before" in body and "next_created_before_id" in body, (
+            f"{path} cursor page is missing the next cursor: {sorted(body)}")
+        batch = body["data"]
+        if not batch:
+            break
+        rows.extend(batch)
+        assert body["next_created_before"] is not None
+        cursor = (body["next_created_before"], body["next_created_before_id"])
+        more = len(batch) == limit
+    return rows, total, cursor_pages
+
+
+@pytest.mark.parametrize("path,id_key", TICKET_PAGE_ROUTES)
+def test_ticket_offset_path_envelope_is_still_the_old_four_keys(client, path, id_key):
+    """No cursor: the byte-for-byte pre-t_194a7be7 envelope, key order included."""
+    body = _get(client, path, limit=5, offset=0)
+    assert list(body) == ["data", "total", "limit", "offset"], (
+        f"{path} offset envelope changed: {list(body)}")
+    assert body["limit"] == 5 and body["offset"] == 0
+    assert isinstance(body["total"], int)
+
+
+@pytest.mark.parametrize("path,id_key", TICKET_PAGE_ROUTES)
+def test_ticket_cursor_page_is_strictly_older_and_echoes_the_next_cursor(
+        quiesced, path, id_key):
+    first = _get(quiesced, path, limit=5)
+    assert len(first["data"]) == 5, f"{path} returned fewer than 5 rows to cut on"
+    last = first["data"][-1]
+    body = _get(quiesced, path, limit=5, count="false",
+                created_before=last["created_dt"], created_before_id=last[id_key])
+    assert list(body) == ["data", "limit", "offset",
+                          "next_created_before", "next_created_before_id"], (
+        f"{path} cursor envelope shape: {list(body)}")
+    assert body["offset"] == 0 and body["limit"] == 5
+    cut = _as_pair(last, id_key)
+    for row in body["data"]:
+        assert _as_pair(row, id_key) < cut, (
+            f"{path} cursor page returned a row at/after the cursor: "
+            f"{row['created_dt']} {row[id_key]} vs {last['created_dt']} {last[id_key]}")
+    if body["data"]:
+        tail = body["data"][-1]
+        assert body["next_created_before"] == tail["created_dt"]
+        assert body["next_created_before_id"] == tail[id_key]
+
+
+@pytest.mark.parametrize("path,id_key", TICKET_PAGE_ROUTES)
+def test_ticket_cursor_walk_lands_every_row_in_a_window_once(quiesced, path, id_key):
+    """A cursor walk over a 24-hour window reaches `total` distinct ids, once each.
+
+    A 24-hour window (not the whole table) keeps the live suite quick on a
+    2.5M-row backfill while still crossing several page boundaries; the page
+    size is derived from the window's total so the walk always has > 1 page,
+    and the cursor-page count is asserted so the test cannot pass vacuously
+    on an image that ignores the cursor params.
+    """
+    newest = _get(quiesced, path, limit=1)["data"]
+    assert newest, f"{path} holds no rows after the backfill"
+    end = datetime.fromisoformat(newest[0]["created_dt"])
+    start = (end - timedelta(hours=24)).isoformat()
+    params = {"start_dt": start, "end_dt": newest[0]["created_dt"]}
+
+    window_total = _get(quiesced, path, limit=1, **params)["total"]
+    assert window_total >= 10, (
+        f"{path}: the 24-hour window holds only {window_total} rows — nothing to page")
+    limit = max(1, min(2000, window_total // 4))
+
+    rows, total, cursor_pages = _cursor_walk(quiesced, path, id_key, limit, **params)
+    assert total == window_total
+    assert cursor_pages >= 1, (
+        f"{path}: the walk never requested a cursor page ({len(rows)} rows at "
+        f"limit={limit}) — the cursor path was not exercised")
+    ids = [r[id_key] for r in rows]
+    assert len(ids) == total, (
+        f"{path}: cursor walk landed {len(ids)} rows but the route reports "
+        f"total={total} for the window — a row is duplicated or lost across a "
+        "cursor page boundary")
+    assert len(set(ids)) == len(ids), f"{path}: duplicate {id_key} across pages"
+    pairs = [_as_pair(r, id_key) for r in rows]
+    assert pairs == sorted(pairs, reverse=True), (
+        f"{path}: cursor walk is not strictly descending on (created_dt, {id_key})")
+
+
+@pytest.mark.parametrize("path,id_key", TICKET_PAGE_ROUTES)
+def test_ticket_cursor_validation_refuses_mixed_and_half_cursors(client, path, id_key):
+    """Half a cursor or cursor+offset is a 422, never a silent preference."""
+    row = _get(client, path, limit=1)["data"][0]
+    good = {"created_before": row["created_dt"], "created_before_id": row[id_key]}
+    for label, params in (
+        ("created_before alone", {"created_before": row["created_dt"]}),
+        ("created_before_id alone", {"created_before_id": row[id_key]}),
+        ("cursor + non-zero offset", {**good, "offset": 100}),
+        ("cursor + a non-UUID id", {**good, "created_before_id": "not-a-uuid"}),
+    ):
+        resp = client.get(path, params=params)
+        assert resp.status_code == 422, (
+            f"{path}: {label} answered {resp.status_code}, expected 422: "
+            f"{resp.text[:200]}")
+
+    ok = client.get(path, params={**good, "offset": 0, "count": "false"})
+    assert ok.status_code == 200, ok.text
+
+
+@pytest.mark.parametrize("path,id_key", TICKET_PAGE_ROUTES)
+def test_ticket_count_false_omits_total_and_skips_the_count(client, path, id_key):
+    body = _get(client, path, limit=5, count="false")
+    assert list(body) == ["data", "limit", "offset"], (
+        f"{path} count=false envelope: {list(body)}")
+    assert body["limit"] == 5 and body["offset"] == 0
+    with_total = _get(client, path, limit=5)
+    assert isinstance(with_total["total"], int)

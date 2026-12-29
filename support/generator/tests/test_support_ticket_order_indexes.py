@@ -19,10 +19,13 @@ postgres and no fastapi):
    migration path, idempotently (`CREATE INDEX IF NOT EXISTS`) — `schema.sql`
    is applied on a first run only, so a fresh volume alone would leave every
    running slot full-scanning;
-3. both routes keep their limit/offset contract (option A): the ORDER BY is
-   unchanged, `limit`/`offset` are still the parameters, and no keyset
-   parameter (`created_before`) has been introduced here — that would be
-   option B and is the data-lab follow-up t_cbf61112's contract to name.
+3. both routes keep their ORDER BY and their limit/offset defaults (`limit`
+   is `Query(500, le=5000)`, `offset` is 0). The keyset cursor that was
+   option B here — `created_before` + `created_before_id`, plus `count` — now
+   sits beside them as its own optional branch (t_194a7be7); the OFFSET
+   branch and the `{data, total, limit, offset}` envelope are unchanged for
+   every existing consumer. The cursor contract itself is pinned in
+   `test_support_ticket_keyset_paging.py`.
 """
 import ast
 import os
@@ -134,7 +137,11 @@ def test_ticket_comments_route_order_and_contract_unchanged():
     params = _route_params('/support/ticket-comments')
     assert params['limit'].startswith('Query(500, le=5000)'), params['limit']
     assert params['offset'] == '0', params['offset']
-    assert 'created_before' not in params
+    # The keyset cursor is additive (t_194a7be7): the offset defaults above are
+    # still the no-cursor path, and the cursor pair is optional on its own.
+    assert params['created_before'] == 'None', params['created_before']
+    assert params['created_before_id'] == 'None', params['created_before_id']
+    assert params['count'] == 'True', params['count']
 
 
 def test_ticket_actions_route_order_and_contract_unchanged():
@@ -143,4 +150,6 @@ def test_ticket_actions_route_order_and_contract_unchanged():
     params = _route_params('/support/ticket-actions')
     assert params['limit'].startswith('Query(500, le=5000)'), params['limit']
     assert params['offset'] == '0', params['offset']
-    assert 'created_before' not in params
+    assert params['created_before'] == 'None', params['created_before']
+    assert params['created_before_id'] == 'None', params['created_before_id']
+    assert params['count'] == 'True', params['count']

@@ -13,6 +13,7 @@ Route pattern: /{industry}/...
 import json
 import logging
 import os
+import uuid
 import yaml
 from contextlib import asynccontextmanager
 from datetime import datetime, date, timedelta
@@ -4367,6 +4368,38 @@ def support_ticket_detail(ticket_id: str):
     return ticket
 
 
+def _ticket_keyset_cursor(created_before, created_before_id, offset):
+    """Validate the ticket routes' keyset cursor pair; True when one is in play.
+
+    Shared by `/support/ticket-comments` and `/support/ticket-actions`
+    (t_194a7be7). The two cursor halves are one pair: a half without its partner
+    is a 422, not a silently ignored filter. A cursor with a non-zero `offset`
+    is a 422 as well (the cursor query is OFFSET 0 — page by one scheme or the
+    other; `offset=0`, the default, is tolerated because it agrees with the
+    cursor). The id side is validated as a UUID here so a malformed cursor is a
+    422 rather than a Postgres 22P02 surfacing as a 500.
+    """
+    if (created_before is None) != (created_before_id is None):
+        raise HTTPException(
+            422,
+            "created_before and created_before_id are one keyset cursor: supply "
+            "both (rows strictly older than that (created_dt, id) pair) or neither",
+        )
+    if created_before is None:
+        return False
+    if offset:
+        raise HTTPException(
+            422,
+            "created_before cursor paging cannot be combined with a non-zero "
+            "offset: the cursor query runs at OFFSET 0, so page with one or the other",
+        )
+    try:
+        uuid.UUID(str(created_before_id))
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(422, "created_before_id must be a UUID")
+    return True
+
+
 @app.get("/support/ticket-comments", tags=["Support — Tickets"])
 def support_ticket_comments(
     ticket_id: Optional[str] = None,
@@ -4374,7 +4407,28 @@ def support_ticket_comments(
     end_dt: Optional[datetime] = None,
     limit: int = Query(500, le=5000),
     offset: int = 0,
+    created_before: Optional[datetime] = None,
+    created_before_id: Optional[str] = None,
+    count: bool = True,
 ):
+    """Ticket comments, newest first, paged by OFFSET or by the keyset cursor.
+
+    Without the cursor pair this route is byte-for-byte the contract before
+    t_194a7be7: the envelope is ``{data, total, limit, offset}`` over
+    ``ORDER BY created_dt DESC, comment_id DESC LIMIT %s OFFSET %s``. With
+    ``created_before`` (exclusive ``created_dt``) + ``created_before_id`` (the
+    ``comment_id`` at that instant) the query is the literal two-column row
+    comparison ``(created_dt, comment_id) < (%s::timestamptz, %s::uuid)`` at
+    OFFSET 0 — one Index Scan on ``idx_tcom_created``, flat 2-3 ms at any table
+    depth instead of a walk that grows with the offset — and the envelope adds
+    ``next_created_before`` + ``next_created_before_id`` (the last row's cursor,
+    null on an empty page) for the following page. ``total`` still counts the
+    rows matching the filters (the cursor does not narrow it); ``count=false``
+    skips the per-page ``COUNT(*)`` and omits ``total`` from the envelope. A
+    cursor half without its partner, or a cursor with a non-zero ``offset``, is
+    a 422.
+    """
+    cursor = _ticket_keyset_cursor(created_before, created_before_id, offset)
     filters, params = ["TRUE"], []
     if ticket_id:
         filters.append("ticket_id = %s::uuid"); params.append(ticket_id)
@@ -4383,14 +4437,32 @@ def support_ticket_comments(
     if end_dt:
         filters.append("created_dt <= %s"); params.append(end_dt)
     where = " AND ".join(filters)
-    total = query(f"SELECT COUNT(*) AS n FROM support.ticket_comments WHERE {where}",
-                  params, "support")[0]["n"]
-    rows = query(f"""
-        SELECT comment_id, ticket_id, author_type, author_id, body, is_internal, created_dt
-        FROM support.ticket_comments WHERE {where}
-        ORDER BY created_dt DESC, comment_id DESC LIMIT %s OFFSET %s
-    """, params + [limit, offset], "support")
-    return {"data": rows, "total": total, "limit": limit, "offset": offset}
+    total = None
+    if count:
+        total = query(f"SELECT COUNT(*) AS n FROM support.ticket_comments WHERE {where}",
+                      params, "support")[0]["n"]
+    if cursor:
+        rows = query(f"""
+            SELECT comment_id, ticket_id, author_type, author_id, body, is_internal, created_dt
+            FROM support.ticket_comments
+            WHERE {where} AND (created_dt, comment_id) < (%s::timestamptz, %s::uuid)
+            ORDER BY created_dt DESC, comment_id DESC LIMIT %s
+        """, params + [created_before, created_before_id, limit], "support")
+    else:
+        rows = query(f"""
+            SELECT comment_id, ticket_id, author_type, author_id, body, is_internal, created_dt
+            FROM support.ticket_comments WHERE {where}
+            ORDER BY created_dt DESC, comment_id DESC LIMIT %s OFFSET %s
+        """, params + [limit, offset], "support")
+    body = {"data": rows}
+    if count:
+        body["total"] = total
+    body["limit"] = limit
+    body["offset"] = offset
+    if cursor:
+        body["next_created_before"] = rows[-1]["created_dt"].isoformat() if rows else None
+        body["next_created_before_id"] = str(rows[-1]["comment_id"]) if rows else None
+    return body
 
 
 @app.get("/support/ticket-actions", tags=["Support — Tickets"])
@@ -4401,7 +4473,22 @@ def support_ticket_actions(
     end_dt: Optional[datetime] = None,
     limit: int = Query(500, le=5000),
     offset: int = 0,
+    created_before: Optional[datetime] = None,
+    created_before_id: Optional[str] = None,
+    count: bool = True,
 ):
+    """Ticket actions, newest first, paged by OFFSET or by the keyset cursor.
+
+    Same contract as ``/support/ticket-comments`` (t_194a7be7), over
+    ``support.ticket_actions`` with ``action_id`` as the tiebreaker and
+    ``idx_tact_created`` as the index: cursor pages use the literal
+    ``(created_dt, action_id) < (%s::timestamptz, %s::uuid)`` row comparison at
+    OFFSET 0 and carry ``next_created_before`` + ``next_created_before_id``;
+    the offset envelope and its rows are unchanged; ``count=false`` omits
+    ``total``; a cursor half alone or a cursor with a non-zero ``offset`` is a
+    422.
+    """
+    cursor = _ticket_keyset_cursor(created_before, created_before_id, offset)
     filters, params = ["TRUE"], []
     if ticket_id:
         filters.append("ticket_id = %s::uuid"); params.append(ticket_id)
@@ -4412,15 +4499,34 @@ def support_ticket_actions(
     if end_dt:
         filters.append("created_dt <= %s"); params.append(end_dt)
     where = " AND ".join(filters)
-    total = query(f"SELECT COUNT(*) AS n FROM support.ticket_actions WHERE {where}",
-                  params, "support")[0]["n"]
-    rows = query(f"""
-        SELECT action_id, ticket_id, action_type, from_value, to_value,
-               performed_by, created_dt
-        FROM support.ticket_actions WHERE {where}
-        ORDER BY created_dt DESC, action_id DESC LIMIT %s OFFSET %s
-    """, params + [limit, offset], "support")
-    return {"data": rows, "total": total, "limit": limit, "offset": offset}
+    total = None
+    if count:
+        total = query(f"SELECT COUNT(*) AS n FROM support.ticket_actions WHERE {where}",
+                      params, "support")[0]["n"]
+    if cursor:
+        rows = query(f"""
+            SELECT action_id, ticket_id, action_type, from_value, to_value,
+                   performed_by, created_dt
+            FROM support.ticket_actions
+            WHERE {where} AND (created_dt, action_id) < (%s::timestamptz, %s::uuid)
+            ORDER BY created_dt DESC, action_id DESC LIMIT %s
+        """, params + [created_before, created_before_id, limit], "support")
+    else:
+        rows = query(f"""
+            SELECT action_id, ticket_id, action_type, from_value, to_value,
+                   performed_by, created_dt
+            FROM support.ticket_actions WHERE {where}
+            ORDER BY created_dt DESC, action_id DESC LIMIT %s OFFSET %s
+        """, params + [limit, offset], "support")
+    body = {"data": rows}
+    if count:
+        body["total"] = total
+    body["limit"] = limit
+    body["offset"] = offset
+    if cursor:
+        body["next_created_before"] = rows[-1]["created_dt"].isoformat() if rows else None
+        body["next_created_before_id"] = str(rows[-1]["action_id"]) if rows else None
+    return body
 
 
 # ---------------------------------------------------------------------------
