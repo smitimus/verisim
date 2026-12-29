@@ -108,8 +108,12 @@ surveys:
   response_rate_ticket: 0.22
 
 training:
-  qa_assignment_rate: 0.05
-  onboarding_within_days: 7
+  qa_assignment_rate: 0.05     # per tick chance a detractor agent gets remedial training
+  onboarding_within_days: 7    # mandatory onboarding courses are due this fast
+  mandatory_history_days: 30   # window the seeded mandatory assignments are dated across
+  study_start_rate_per_day: 0.35  # per simulated day: assigned -> in_progress
+  attempt_rate_per_day: 0.40      # per simulated day: an open assignment is scored
+  max_attempts: 3                 # failed attempts before a completion is recorded as failed
 
 scenarios:
   service_outage:
