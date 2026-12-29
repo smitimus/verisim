@@ -89,6 +89,15 @@ queues:
   transfer_rate: 0.14
   first_contact_resolution_rate: 0.62
   reopen_rate: 0.08
+  # Outbound callbacks. An inbound contact that ended abandoned, in a
+  # follow_up_ticket or as a voicemail, and that has a customer on it, is dialled
+  # back outbound with this probability; callback_connect_rate is the share of
+  # those attempts the customer answers (otherwise the call rings out to
+  # voicemail: disposition='voicemail', connect_dt NULL, abandoned=false — an
+  # outbound call is never a queue abandonment). outbound rows carry
+  # direction='outbound' in voice.calls; calls_per_day budgets inbound only.
+  callback_rate: 0.35
+  callback_connect_rate: 0.55
 
 customers:
   initial_customer_count: 2500

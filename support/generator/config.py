@@ -67,6 +67,11 @@ class QueueConfig:
     transfer_rate: float = 0.14
     first_contact_resolution_rate: float = 0.62
     reopen_rate: float = 0.08
+    # Outbound callbacks: share of abandoned / follow-up-ticket / voicemail
+    # inbound contacts (that carry a customer) dialled back outbound, and how
+    # often that callback is answered. See docs/voice_model.md.
+    callback_rate: float = 0.35
+    callback_connect_rate: float = 0.55
 
 
 @dataclass
@@ -166,6 +171,8 @@ SCHEMA = (
     (('queues', 'transfer_rate'), ('queues', 'transfer_rate')),
     (('queues', 'first_contact_resolution_rate'), ('queues', 'first_contact_resolution_rate')),
     (('queues', 'reopen_rate'), ('queues', 'reopen_rate')),
+    (('queues', 'callback_rate'), ('queues', 'callback_rate')),
+    (('queues', 'callback_connect_rate'), ('queues', 'callback_connect_rate')),
     # customers
     (('customers', 'initial_customer_count'), ('customers', 'initial_customer_count')),
     (('customers', 'new_customer_daily'), ('customers',),
