@@ -765,6 +765,99 @@ def _stable_rng(*parts) -> random.Random:
         int(hashlib.sha256(key.encode('utf-8')).hexdigest()[:16], 16))
 
 
+def _pool_key(pool: List[Dict]) -> str:
+    """The stable identity of a vendor pool for the assignment RNG.
+
+    Sorted by code (name when a row carries no code) so the order the catalogue
+    rows arrived in is not part of the decision.
+    """
+    return '|'.join(sorted(str(v.get('supplier_code') or v.get('supplier_name'))
+                           for v in pool))
+
+
+def _seat_departments(pool: List[Dict], departments: List[str],
+                      incumbent_by_department: Dict[str, str],
+                      by_id: Dict[str, Dict]) -> Dict[str, Dict]:
+    """
+    Map every department in `departments` to one vendor in `pool` (t_b5339905).
+
+    Two passes:
+
+    1. **The preference.** The incumbent wins when it is legal for the pool
+       (what `inv.products` already carries — a restart must read the stored
+       decision, not re-draw it; a re-draw orphans the short-ship history
+       SEMA-14 measures). Otherwise the department's draw is keyed by the
+       department and the pool, so a fresh catalogue is reproducible.
+
+    2. **Every vendor gets a department (t_b5339905).** The per-department
+       draw is INDEPENDENT per department, so on the default catalogue both DSD
+       departments drew FreshFields Produce and KeHE Distributors — two DSD
+       vendors configured, 21 active `inv.supplier_delivery_schedules` rows on
+       test/107, zero SKUs and zero `inv.dsd_delivery_items`, so the supplier
+       columns downstream of that drop were single-valued by construction. The
+       same draw gave McLane Company none of the nine warehouse departments.
+       Whenever the catalogue holds at least as many departments as vendors in
+       this pool, an empty vendor therefore takes ONE department from the
+       vendor holding the most (ties: earliest vendor code; the department
+       moved is the first by name, both deterministic). Every vendor that the
+       preferences already covered is untouched — on an existing data dir only
+       the surplus moves, and re-planning a covered map moves nothing.
+
+    With fewer departments than vendors, coverage is impossible: the
+    preferences stand as they always did (a single DSD department is not
+    forced off its incumbent because a second DSD vendor exists).
+    """
+    pool_key = _pool_key(pool)
+    preferred: Dict[str, Dict] = {}
+    for department in departments:
+        incumbent = by_id.get(incumbent_by_department.get(department))
+        if incumbent is not None and any(vendor is incumbent for vendor in pool):
+            preferred[department] = incumbent
+        else:
+            preferred[department] = _stable_rng(
+                'verisim-vendor-assignment',
+                department.strip().lower(),
+                pool_key,
+            ).choice(pool)
+
+    chosen: Dict[str, Dict] = dict(preferred)
+    if len(departments) < len(pool):
+        return chosen
+
+    counts = {v['supplier_id']: 0 for v in pool}
+    for vendor in chosen.values():
+        counts[vendor['supplier_id']] += 1
+
+    # Code order is the tie-break: it is part of the catalogue, not of the
+    # process (the pool is already sorted by it, but sorting here keeps the
+    # helper safe for a caller that hands over an unsorted list).
+    pool_by_code = sorted(pool, key=lambda v: (str(v.get('supplier_code') or ''),
+                                               str(v.get('supplier_name') or '')))
+    while True:
+        empty = [v for v in pool_by_code if counts[v['supplier_id']] == 0]
+        if not empty:
+            break
+        donors = [v for v in pool_by_code if counts[v['supplier_id']] > 1]
+        if not donors:
+            # Unreachable while sum(counts) == len(departments) >= len(pool):
+            # an empty vendor with no multi-department vendor would need more
+            # vendors than departments. Bail out instead of looping forever so
+            # a malformed caller gets a partial map, not a hung generator.
+            log.warning(
+                'Cannot give every vendor a department: %d department(s) over '
+                '%d vendor(s) left %d vendor(s) empty',
+                len(departments), len(pool), len(empty))
+            break
+        donor = max(donors, key=lambda v: counts[v['supplier_id']])
+        moved = sorted(dept for dept, vendor in chosen.items()
+                       if vendor['supplier_id'] == donor['supplier_id'])[0]
+        target = empty[0]
+        chosen[moved] = target
+        counts[donor['supplier_id']] -= 1
+        counts[target['supplier_id']] += 1
+    return chosen
+
+
 def plan_supplier_assignments(vendors: List[Dict], products: List[Dict],
                               incumbent_by_department: Optional[Dict[str, str]] = None,
                               dsd_departments: Optional[List[str]] = None
@@ -772,7 +865,7 @@ def plan_supplier_assignments(vendors: List[Dict], products: List[Dict],
     """
     The pure decision behind `seed_supplier_assignments` — no database.
 
-    Returns `{product_id: vendor}`. Two rules, in this order:
+    Returns `{product_id: vendor}`. The rules, in this order:
 
     1. **The incumbent wins.** If the department's products already point at a
        vendor that is still in the catalogue and still legal for that
@@ -784,6 +877,12 @@ def plan_supplier_assignments(vendors: List[Dict], products: List[Dict],
        and the vendor pool (sorted by code), so a fresh catalogue gets the same
        map on every install and on every boot, and a changed catalogue is the
        only thing that moves it.
+    3. **No vendor is left dead (t_b5339905).** Every configured vendor in a
+       pool is given at least one department whenever the catalogue holds at
+       least as many departments as that pool has vendors — a vendor with a
+       delivery schedule and no SKUs never delivers. See `_seat_departments`
+       for the repair rule (one department moves from the most-loaded vendor
+       to each empty one; a map that already covers every vendor is untouched).
 
     `incumbent_by_department` maps a department NAME to the `supplier_id` its
     products currently carry (`_fetch_incumbent_vendors` builds it).
@@ -801,30 +900,29 @@ def plan_supplier_assignments(vendors: List[Dict], products: List[Dict],
     incumbent_by_department = incumbent_by_department or {}
     by_id = {vendor['supplier_id']: vendor for vendor in vendors}
 
-    dept_vendor: Dict[str, Dict] = {}
+    # Resolve every department to the pool that serves it first: coverage has
+    # to be decided over the whole pool, or a DSD department falling back to
+    # the warehouse pool would be balanced separately from the warehouse
+    # departments sharing that same pool.
+    depts_by_model: Dict[str, List[str]] = {}
     for department in sorted({str(p.get('department') or '') for p in products}):
         if not department:
             continue
         wants_dsd = department.strip().lower() in dsd_names
-        pool = by_model.get('dsd' if wants_dsd else 'warehouse') or []
-        if not pool:
+        model = 'dsd' if wants_dsd else 'warehouse'
+        if not by_model.get(model):
             # No DSD vendor configured for a perishable department: fall back to
             # the warehouse pool rather than leaving those SKUs vendorless.
-            pool = by_model.get('warehouse') or []
-        if not pool:
+            model = 'warehouse'
+        if not by_model.get(model):
             continue
+        depts_by_model.setdefault(model, []).append(department)
 
-        incumbent = by_id.get(incumbent_by_department.get(department))
-        if incumbent is not None and any(vendor is incumbent for vendor in pool):
-            dept_vendor[department] = incumbent
-            continue
-
-        dept_vendor[department] = _stable_rng(
-            'verisim-vendor-assignment',
-            department.strip().lower(),
-            '|'.join(sorted(str(v.get('supplier_code') or v.get('supplier_name'))
-                            for v in pool)),
-        ).choice(pool)
+    dept_vendor: Dict[str, Dict] = {}
+    for model in sorted(depts_by_model):
+        dept_vendor.update(_seat_departments(
+            by_model[model], sorted(depts_by_model[model]),
+            incumbent_by_department, by_id))
 
     planned: Dict[str, Dict] = {}
     for product in products:
@@ -910,6 +1008,16 @@ def seed_supplier_assignments(conn, cfg: Config, vendors: List[Dict],
 
     A DSD vendor serves a perishable department (Produce, Deli by default); a
     warehouse vendor serves the rest.
+
+    EVERY CONFIGURED VENDOR CARRIES A DEPARTMENT (t_b5339905). The per-
+    department draw is independent per department, so two DSD departments could
+    both draw the same vendor and leave the other DSD vendor with 21 active
+    delivery schedules and zero SKUs — no `inv.dsd_deliveries`, no
+    `inv.dsd_delivery_items`, and the supplier columns downstream single-valued
+    by construction. `plan_supplier_assignments` now gives every vendor in a
+    pool at least one department whenever the catalogue has as many departments
+    as that pool has vendors; on an existing data dir only the surplus above a
+    covered map moves.
 
     IDEMPOTENT ACROSS A BOOT (t_e57e4397). The decision is read back from
     `inv.products` and only the rows whose vendor/lead time actually differ are
