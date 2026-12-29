@@ -42,6 +42,8 @@ volumes:
 queues:
   phone_share: 0.60
   abandonment_rate: 0.10
+  first_response_rate: 0.75
+  unanswered_resolve_rate: 0.50
 customers:
   initial_customer_count: 500
 surveys:
@@ -88,6 +90,8 @@ class TestSupportConfig(unittest.TestCase):
         self.assertEqual(cfg.volumes.chats_per_day_min, 50)
         self.assertAlmostEqual(cfg.queues.phone_share, 0.60)
         self.assertAlmostEqual(cfg.queues.abandonment_rate, 0.10)
+        self.assertAlmostEqual(cfg.queues.first_response_rate, 0.75)
+        self.assertAlmostEqual(cfg.queues.unanswered_resolve_rate, 0.50)
         self.assertEqual(cfg.customers.initial_customer_count, 500)
         self.assertAlmostEqual(cfg.surveys.response_rate_chat, 0.55)
         self.assertAlmostEqual(cfg.training.qa_assignment_rate, 0.08)

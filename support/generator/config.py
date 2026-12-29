@@ -67,6 +67,16 @@ class QueueConfig:
     transfer_rate: float = 0.14
     first_contact_resolution_rate: float = 0.62
     reopen_rate: float = 0.08
+    # Ticket first-response facts (t_529c17bb). A ticket is only "answered"
+    # when an agent actually replied: the share of new agent-assigned tickets
+    # whose agent replies in the creation touch is `first_response_rate`; the
+    # rest start with no first_response_dt and are answered by a later
+    # lifecycle reply (pending / resolved with an agent comment) or resolved
+    # without one at `unanswered_resolve_rate` (self-served / duplicate /
+    # silent close). Both used to be hardcoded (0.9, and no silent path at
+    # all), with the lifecycle UPDATE backfilling every touched ticket.
+    first_response_rate: float = 0.9
+    unanswered_resolve_rate: float = 0.35
 
 
 @dataclass
@@ -166,6 +176,8 @@ SCHEMA = (
     (('queues', 'transfer_rate'), ('queues', 'transfer_rate')),
     (('queues', 'first_contact_resolution_rate'), ('queues', 'first_contact_resolution_rate')),
     (('queues', 'reopen_rate'), ('queues', 'reopen_rate')),
+    (('queues', 'first_response_rate'), ('queues', 'first_response_rate')),
+    (('queues', 'unanswered_resolve_rate'), ('queues', 'unanswered_resolve_rate')),
     # customers
     (('customers', 'initial_customer_count'), ('customers', 'initial_customer_count')),
     (('customers', 'new_customer_daily'), ('customers',),
