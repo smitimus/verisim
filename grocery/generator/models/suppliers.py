@@ -799,9 +799,9 @@ def _seat_departments(pool: List[Dict], departments: List[str],
        Whenever the catalogue holds at least as many departments as vendors in
        this pool, an empty vendor therefore takes ONE department from the
        vendor holding the most (ties: earliest vendor code; the department
-       moved is the first by name, both deterministic). Every vendor that the
-       preferences already covered is untouched — on an existing data dir only
-       the surplus moves, and re-planning a covered map moves nothing.
+       moved is the first by name, both deterministic). No vendor the
+       preferences already covered is emptied — only a donor's surplus moves,
+       and re-planning a covered map moves nothing.
 
     With fewer departments than vendors, coverage is impossible: the
     preferences stand as they always did (a single DSD department is not
