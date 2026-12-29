@@ -32,7 +32,7 @@
 # usage:
 #   verify-release-published.sh <hub-ref> [<label>]
 #
-#   hub-ref    e.g. smiti/verisim-grocery:416ea83c67757676fee328eb0f74b35660bbd6a2
+#   hub-ref    e.g. smiti/verisim-grocery:1.3.8
 #   label      the commit being published; defaults to $GITHUB_SHA
 #
 # exit 0  Docker Hub serves a non-empty index digest for the ref

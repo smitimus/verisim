@@ -37,7 +37,6 @@ VERSION_RE = re.compile(r"^\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$")
 SEMVER_IN_TAGLIST_RE = re.compile(
     r"^[a-z0-9.-]+(?:/[a-z0-9._-]+)*:\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$"
 )
-SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 def read_version(root: pathlib.Path = CHECKOUT) -> str:
@@ -195,15 +194,17 @@ def main(root: pathlib.Path | None = None) -> int:
                   f"{fields.get('release')}, expected {expect_release}")
             rc = 1
 
-        # Every tag that is not `latest` and not the commit sha must be a
-        # version. This is the card's complaint, turned into an assertion.
+        # Every tag that is not `latest` must be a version. A bare 40-character
+        # commit SHA is NOT tolerated — decision B (t_1841cfbb) dropped the
+        # commit tag; the commit is carried by the OCI revision label and the
+        # SLSA provenance attestation.
         for tag in tags:
-            if tag == "latest" or SHA_RE.match(tag):
+            if tag == "latest":
                 continue
             if SEMVER_IN_TAGLIST_RE.match(f"img:{tag}") or tag == f"v{version}":
                 continue
-            print(f"compute-push-tags.sh {ref}: FAIL — '{tag}' is neither a "
-                  f"version nor the commit sha: an unreadable registry tag")
+            print(f"compute-push-tags.sh {ref}: FAIL — '{tag}' is not a "
+                  f"version: an unreadable registry tag")
             rc = 1
 
         if version and version not in tags:

@@ -422,7 +422,7 @@ jobs:
       # silently dropped the other. Now one script owns every tag name, and the
       # workflow has no tag computation of its own left to conflict with.
       #
-      # The output is `tags`, `version`, `release`, `version_ref` and `hub_ref`.
+      # The output is `tags`, `version`, `release` and `version_ref`.
       # Nothing here depends on a repository variable any more: the estate
       # registry's refs used to be appended by the script when REGISTRY_IMAGE was
       # set, and that whole branch is gone (t_563c72f1).
@@ -462,6 +462,9 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
           cache-from: type=gha
 
       # Assert the ARTIFACT, not the run status. A green job that pushed nothing is
@@ -475,7 +478,7 @@ jobs:
         if: github.event_name != 'pull_request' && steps.gate.outputs.publish == 'true'
         run: |
           bash .github/scripts/verify-release-published.sh \
-            "${{ steps.meta.outputs.hub_ref }}" \
+            "${{ steps.meta.outputs.version_ref }}" \
             "${GITHUB_SHA}"
 
       - name: Publishing held — not a release

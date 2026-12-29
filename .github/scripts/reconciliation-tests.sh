@@ -15,7 +15,7 @@
 # So this checks the SHAPE of the shipped workflow and scripts:
 #
 #   1. tags come from the one shared script, and nothing computes them inline;
-#   2. a main push emits exactly latest + version + sha, all on the Hub image,
+#   2. a main push emits exactly latest + version, all on the Hub image,
 #      and a v* tag push adds exactly its git tag name;
 #   3. no shipped file mentions the second registry's variables or a second
 #      registry login — with a mutation case proving that check has teeth;
@@ -146,7 +146,7 @@ else
   bad "a main push emits a tracked version" "no version= field; main is back to SHA-only tags"
 fi
 
-for want in "${HUB_IMAGE}:latest" "${HUB_IMAGE}:${SHA}" \
+for want in "${HUB_IMAGE}:latest" \
             "${HUB_IMAGE}:$(field "${MAIN_OUT}" version)"; do
   if has_tag "${MAIN_TAGS}" "${want}"; then
     ok "a main push includes ${want#${HUB_IMAGE}:}"
@@ -155,13 +155,13 @@ for want in "${HUB_IMAGE}:latest" "${HUB_IMAGE}:${SHA}" \
   fi
 done
 
-# Exactly three refs on a main push: latest + sha + version. A fourth would be a
-# vestige of the second registry's tag vocabulary (the UTC dev- tag lives there).
+# Exactly two refs on a main push: latest + version (t_1841cfbb — the
+# 40-character commit tag is gone; the OCI revision label carries the commit).
 main_count="$(printf '%s' "${MAIN_TAGS}" | awk -F, '{print NF}')"
-if [ "${main_count}" -eq 3 ]; then
-  ok "a main push pushes exactly 3 tags (latest + version + sha)"
+if [ "${main_count}" -eq 2 ]; then
+  ok "a main push pushes exactly 2 tags (latest + version)"
 else
-  bad "a main push pushes exactly 3 tags" "got ${main_count}: ${MAIN_TAGS}"
+  bad "a main push pushes exactly 2 tags" "got ${main_count}: ${MAIN_TAGS}"
 fi
 
 # EVERY ref must name the Hub image. Anything else is a second registry, which
@@ -189,10 +189,10 @@ else
   bad "a v* tag push adds the git tag name" "tags=${TAG_TAGS}"
 fi
 tag_count="$(printf '%s' "${TAG_TAGS}" | awk -F, '{print NF}')"
-if [ "${tag_count}" -eq 4 ]; then
-  ok "a v* tag push pushes exactly 4 tags"
+if [ "${tag_count}" -eq 3 ]; then
+  ok "a v* tag push pushes exactly 3 tags"
 else
-  bad "a v* tag push pushes exactly 4 tags" "got ${tag_count}: ${TAG_TAGS}"
+  bad "a v* tag push pushes exactly 3 tags" "got ${tag_count}: ${TAG_TAGS}"
 fi
 
 # ── Claim 3: the second registry is gone from the shipped text ──────────────
@@ -298,17 +298,17 @@ else
 fi
 
 verify_step="$(step_block "Verify the release is on Docker Hub")"
-if printf '%s' "${verify_step}" | grep -q "steps.meta.outputs.hub_ref"; then
+if printf '%s' "${verify_step}" | grep -q "steps.meta.outputs.version_ref"; then
   ok "the verifier reads back the ref the tag step emits"
 else
   bad "the verifier reads back the ref the tag step emits" \
-      "no steps.meta.outputs.hub_ref consumer — the step would run with an empty ref and pass vacuously"
+      "no steps.meta.outputs.version_ref consumer — the step would run with an empty ref and pass vacuously"
 fi
 
-if printf '%s\n' "${MAIN_OUT}" | grep -q "^hub_ref="; then
-  ok "the script emits hub_ref"
+if printf '%s\n' "${MAIN_OUT}" | grep -q "^version_ref="; then
+  ok "the script emits version_ref"
 else
-  bad "the script emits hub_ref" "the verification step would pass an empty ref"
+  bad "the script emits version_ref" "the verification step would pass an empty ref"
 fi
 
 # A second argument would silently re-enable the dual comparison.

@@ -33,8 +33,7 @@
 #   tags=<comma-separated refs for docker/build-push-action>
 #   version=<the tracked version, e.g. 1.3.4>
 #   release=true|false  (true when the push was a v* tag push)
-#   version_ref=<image>:<version>
-#   hub_ref=<image>:<sha>                  what the in-CI verifier re-reads
+#   version_ref=<image>:<version>   what the in-CI verifier re-reads
 # =============================================================================
 set -euo pipefail
 
@@ -100,21 +99,22 @@ fi
 # ── 3. The tags ─────────────────────────────────────────────────────────────
 # One registry, one push.
 #
-# Docker Hub always gets three refs:
+# Docker Hub always gets two refs:
 #   latest                 moving pointer (what `switch.sh release` pulls)
-#   <sha>                  full traceability back to the commit, and the ref
-#                          the in-CI verifier re-reads
 #   <version>              THE tracked version — the human-readable tag this
-#                          convention exists for
+#                          convention exists for, and the ref the in-CI verifier
+#                          re-reads
+# The commit is traceable from the image itself — the OCI
+# `org.opencontainers.image.revision` label and the SLSA provenance attestation
+# carry it — so no 40-character commit tag is published (t_1841cfbb).
 # A release tag push adds its own git tag name as well, so the historic
 # `v1.3.3` shape keeps working alongside the bare `1.3.3`.
 #
 # The UTC `dev-<date>` tag that used to ride along was for the estate registry's
 # pin bump — the Hub never carried it, and with that registry out of the publish
 # path (t_563c72f1) there is no consumer left, so it is not computed.
-hub_ref="${IMAGE_NAME}:${GITHUB_SHA}"
 version_ref="${IMAGE_NAME}:${VERSION}"
-tags="${IMAGE_NAME}:latest,${hub_ref},${version_ref}"
+tags="${IMAGE_NAME}:latest,${version_ref}"
 if [ "${RELEASE}" = true ]; then
   tags="${tags},${IMAGE_NAME}:${GITHUB_REF_NAME}"
 fi
@@ -123,4 +123,3 @@ echo "tags=${tags}"
 echo "version=${VERSION}"
 echo "release=${RELEASE}"
 echo "version_ref=${version_ref}"
-echo "hub_ref=${hub_ref}"
