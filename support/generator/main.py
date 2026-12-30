@@ -304,9 +304,13 @@ def seed_all(conn, cfg):
     employees = hr.seed_employees(conn, cfg, locations, queues)
     cust_model.seed_customers(conn, cfg)
     courses = training.seed_courses(conn, cfg)
-    # Every agent gets mandatory onboarding (idempotent; also covers later hires)
+    # Every active employee gets the mandatory courses targeting their department
+    # (idempotent; the seeded roster's assignments are spread across the backfill
+    # window so the training lifecycle has a realistic past)
     from datetime import datetime as _dt
-    training.assign_missing_onboarding(conn, cfg, _dt.now())
+    training.assign_missing_mandatory(
+        conn, cfg, _dt.now(),
+        backdate_days=cfg.training.mandatory_history_days)
     log.info("Seed complete: %d queues, %d locations, %d employees, %d courses",
              len(queues), len(locations['all']), len(employees), len(courses))
     return queues, locations, employees, courses
@@ -398,7 +402,8 @@ def generate_for_dt(conn, cfg, sim_dt, ctx, simulated_seconds, caches, seed_foll
     detractors = survey.detractor_agents_recent(conn, cfg, sim_dt) \
         if sim_dt.hour in (9, 15) else []
     training.generate_training(conn, cfg, sim_dt, ctx,
-                               caches['courses'], agents, detractors)
+                               caches['courses'], agents, detractors,
+                               simulated_seconds)
 
     return created, calls_n, chats_n, surveys_resp
 
@@ -422,8 +427,8 @@ def run_tick(conn, cfg, state, sim_dt, caches):
     # Probabilistic HR churn + new customers each simulated day
     if sim_dt.hour == 0:
         cust_model.new_customers_today(conn, cfg, sim_dt)
-        # Give any agents hired since the last sweep their onboarding due date
-        training.assign_missing_onboarding(conn, cfg, sim_dt)
+        # Give any employee hired since the last sweep their mandatory assignments
+        training.assign_missing_mandatory(conn, cfg, sim_dt)
     hr.maybe_hire_employee(conn, cfg, caches['locations'],
                            [q['code'] for q in caches['queues']])
     hr.maybe_terminate_employee(conn)

@@ -93,7 +93,11 @@ class SurveyConfig:
 @dataclass
 class TrainingConfig:
     qa_assignment_rate: float = 0.05    # per tick chance a low-CSAT agent gets remedial training
-    onboarding_within_days: int = 7     # new hires must finish onboarding this fast
+    onboarding_within_days: int = 7     # mandatory onboarding courses are due this fast
+    mandatory_history_days: int = 30    # window the seeded mandatory assignments are dated across
+    study_start_rate_per_day: float = 0.35  # per simulated day: assigned -> in_progress
+    attempt_rate_per_day: float = 0.40      # per simulated day: an open assignment is scored
+    max_attempts: int = 3                   # failed attempts before a completion is recorded as failed
 
 
 @dataclass
@@ -186,6 +190,10 @@ SCHEMA = (
     # training
     (('training', 'qa_assignment_rate'), ('training', 'qa_assignment_rate')),
     (('training', 'onboarding_within_days'), ('training', 'onboarding_within_days')),
+    (('training', 'mandatory_history_days'), ('training', 'mandatory_history_days')),
+    (('training', 'study_start_rate_per_day'), ('training', 'study_start_rate_per_day')),
+    (('training', 'attempt_rate_per_day'), ('training', 'attempt_rate_per_day')),
+    (('training', 'max_attempts'), ('training', 'max_attempts')),
     # scenarios
     (('scenarios', 'service_outage', 'volume_multiplier'), ('scenarios', 'outage_volume_multiplier')),
     (('scenarios', 'service_outage', 'sentiment_shift'), ('scenarios', 'outage_sentiment_shift')),
