@@ -326,6 +326,15 @@ inventory:
 #
 # Omitting a key keeps its declared default rather than zeroing it — a missing
 # `short_ship_rate` must not become "this vendor never shorts anything".
+#
+# Every department is assigned ONE vendor from the pool of its fulfillment
+# model — the departments in `dsd_departments` draw from the `dsd` vendors, the
+# rest from the `warehouse` vendors — and every configured vendor gets at least
+# one department whenever a pool holds as many departments as vendors
+# (t_b5339905). A vendor with delivery schedules and no SKUs never delivers,
+# which left the DSD and warehouse drops single-vendor downstream. The shipped
+# catalogue is 2 DSD departments over 2 DSD vendors and 9 warehouse departments
+# over 5 warehouse vendors, so every vendor below carries SKUs.
 # ---------------------------------------------------------------------------
 vendors:
   dsd_departments: [Produce, Deli]     # departments a DSD vendor serves

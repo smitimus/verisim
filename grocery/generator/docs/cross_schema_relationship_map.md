@@ -298,6 +298,26 @@ that supplied the goods at the time is recorded nowhere but in those rows — so
 `SEMA-14` scopes each product to the short-ships written since its own last
 assignment and still catches a live write-path error.
 
+**No configured vendor is left with schedules and no SKUs (t_b5339905).** The
+department→vendor draw is independent per department, so on the shipped
+catalogue both DSD departments (Produce, Deli) drew FreshFields Produce: KeHE
+Distributors carried 21 active `inv.supplier_delivery_schedules` rows on
+test/107 and zero SKUs, so no `inv.dsd_deliveries` or `inv.dsd_delivery_items`
+row ever existed against it and the supplier columns downstream of that drop
+were single-valued by construction. The nine warehouse departments likewise
+drew four of the five warehouse vendors, leaving McLane Company with none.
+`plan_supplier_assignments` now enforces COVERAGE: every configured vendor in
+a pool gets at least one department whenever the catalogue holds at least as
+many departments as vendors in that pool. The incumbent / deterministic draw
+stays the preference; an empty vendor then takes one department from the
+vendor holding the most (ties: earliest vendor code; the department moved is
+the first by name). A map that already covers every vendor is left untouched,
+so a restart is still a no-op, and a data dir carrying the old colliding draw
+is repaired on the next boot by moving only the surplus — the re-pointed rows
+move `inv.products.supplier_assigned_at` and `SEMA-14` scopes their history
+accordingly. With fewer departments than vendors, coverage is impossible and
+the preference stands.
+
 | Assertion | Rule |
 |---|---|
 | `SEMA-14` | a short-ship's `supplier_id` is the vendor that supplies that **product** (`inv.products.supplier_id`) — the vendor is derived from the goods, not from the load. Scoped to each product's short-ships **written** since its current vendor was installed (`inv.products.supplier_assigned_at`; see the paragraph above) because the map is current state and history cannot be re-derived |
