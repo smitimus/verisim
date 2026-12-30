@@ -1262,6 +1262,35 @@ channels, one of which it does not use.
 
 SEMA-16 asks whether the EVENT's source matches the vendor's model; this asks
 the upstream question, so the defect is caught before anything reaches a dock.
+
+SCOPED to store-order lines WRITTEN under the vendor assignment that is on
+disk now (t_6dde0c4a). `inv.products.supplier_id` is the product's CURRENT
+vendor and `ordering.store_order_items` records no vendor of its own, so a
+line raised while the shelf was on the warehouse channel cannot be told by
+anything it carries from one raised on a DSD channel. When the 1.3.22 coverage
+repair (t_b5339905) moved Deli from the INACTIVE DSD vendor FRFP — whose
+shelves fall back to warehouse ordering by design, because
+`ordering.check_and_create_orders` skips only an ACTIVE DSD vendor — to the
+ACTIVE DSD vendor KEHE, every pre-existing Deli store-order line joined to
+KEHE and read as SEMA-30: 15,795 rows on test/107 (all order_dt 2026-12-29)
+and 15,826 on prod/109 (87 on 2026-12-28, 15,739 on 2026-12-29), all 45 Deli
+SKUs, written 2026-12-29 11:05 .. 2026-12-30 00:59 — before that boot's
+assignment at 07:15 / 07:20 EST. Those lines were lawful when raised and the
+vendor that supplied them at the time is recorded nowhere, so re-pointing
+them would falsify the attribution, exactly the history SEMA-14 refuses to
+rewrite.
+
+`inv.products.supplier_assigned_at` is when THIS product's current vendor
+became its vendor — the same seam SEMA-14 scopes to: it moves only when the
+seed re-points `supplier_id`, never on a lead-time restatement — so this check
+now asks whether an order line was written under the vendor on disk. The
+clock is `so.created_at`, the row's WRITE instant, not `so.order_dt`, the
+simulated business time: a backfilled order row is written NOW for a
+historical order_dt, so comparing order_dt would exclude every backfilled line
+from the check. A live write-path bug — a wrong-channel order raised under the
+current assignment — is written after that assignment and is still caught, and
+a fresh install has no history to scope out. Measured 2026-12-30 on test/107:
+15,795 offenders unscoped, 0 scoped; on prod/109: 15,826 unscoped, 0 scoped.
         """,
         sql="""
             SELECT soi.order_id, soi.product_id, s.fulfillment_model,
@@ -1273,6 +1302,11 @@ the upstream question, so the defect is caught before anything reaches a dock.
             WHERE s.fulfillment_model = 'dsd'
               AND s.is_active
               AND so.order_dt::date < CURRENT_DATE
+              -- Only lines written under the assignment that is on disk now.
+              -- `created_at`, not `order_dt`: a backfilled order row is written
+              -- now for a historical order_dt, so order_dt would exclude the
+              -- whole backfill window. See the note above.
+              AND so.created_at >= ip.supplier_assigned_at
         """,
     ),
     # t_ec78f608: a rejected claim said nothing about why. `REASON_PAY_PROFILE`

@@ -56,6 +56,7 @@ PAYLOAD_KEYS = {
     "inv_product_id", "product_id", "product_name", "category", "sku",
     "reorder_point", "reorder_qty", "unit_of_measure",
     "supplier_id", "supplier_name", "lead_time_days",
+    "supplier_assigned_at",
 }
 
 
@@ -125,6 +126,31 @@ def test_the_products_route_still_projects_the_name_fallback():
         assert column in projection, (
             f"`/grocery/inventory/products` stopped projecting `{column}`; the "
             "vendor fallback and the lead-time mart both read it")
+
+
+def test_the_products_route_projects_the_assignment_seam_guarded():
+    """`inv.products.supplier_assigned_at` is served so the dbt mirror can scope.
+
+    SEMA-30 (t_6dde0c4a) scopes a store-order line to the product's current
+    vendor assignment, the seam SEMA-14 uses; data-lab's dbt mirror
+    `assert_store_orders_exclude_dsd_vendor_skus` can only apply the same
+    predicate when the raw landzone carries the column. The payload IS that
+    landzone schema, so the route projects it — guarded exactly like
+    `supplier_id`, because `gas-station`/`base` schemas have no vendor layer and
+    an unguarded `42703` would 500 every non-grocery data dir.
+    """
+    body = _route_source(PRODUCTS_SOURCE_PATH)
+    projection = _page_projection(body)
+    assert (
+        '_has_column(industry, "inv", "products", "supplier_assigned_at")' in body
+    ), (
+        "`/grocery/inventory/products` projects `ip.supplier_assigned_at` without "
+        "the `_has_column` probe; the route SQL is shared by every industry and "
+        f"only grocery's schema declares it. Route source was:\n{body}")
+    assert "ip.supplier_assigned_at" in body, (
+        "`/grocery/inventory/products` dropped `ip.supplier_assigned_at`: the "
+        "assignment epoch `SEMA-30` scopes to will not land in `raw_inv.products`, "
+        f"so the dbt mirror cannot mirror the scope. Projection was:\n{projection}")
 
 
 # ---------------------------------------------------------------------------

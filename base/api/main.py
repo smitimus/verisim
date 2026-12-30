@@ -3047,11 +3047,19 @@ def inventory_products(industry: str, limit: int = Query(500, le=2000), offset: 
     # `raw_inv.products` from the payload's keys.
     supplier_id = ("ip.supplier_id, "
                    if _has_column(industry, "inv", "products", "supplier_id") else "")
+    # `supplier_assigned_at` is when this product's CURRENT vendor was installed
+    # (t_b6a60132) — the seam SEMA-14 and SEMA-30 scope their history to
+    # (t_6dde0c4a). Projected so the raw landzone carries it and data-lab's dbt
+    # mirror of SEMA-30 can scope to the same epoch instead of a dated floor.
+    # Guarded like `supplier_id`: only grocery's schema declares the vendor layer.
+    supplier_assigned_at = (
+        "ip.supplier_assigned_at, "
+        if _has_column(industry, "inv", "products", "supplier_assigned_at") else "")
     rows = query(f"""
         SELECT ip.inv_product_id, ip.product_id, p.name AS product_name,
                p.category, p.sku, ip.reorder_point, ip.reorder_qty,
                ip.unit_of_measure, {supplier_id}ip.supplier_name,
-               ip.lead_time_days
+               {supplier_assigned_at}ip.lead_time_days
         FROM inv.products ip
         JOIN pos.products p ON p.product_id = ip.product_id
         ORDER BY p.category, p.name, ip.inv_product_id LIMIT %s OFFSET %s

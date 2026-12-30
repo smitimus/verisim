@@ -270,3 +270,52 @@ def test_the_committed_sql_names_the_same_seam():
     block = text.split('-- [SEMA-14]')[1].split('-- [SEMA-15]')[0]
     assert 'ip.supplier_assigned_at' in block
     assert 'max(updated_at)' not in block
+
+
+# ---------------------------------------------------------------------------
+# 6. The same seam SEMA-30 scopes to, and why the clock is `created_at`
+#    (t_6dde0c4a)
+# ---------------------------------------------------------------------------
+# SEMA-30 joins a store-order line to `inv.products.supplier_id`, which is the
+# product's CURRENT vendor, not the vendor that owned the shelf when the order
+# was raised. The 1.3.22 coverage repair (t_b5339905) moved Deli from the
+# INACTIVE DSD vendor FRFP (whose shelves fall back to warehouse ordering by
+# design) to the ACTIVE DSD vendor KEHE, so every pre-existing Deli store-order
+# line now joined to an active DSD vendor: 15,795 rows on test/107 and 15,826
+# on prod/109, all written before that boot's vendor assignment. Those lines
+# were lawful when raised and the vendor of the time is recorded nowhere, so the
+# assertion scopes to `inv.products.supplier_assigned_at` — the seam SEMA-14
+# already uses — instead of a dated floor that would have to be re-cut on the
+# next coverage repair. Live test on test/107 2026-12-30: 15,795 unscoped,
+# 0 scoped; a wrong-channel order raised under the current assignment is
+# written after the seam and is still caught.
+
+def test_sema30_scopes_to_the_assignment_seam():
+    spec = next(a for a in ASSERTIONS if a.id == 'SEMA-30')
+    assert 'so.created_at >= ip.supplier_assigned_at' in spec.sql, (
+        'SEMA-30 lost its vendor-assignment epoch scope: a pre-existing '
+        'warehouse-fallback order line joins to the CURRENT vendor and reads '
+        'as an active-DSD violation again (15,795 rows on test/107)')
+    assert 'so.order_dt >= ip.supplier_assigned_at' not in spec.sql, (
+        'SEMA-30 must scope on the WRITE clock, not order_dt: a backfilled '
+        'order row is written NOW for a historical order_dt, so an order_dt '
+        'scope would exclude the whole backfill window from the check')
+    # The channel rule it exists to hold is still intact.
+    assert "s.fulfillment_model = 'dsd'" in spec.sql
+    assert 's.is_active' in spec.sql
+    assert 'ordering.store_order_items' in spec.sql
+
+    # The prose names the seam and both cards the scope is justified by.
+    assert 'supplier_assigned_at' in spec.note
+    assert 't_6dde0c4a' in spec.note
+    assert 't_b5339905' in spec.note
+
+
+def test_the_committed_sql_sema30_block_scopes_to_the_same_seam():
+    path = os.path.join(os.path.dirname(__file__), '..', 'sql',
+                        'check_cross_schema_integrity.sql')
+    text = open(path, encoding='utf-8').read()
+    block = text.split('-- [SEMA-30]')[1].split('-- [SEMA-31]')[0]
+    assert 'so.created_at >= ip.supplier_assigned_at' in block
+    assert 'so.order_dt >= ip.supplier_assigned_at' not in block
+    assert 'supplier_assigned_at' in block

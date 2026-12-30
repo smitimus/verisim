@@ -318,6 +318,21 @@ move `inv.products.supplier_assigned_at` and `SEMA-14` scopes their history
 accordingly. With fewer departments than vendors, coverage is impossible and
 the preference stands.
 
+`SEMA-30` scopes to that same seam (t_6dde0c4a). An order line raised while a
+deactivated DSD vendor's shelf was on the warehouse channel (the deactivated
+vendor's SKUs fall back to warehouse ordering by design) records no vendor of
+its own; once the coverage repair moves the department to an ACTIVE DSD vendor,
+the line joins to the new vendor and reads as a DSD-channel violation. On the
+1.3.22 deploy that was 15,795 rows on test/107 and 15,826 on prod/109, all
+Deli, written before the boot's assignment. The check now requires
+`so.created_at >= inv.products.supplier_assigned_at`; the write clock, not
+`order_dt`, so a backfilled order row is still checked, and a wrong-channel
+order raised under the current assignment is still caught. The payload route
+`/{industry}/inventory/products` now also projects
+`inv.products.supplier_assigned_at` (guarded by `_has_column`, like
+`supplier_id`) so the raw landzone carries the same seam and data-lab's dbt
+mirror `assert_store_orders_exclude_dsd_vendor_skus` can apply the same scope.
+
 | Assertion | Rule |
 |---|---|
 | `SEMA-14` | a short-ship's `supplier_id` is the vendor that supplies that **product** (`inv.products.supplier_id`) — the vendor is derived from the goods, not from the load. Scoped to each product's short-ships **written** since its current vendor was installed (`inv.products.supplier_assigned_at`; see the paragraph above) because the map is current state and history cannot be re-derived |
@@ -335,7 +350,7 @@ the preference stands.
 | `SEMA-26` | a DSD delivery lands on a weekday its schedule actually visits |
 | `SEMA-27` | `inv.products.supplier_name` agrees with `inv.suppliers.supplier_name` — the denormalised display copy can never disagree with the row it came from |
 | `SEMA-29` | a DSD delivery's recorded `scheduled_window` is the window its schedule promised (a recorded window cannot contradict the schedule; NULL reads as "no window recorded") |
-| `SEMA-30` | a store order never carries a SKU a DSD vendor delivers direct — the upstream half of `SEMA-16`, checked before the goods reach a dock |
+| `SEMA-30` | a store order never carries a SKU a DSD vendor delivers direct — the upstream half of `SEMA-16`, checked before the goods reach a dock. Scoped to order lines **written** since the product's current vendor was installed (`inv.products.supplier_assigned_at`, the seam `SEMA-14` uses; `so.created_at`, the write clock) because a line raised on the warehouse channel before the coverage repair re-pointed the department joins to the new active-DSD vendor and cannot be attributed to the old one (t_6dde0c4a) |
 | `SEMA-31` | a rejected claim carries the text explaining why the vendor disputed it — `rejection_reason` is the only explanation the analyst deciding whether to escalate ever gets |
 
 **A rejection must say why (t_ec78f608).** `REASON_PAY_PROFILE` pairs each
