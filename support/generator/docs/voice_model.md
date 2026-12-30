@@ -46,9 +46,11 @@ Outbound row shape:
 * `direction = 'outbound'`; `customer_id` is always set; `agent_id` names the
   agent who dialled; `transferred_to_queue_id` is set when a connected callback
   was transferred.
-* `offered_dt` is after the triggering contact's `offered_dt` and is capped at
-  `sim_dt` (never outside the tick window). `queued_dt` carries a short dialer
-  pacing delay (`wait_seconds`), then `ring_dt`, then `connect_dt` / `end_dt`.
+* `offered_dt` is at or after the triggering contact's `offered_dt` — a random
+  60–600 s delay capped at `sim_dt`, so it equals the trigger's when the trigger
+  sits exactly at `sim_dt`, and never falls outside the tick window.
+  `queued_dt` carries a short dialer pacing delay (`wait_seconds`), then
+  `ring_dt`, then `connect_dt` / `end_dt`.
 * **Answered** (`callback_connect_rate`): `connect_dt` non-null, talk/hold/ACW
   modeled like an inbound call, `disposition` is `resolved` or `transferred`.
 * **Not answered**: `connect_dt IS NULL`, `end_dt` is ring-out, `talk_seconds =
@@ -81,13 +83,31 @@ No schema change was required: `support/generator/schema.sql` already declares
   both `inbound` and `outbound`.
 * `mart_support_voice_service_level.calls_inbound` / `calls_outbound` are now
   both non-zero, and `calls_offered = calls_inbound + calls_outbound`.
-* `mart_support_voice_service_level` computes `abandonment_pct`,
-  `avg_speed_of_answer_*` and the resolution rates over **all** offered calls
-  in the (day, queue) row, so outbound callbacks are in those denominators.
-  Outbound adds no abandonment numerator, and a callback's offered→connect time
-  includes the dialer pacing + ring. If data-lab wants an inbound-only queue SLA,
-  filter `direction = 'inbound'` in the mart; the split columns are already
-  there.
+* `mart_support_voice_service_level` mixes both directions in one (day, queue)
+  row, and its columns split into two populations:
+  * **Every offered call** (`count(*)`, inbound + outbound rows):
+    `calls_offered`, `calls_inbound`, `calls_outbound`, `calls_abandoned` /
+    `abandonment_pct` (both numerator and denominator),
+    `avg_speed_of_answer_offered_seconds` / `p80_offered_seconds` (unconnected
+    calls counted as `offered_dt → end_dt`), `avg_queue_wait_seconds` /
+    `p80_queue_wait_seconds`, the talk/hold/ACW/handle averages, and the
+    disposition counts (`calls_resolved`, `calls_follow_up_ticket`,
+    `calls_transferred`, `calls_voicemail`). An **unanswered** outbound callback
+    (`connect_dt IS NULL`, `disposition = 'voicemail'`) is in this population:
+    it adds to `calls_offered` and `calls_voicemail`, widens the
+    `abandonment_pct` denominator without adding a numerator (outbound
+    `abandoned` is always false), and enters
+    `avg_speed_of_answer_offered_seconds` with its ring-out time.
+  * **Connected / answered calls only**: `calls_answered` (`was_connected`),
+    `avg_speed_of_answer_seconds` (over `speed_of_answer_seconds IS NOT NULL`,
+    i.e. connected calls only), and `resolution_pct` / `strict_resolution_pct`
+    (both divided by `calls_answered`). An unanswered callback is **not** in
+    `calls_answered`, `avg_speed_of_answer_seconds` or either resolution rate;
+    only an answered callback (`connect_dt` non-null) is, and its
+    offered→connect time includes the dialer pacing + ring.
+
+  If data-lab wants an inbound-only queue SLA, filter `direction = 'inbound'`
+  in the mart; the split columns are already there.
 * `int_support_interactions.channel_detail` carries `direction` for voice, so
   outbound callbacks are distinguishable in the unioned interaction stream.
   Their `response_seconds` is `connect_dt - offered_dt` when connected and NULL
@@ -97,6 +117,28 @@ No schema change was required: `support/generator/schema.sql` already declares
   in the current intermediate model, matching how an answered inbound voicemail
   is treated. `is_first_contact_resolution` is still `interaction_status =
   'resolved'`, so a voicemail callback is not counted as resolved.
+* `mart_support_agent_scorecard`: outbound callbacks always carry `agent_id`,
+  so through `int_support_interactions` they are agent-attributed and enter the
+  scorecard (`where i.agent_id is not null`). `interactions_handled` and
+  `calls_handled` grow by the callback count; `interactions_resolved` counts
+  every outbound row (`is_resolved` is `resolution_state = 'resolved'`, and
+  voice `resolution_state` is `'abandoned'` only when `abandoned` — so even an
+  unanswered callback counts as resolved there); `avg_response_seconds` gains
+  the short dialer+ring response of answered callbacks; answered callbacks'
+  `handle_seconds` (connect→end) enters `avg_handle_seconds` / `handle_minutes`,
+  while unanswered callbacks have `handle_seconds` NULL. An unanswered callback
+  is **handled but not answered**: `was_answered` is
+  `response_seconds IS NOT NULL` (`speed_of_answer_seconds`, NULL when
+  `connect_dt` is NULL), so `interactions_answered` no longer coincides with
+  `interactions_handled` on rows carrying one. That breaks no test formula —
+  `interactions_abandoned` stays 0 for voice and
+  `assert_support_abandon_rate_definition` still passes — but it makes the
+  "interactions_answered equals interactions_handled on EVERY row … every
+  agent-attributed interaction in this source carries a response timestamp" note
+  stale for voice in two data-lab places
+  (`tests/assert_support_abandon_rate_definition.sql` and the header of
+  `mart_support_agent_scorecard.sql`); Data Dev re-certifies that prose with the
+  mart.
 
 A data-lab follow-up card tracks re-ingesting and baselining the resolved
 `column_profile` findings once the rebuilt image is running.
