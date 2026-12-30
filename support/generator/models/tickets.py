@@ -20,6 +20,7 @@ from faker import Faker
 from psycopg2.extras import execute_values
 
 from config import Config
+from models.hr import CONTACT_DEPARTMENTS
 
 log = logging.getLogger(__name__)
 fake = Faker('en_US')
@@ -78,14 +79,22 @@ REASONS = {
 
 
 def _pick_agent(conn, queue_code, exclude=None):
-    """Skill-based routing: active agent whose skill_groups include the queue."""
+    """Skill-based routing: active agent or team lead whose skill_groups
+    include the queue.
+
+    team_leads are in CONTACT_DEPARTMENTS (models.hr) because they take
+    contacts in the source: the /support/agents/performance endpoint and
+    data-lab's mart_support_agent_scorecard both count department in
+    ('agent','team_lead'). Before t_4b597c40 this pinned department = 'agent'
+    and left all 11 active team leads with zero interactions.
+    """
     with conn.cursor() as cur:
         cur.execute("""
             SELECT employee_id::text FROM hr.employees
-            WHERE status = 'active' AND department = 'agent'
+            WHERE status = 'active' AND department = ANY(%s)
               AND %s = ANY(string_to_array(skill_groups, ','))
             ORDER BY RANDOM() LIMIT 1
-        """, (queue_code,))
+        """, (list(CONTACT_DEPARTMENTS), queue_code))
         row = cur.fetchone()
         return row[0] if row else None
 

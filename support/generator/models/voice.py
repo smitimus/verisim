@@ -28,6 +28,7 @@ from datetime import datetime, timedelta
 from psycopg2.extras import execute_values
 
 from config import Config
+from models.hr import CONTACT_DEPARTMENTS
 
 log = logging.getLogger(__name__)
 
@@ -54,7 +55,7 @@ def generate_calls(conn, cfg: Config, sim_dt: datetime, n_calls: int, ctx,
     if n_calls <= 0 or not queues:
         return 0, 0
 
-    active_agents = [a for a in agents if a['department'] == 'agent']
+    active_agents = [a for a in agents if a['department'] in CONTACT_DEPARTMENTS]
     cust_ids = [c['customer_id'] for c in customers]
     rows = []
     follow_ups = 0
