@@ -98,6 +98,14 @@ queues:
   # direction='outbound' in voice.calls; calls_per_day budgets inbound only.
   callback_rate: 0.35
   callback_connect_rate: 0.55
+  # Ticket first-response facts (t_529c17bb). A ticket only carries
+  # first_response_dt when an agent actually replied: the share of new
+  # agent-assigned tickets answered in the creation touch is
+  # `first_response_rate`; the rest start unanswered and either get a later
+  # lifecycle reply or resolve without one at `unanswered_resolve_rate`
+  # (self-served / duplicate / silent close).
+  first_response_rate: 0.90
+  unanswered_resolve_rate: 0.35
 
 customers:
   initial_customer_count: 2500

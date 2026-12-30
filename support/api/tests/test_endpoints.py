@@ -556,6 +556,61 @@ def test_the_first_boot_backfill_wrote_every_channel(quiesced):
     )
 
 
+def test_tickets_carry_a_real_unanswered_population(quiesced):
+    """first_response_dt is a FACT, not a default (t_529c17bb).
+
+    The lifecycle used to backfill ``first_response_dt`` on every ticket it
+    touched (``COALESCE(t.first_response_dt, created_dt + random()*2h)``), so no
+    ticket the 30-day backfill had resolved stayed unanswered: measured on
+    test/107 2026-12-29 that is 0 of 19,603 tickets, and it made
+    ``mart_support_ticket_sla.tickets_unanswered`` structurally 0 (and
+    ``stg_support_tickets.has_first_response`` constant true).
+
+    This is the form only the built image can assert: a settled 30-day backfill
+    must hold BOTH answered tickets and tickets that never got a reply, and
+    the unanswered ones cannot be only the freshly-created still-open rows —
+    days that are already resolved/closed keep theirs.
+    """
+    rows, total = _walk(quiesced, "/support/tickets", 2000, WINDOW)
+    assert total, "the backfill wrote no tickets — there is nothing to sample"
+    assert len(rows) == total, f"walked {len(rows)} rows but total={total}"
+
+    answered = [r for r in rows if r.get("first_response_dt") is not None]
+    unanswered = [r for r in rows if r.get("first_response_dt") is None]
+    assert answered, "no ticket carries a first_response_dt at all"
+    assert unanswered, (
+        "every one of the %d tickets carries a first_response_dt — the "
+        "generator is answering tickets that never received a reply again "
+        "(t_529c17bb); mart_support_ticket_sla.tickets_unanswered collapses "
+        "to a structural 0" % total
+    )
+    settled = [r for r in unanswered if r.get("status") in ("resolved", "closed")]
+    assert settled, (
+        "unanswered tickets exist only as still-open rows: the lifecycle "
+        "answers them as soon as it touches them, so tickets_unanswered is a "
+        "transient artefact of the newest hour rather than a population "
+        "(%d unanswered, all %s)" % (len(unanswered),
+                                     sorted({r.get("status") for r in unanswered}))
+    )
+    pending_without_response = [
+        r for r in rows
+        if r.get("status") == "pending" and r.get("first_response_dt") is None
+    ]
+    assert not pending_without_response, (
+        "%d pending tickets have no first_response_dt — a pending ticket "
+        "carries a customer-visible agent note, which IS a response"
+        % len(pending_without_response)
+    )
+    early = [
+        r for r in answered
+        if datetime.fromisoformat(r["first_response_dt"])
+        < datetime.fromisoformat(r["created_dt"])
+    ]
+    assert not early, (
+        f"{len(early)} tickets carry a first_response_dt BEFORE created_dt"
+    )
+
+
 # ── t_d2f7dae5: the declared subsets, the clocks, and the columns ────────────
 #
 # Each of these pins a contract data-lab consumes. They are HTTP-level because the

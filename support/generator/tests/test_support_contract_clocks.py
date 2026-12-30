@@ -151,7 +151,8 @@ def test_tickets_resolution_is_the_simulated_instant():
     # the old form: a resolution stamped with the wall clock of the replay
     assert 'THEN NOW() ELSE t.resolved_dt END' not in source
     # sim_dt travels inside the tuple — `execute_values` owns the one %s
-    assert 'AS v(agent, status, qid, touches, id, changed_dt)' in statement
+    # (`responded` travels beside it, last before changed_dt; t_529c17bb)
+    assert 'AS v(agent, status, qid, touches, id, responded, changed_dt)' in statement
     assert re.search(r"\[u \+ \(sim_dt,\) for u in updates\]", source)
 
 

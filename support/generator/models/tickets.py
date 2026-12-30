@@ -141,8 +141,19 @@ def _create_tickets(conn, cfg, sim_dt, n_new, ctx, queues, customers):
         sentiment = _sample_sentiment(ctx)
         priority = _sample_priority(sentiment, qcode)
         agent_id = _pick_agent(conn, qcode)
-        first_resp = sim_dt + timedelta(minutes=random.randint(2, 90)) \
-            if agent_id and random.random() < 0.9 else None
+        # first_response_dt is a FACT about the ticket, not a default. Only the
+        # share of new agent-assigned tickets whose agent actually replies in
+        # the creation touch (cfg.queues.first_response_rate) carry one; the
+        # rest start unanswered with NO customer-visible agent comment, and
+        # the lifecycle may either answer them or resolve them silently. The
+        # card this answers (t_529c17bb) is the old shape: this used to draw a
+        # response for ~90% here AND backfill `COALESCE(first_response_dt,
+        # created_dt + random()*2h)` on every lifecycle touch, so every ticket
+        # ever touched ended up "answered" and tickets_unanswered was
+        # structurally 0 (0 / 19,603 on test/107).
+        responded = bool(agent_id) and random.random() < cfg.queues.first_response_rate
+        first_resp = (sim_dt + timedelta(minutes=random.randint(2, 90))
+                      if responded else None)
 
         ticket_rows.append((
             cust, queue['queue_id'], cat['category_id'] if cat else None,
@@ -174,9 +185,15 @@ def _create_tickets(conn, cfg, sim_dt, n_new, ctx, queues, customers):
                                  False, row[10]))
             if row[3]:  # agent_id
                 action_rows.append((tid, 'assigned', None, row[3], row[3], row[10]))
-                comment_rows.append((tid, 'agent', row[3],
-                                     random.choice(AGENT_ACK), False,
-                                     row[10] + timedelta(minutes=random.randint(1, 15))))
+                if row[11] is not None:
+                    # The acknowledgement IS the first response, so it is
+                    # stamped at first_response_dt — not at an independent
+                    # random minute. A ticket with no response (row[11] None)
+                    # gets no agent comment either: "unanswered" must not be
+                    # contradicted by a customer-visible agent reply.
+                    comment_rows.append((tid, 'agent', row[3],
+                                         random.choice(AGENT_ACK), False,
+                                         row[11]))
             if random.random() < 0.35:  # internal working note
                 note = random.choice(AGENT_ACTION + AGENT_PENDING)
                 note = note.format(ref=f"REF-{random.randint(10000, 99999)}",
@@ -241,27 +258,40 @@ def _advance_lifecycle(conn, cfg, sim_dt, ctx, queues):
       - progress: agent replies, queue moves, escalation, resolution, closure
     Each progression writes comments + audit actions. Bounded per tick so a
     day of ticks reads like a real queue draining.
+
+    first_response_dt is stamped here ONLY on a touch that is a real agent
+    reply — a customer-visible agent note (the pending branch) or an agent
+    resolution comment. Queue moves, escalations and customer push-backs are
+    not replies, and a ticket that still has no reply when it resolves can
+    resolve without one (cfg.queues.unanswered_resolve_rate), which is the
+    unanswered population the SLA mart counts (t_529c17bb).
     """
     touched = 0
     with conn.cursor() as cur:
         cur.execute("""
             SELECT t.ticket_id, t.ticket_number, t.assigned_agent_id, t.status,
                    t.queue_id, t.priority, t.touch_count,
-                   t.created_dt::timestamp AS created_dt, q.code
+                   t.created_dt::timestamp AS created_dt, q.code,
+                   (t.first_response_dt IS NULL) AS awaiting_first_response
             FROM support.tickets t
             JOIN support.queues q ON q.queue_id = t.queue_id
             WHERE t.status IN ('new','open','pending')
               AND t.created_dt < %s
+              -- A creation-time reply is stamped at its own instant;
+              -- nothing may touch the ticket before that reply exists, or the
+              -- first_comment could precede first_response_dt.
+              AND (t.first_response_dt IS NULL OR t.first_response_dt <= %s)
               AND random() < 0.28
             LIMIT 400
-        """, (sim_dt,))
+        """, (sim_dt, sim_dt))
         rows = cur.fetchall()
 
         updates, comments, actions = [], [], []
         queue_by_id = {q['queue_id']: q for q in queues}
         codes = [q['code'] for q in queues]
 
-        for tid, tnum, agent_id, status, qid, priority, touches, created_dt, qcode in rows:
+        for (tid, tnum, agent_id, status, qid, priority, touches, created_dt, qcode,
+             awaiting_first_response) in rows:
             age_h = (sim_dt - created_dt).total_seconds() / 3600
             q = queue_by_id.get(str(qid))
             sla_hours = q['sla_hours'] if q else 24
@@ -272,12 +302,14 @@ def _advance_lifecycle(conn, cfg, sim_dt, ctx, queues):
             r = random.random()
 
             if r < 0.10 * urgency:
-                # queue movement ("movements to different ticket queues")
+                # queue movement ("movements to different ticket queues").
+                # Internal handoff note — NOT a customer-facing response, so
+                # first_response_dt stays NULL for a ticket still awaiting one.
                 new_code = _transfer_target(qcode, codes)
                 tq = _queue_by_code(queues, new_code) or q
                 new_agent = _pick_agent(conn, new_code, exclude=str(agent_id) if agent_id else None)
                 updates.append((str(new_agent) if new_agent else agent_id, 'open',
-                                str(tq['queue_id']), touches + 1, tid))
+                                str(tq['queue_id']), touches + 1, tid, False))
                 actions.append((tid, 'moved', qcode, new_code, agent_id, sim_dt))
                 if new_agent:
                     actions.append((tid, 'reassigned', str(agent_id), new_agent, agent_id, sim_dt))
@@ -286,12 +318,12 @@ def _advance_lifecycle(conn, cfg, sim_dt, ctx, queues):
                                  True, sim_dt))
                 touched += 1
             elif r < 0.14 * urgency:
-                # escalation to escalations queue
+                # escalation to escalations queue — handoff note, not a reply
                 esc = _queue_by_code(queues, 'escalations')
                 new_agent = _pick_agent(conn, 'escalations')
                 reason = random.choice(REASONS['escalations'])
                 updates.append((new_agent, 'open', str(esc['queue_id']),
-                                touches + 1, tid))
+                                touches + 1, tid, False))
                 actions.append((tid, 'escalated', 'high' if priority != 'urgent' else 'urgent',
                                 reason, agent_id, sim_dt))
                 comments.append((tid, 'agent', agent_id,
@@ -299,26 +331,40 @@ def _advance_lifecycle(conn, cfg, sim_dt, ctx, queues):
                                  True, sim_dt))
                 touched += 1
             elif r < 0.22:
-                # back to pending (waiting on something) or customer reply seen
+                # back to pending (waiting on something) or customer reply seen.
+                # The agent note is customer-visible, so this IS the first
+                # response when the ticket had none.
                 note = random.choice(AGENT_PENDING)
-                updates.append((agent_id, 'pending', qid, touches + 1, tid))
+                updates.append((agent_id, 'pending', qid, touches + 1, tid,
+                                agent_id is not None))
                 actions.append((tid, 'status_change', status, 'pending', agent_id, sim_dt))
-                comments.append((tid, 'agent', agent_id, note, False, sim_dt))
+                if agent_id is not None:
+                    comments.append((tid, 'agent', agent_id, note, False, sim_dt))
                 touched += 1
             elif r < 0.30:
-                # customer pushes back
+                # customer pushes back — no agent action, so not a response
                 comments.append((tid, 'customer', None,
                                  random.choice(CUSTOMER_REPLY), False, sim_dt))
-                updates.append((agent_id, 'open', qid, touches + 1, tid))
+                updates.append((agent_id, 'open', qid, touches + 1, tid, False))
                 touched += 1
             elif status == 'pending' or age_h > resolve_hours or r < 0.45 + urgency * 0.4:
-                # resolve (and maybe close) — first-contact resolution vs. longer path
+                # Resolve (and maybe close) — first-contact resolution vs.
+                # longer path. A ticket that STILL has no agent reply can be
+                # resolved without one (self-served / duplicate / silent
+                # close, cfg.queues.unanswered_resolve_rate): that is a real
+                # unanswered outcome, not a missing timestamp, and it must
+                # write no customer-visible agent comment.
+                silent = (awaiting_first_response
+                          and random.random() < cfg.queues.unanswered_resolve_rate)
+                responded = (agent_id is not None) and not silent
                 resolved_dt = sim_dt
                 close_later = random.random() < cfg.queues.reopen_rate
-                updates.append((agent_id, 'resolved', qid, touches + 1, tid))
-                actions.append((tid, 'resolved', status, 'resolved', agent_id, resolved_dt))
-                comments.append((tid, 'agent', agent_id,
-                                 random.choice(AGENT_RESOLVE), False, resolved_dt))
+                updates.append((agent_id, 'resolved', qid, touches + 1, tid, responded))
+                actions.append((tid, 'resolved', status, 'resolved',
+                                agent_id if responded else None, resolved_dt))
+                if responded:
+                    comments.append((tid, 'agent', agent_id,
+                                     random.choice(AGENT_RESOLVE), False, resolved_dt))
                 if not close_later:
                     # auto-close after 48h — handled by the same branch on later ticks
                     pass
@@ -352,7 +398,10 @@ def _advance_lifecycle(conn, cfg, sim_dt, ctx, queues):
             # backfilled ticket, which is why the ticket channel had ZERO surveys
             # during the 14-day measurement window (t_d2f7dae5 items 3 and 5).
             # sim_dt travels inside the tuple because `execute_values` owns the
-            # one `%s` in the statement.
+            # one `%s` in the statement. `responded` travels the same way and
+            # replaces the old unconditional COALESCE: the first_response_dt
+            # stamp is now an event (v.responded) with a timestamp, never a
+            # backfill that every touched ticket picks up.
             execute_values(cur, """
                 UPDATE support.tickets AS t
                 SET assigned_agent_id = v.agent::uuid,
@@ -361,10 +410,12 @@ def _advance_lifecycle(conn, cfg, sim_dt, ctx, queues):
                     touch_count = v.touches,
                     resolved_dt = CASE WHEN v.status = 'resolved' AND t.resolved_dt IS NULL
                                        THEN v.changed_dt ELSE t.resolved_dt END,
-                    first_response_dt = COALESCE(t.first_response_dt, t.created_dt +
-                        (random() * interval '2 hours')),
+                    first_response_dt = CASE WHEN v.responded
+                                              AND t.first_response_dt IS NULL
+                                             THEN v.changed_dt
+                                             ELSE t.first_response_dt END,
                     updated_at = NOW()
-                FROM (VALUES %s) AS v(agent, status, qid, touches, id, changed_dt)
+                FROM (VALUES %s) AS v(agent, status, qid, touches, id, responded, changed_dt)
                 WHERE t.ticket_id = v.id::uuid
             """, [u + (sim_dt,) for u in updates])
         if comments:
