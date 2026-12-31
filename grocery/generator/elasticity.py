@@ -208,6 +208,12 @@ def sample_price_paths(skus: Sequence[Tuple[str, float]], days: int, steps: int,
 
         {'product_id', 'price', 'old_price', 'days_ago', 'market_index'}
 
+    `old_price` is the price the SKU was on BEFORE the change — the point one
+    step OLDER — so ordered by `changed_at` the rows read `old_price =
+    lag(new_price)`, the same convention `maybe_update_product_prices` writes
+    for realtime rows. The oldest point has no predecessor and carries its own
+    price (t_111f0462).
+
     The decomposition is deliberate and is the whole point of the function:
 
         price(t) = current_price * market(t) * own(t)
@@ -254,8 +260,8 @@ def sample_price_paths(skus: Sequence[Tuple[str, float]], days: int, steps: int,
             own[days_ago] = max(0.6, min(
                 1.6, previous * (1.0 + rng_source.gauss(0.0, own_step))))
 
-        # Newest first so the `old_price` of each record is the record that
-        # follows it in time — which is the order `price_history` reads in.
+        # Oldest first — the order of `offsets` above: the last point is
+        # today, the first is the far end of the backfill.
         points = []
         for days_ago in offsets:
             m = market[min(len(market) - 1, days_ago)]
@@ -266,10 +272,21 @@ def sample_price_paths(skus: Sequence[Tuple[str, float]], days: int, steps: int,
                            'market_index': m})
 
         for i, point in enumerate(points):
-            # points[0] is today: its own price IS current_price and its
-            # old_price is the price it came down from.
-            old_price = (points[i + 1]['price'] if i + 1 < len(points)
-                         else point['price'])
+            # `old_price` is the price the SKU was on BEFORE the change — the
+            # point that precedes this one in time, i.e. the OLDER point,
+            # which is `points[i - 1]` because the list is oldest first. That
+            # is how the realtime writer (`maybe_update_product_prices`) emits
+            # every row: old_price is the shelf price it moved away from, so
+            # ordered by `changed_at` the table reads `old_price =
+            # lag(new_price)`. Taking `points[i + 1]` here put the NEWER
+            # point in old_price and inverted the sign of `(new_price -
+            # old_price)` for the whole seeded window (t_111f0462).
+            #
+            # The oldest point has no predecessor inside the window: its own
+            # price is the only "before" it can honestly claim (a change from
+            # itself, exactly how the previous code self-referenced the
+            # newest point).
+            old_price = (points[i - 1]['price'] if i > 0 else point['price'])
             records.append({
                 'product_id': product_id,
                 'price': point['price'],

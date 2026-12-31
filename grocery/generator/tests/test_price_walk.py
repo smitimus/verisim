@@ -40,6 +40,10 @@ WHAT THESE TESTS PIN
    together, so an ad created mid-pass is not priced off the pass-start shelf.
 4. A weekly ad is priced off `reference_price`, so a retro-materialised ad cannot
    advertise a price the shelf never had.
+5. Seeded backfill rows (t_111f0462) carry `old_price` = the price BEFORE the
+   change — the OLDER point — so ordered by `changed_at` the seeded rows and
+   the realtime rows after them read one chain, `old_price = lag(new_price)`
+   (the oldest row has no predecessor and carries its own price).
 """
 import random
 import statistics
@@ -359,3 +363,103 @@ def test_an_ad_prices_off_price_when_a_legacy_row_has_no_reference():
     assert promotions._ad_pivot_price({'price': 3.25, 'current_price': 3.25}) == 3.25
     assert promotions._ad_pivot_price({'reference_price': 2.50, 'current_price': 9.99}) == 2.50
     assert promotions._ad_pivot_price({}) == 1.0
+
+
+# ---------------------------------------------------------------------------
+# 5. The seeded backfill's `old_price` is the price BEFORE the change
+# ---------------------------------------------------------------------------
+
+def _seed_rows(products, cfg):
+    """The `(product_id, old_price, new_price, changed_at)` rows the seed writes."""
+    conn = FakeConn()
+    pos.seed_price_history(conn, cfg, products)
+    return conn.mogrified
+
+
+def _history_by_product(rows):
+    """Group the seeded rows per SKU, ordered by `changed_at` (as the DB reads)."""
+    series = {}
+    for product_id, old_price, new_price, changed_at in rows:
+        series.setdefault(product_id, []).append(
+            (changed_at, float(old_price), float(new_price)))
+    for points in series.values():
+        points.sort(key=lambda point: point[0])
+    return series
+
+
+def test_the_seeded_backfill_chains_old_price_to_the_older_point():
+    """t_111f0462: `old_price` is the price the SKU was on BEFORE the change.
+
+    `sample_price_paths` builds `points` oldest first but took `points[i + 1]`
+    (the NEWER point) as `old_price`, so for the whole seeded window
+    `old_price = lead(new_price)` — the sign of `(new_price - old_price)`
+    inverted. The realtime writer records `old_price = lag(new_price)`; the
+    seeded rows must satisfy the same invariant ordered by `changed_at`.
+    """
+    cfg = Config()
+    random.seed(5)
+    products = _catalogue(n=12, price=8.84)
+    rows = _seed_rows(products, cfg)
+    assert len(rows) > len(products), 'the seed must write the full walk'
+
+    series = _history_by_product(rows)
+    assert len(series) == len(products)
+    for product_id, points in series.items():
+        assert len(points) > 2, product_id
+        # The oldest point has no predecessor inside the window: its own price
+        # is the only "before" it can claim.
+        assert points[0][1] == points[0][2], (
+            'product %s: the oldest seeded point (%s) must carry its own price '
+            'as old_price, got %.2f -> %.2f'
+            % (product_id, points[0][0], points[0][1], points[0][2]))
+        for i in range(1, len(points)):
+            changed_at, old_price, new_price = points[i]
+            previous = points[i - 1][2]
+            assert old_price == pytest.approx(previous), (
+                'product %s at %s: old_price %.2f is not the previous '
+                'new_price %.2f' % (product_id, changed_at, old_price, previous))
+
+
+def test_the_seeded_rows_join_the_realtime_rows_on_one_old_price_chain():
+    """Seeded and realtime rows are one series, not two conventions.
+
+    `changed_at` orders every seeded row (historical midnight stamps) before
+    every realtime row (`NOW()`), and the newest seeded point IS the live
+    shelf price, so the realtime writer's first change records that price as
+    its `old_price`. Concatenated in that order, the two writers' rows must
+    read as ONE chain, `old_price = lag(new_price)` throughout — before
+    t_111f0462 the seeded half chained to the FUTURE point while the realtime
+    half chained to the past, and the seam was the only place they agreed.
+    """
+    cfg = Config()
+    random.seed(7)
+    products = _catalogue(n=40, price=4.00)
+    seeded_rows = _seed_rows(products, cfg)
+    series = _history_by_product(seeded_rows)
+
+    conn = FakeConn()
+    # ~40/14 = 2.9 changes a simulated day across 40 SKUs; 20 simulated days
+    # is plenty of realtime rows without being a slow test.
+    for _ in range(480):
+        pos.maybe_update_product_prices(conn, cfg, products,
+                                        sim_seconds=SECONDS_PER_HOUR)
+    realtime = [(params[0], float(params[1]), float(params[2]))
+                for _sql, params in
+                conn.statements_containing('INSERT INTO pos.price_history')]
+    assert len(realtime) > 10, 'the simulated hours must change several SKUs'
+
+    # Seeded rows sort by their `changed_at`; every realtime row is stamped
+    # later (NOW()), so it appends after them in write order.
+    for product_id, old_price, new_price in realtime:
+        assert product_id in series, 'a realtime row for a SKU the seed never wrote'
+        series[product_id].append((None, old_price, new_price))
+
+    seeded_boundary = {product_id: len(points)
+                       for product_id, points in _history_by_product(seeded_rows).items()}
+    for product_id, points in series.items():
+        for i in range(1, len(points)):
+            old_price, previous = points[i][1], points[i - 1][2]
+            assert abs(old_price - previous) <= 1e-9, (
+                'product %s (seeded rows end at %d): row %d old_price %.2f is '
+                'not the previous new_price %.2f'
+                % (product_id, seeded_boundary[product_id], i, old_price, previous))
