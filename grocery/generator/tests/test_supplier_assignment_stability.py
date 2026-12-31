@@ -319,3 +319,63 @@ def test_the_committed_sql_sema30_block_scopes_to_the_same_seam():
     assert 'so.created_at >= ip.supplier_assigned_at' in block
     assert 'so.order_dt >= ip.supplier_assigned_at' not in block
     assert 'supplier_assigned_at' in block
+
+
+# ---------------------------------------------------------------------------
+# 7. The epoch SEMA-16 scopes to: the ORIGINATING store order (t_d51fc2ca)
+# ---------------------------------------------------------------------------
+# SEMA-30's history has a second event row: the pre-epoch Deli warehouse store
+# orders were received under the new vendor after KEHE became Deli's active
+# DSD vendor, and `record_short_ships` stamped each receiving short-ship with
+# the product's CURRENT vendor (KEHE, dsd) while detected_source stayed
+# 'receiving'. 411 rows on test/107, 246 on prod/109 — 158 / 87 distinct
+# store orders, all written 2026-12-30 00:00 .. 00:59, before the 07:15 / 07:20
+# assignment. SEMA-14's clause (`se.created_at >= ip.supplier_assigned_at`)
+# cannot exclude them: se.created_at is the receiving dock's write instant
+# (20:35), already after the assignment. The scope has to reach the
+# originating store order via se.fulfillment_id ->
+# fulfillment.orders.store_order_id -> ordering.store_orders.created_at. A
+# dsd_delivery short has no fulfillment parent (its CHECK ties that to the
+# source), so its own write clock is the only one there is; an INNER JOIN on
+# the fulfillment parent would silently drop that whole arm.
+# Measured live 2026-12-31: 411 unscoped / 0 scoped on test/107, 246 / 0 on
+# prod/109; a wrong-channel short written under the current assignment is
+# written after the seam and is still caught.
+
+def test_sema16_scopes_to_the_originating_store_order_epoch():
+    spec = next(a for a in ASSERTIONS if a.id == 'SEMA-16')
+    sql = ' '.join(spec.sql.split())
+    assert 'JOIN inv.products ip ON ip.product_id = se.product_id' in sql
+    assert 'LEFT JOIN fulfillment.orders fo ON fo.fulfillment_id = se.fulfillment_id' in sql
+    assert 'LEFT JOIN ordering.store_orders so ON so.order_id = fo.store_order_id' in sql
+    assert 'COALESCE(so.created_at, se.created_at) >= ip.supplier_assigned_at' in sql, (
+        'SEMA-16 lost its vendor-assignment epoch scope through the originating '
+        'store order: the pre-epoch Deli warehouse short-ships join to the '
+        'current active-DSD vendor and read as receiving violations again '
+        '(411 rows on test/107, 246 on prod/109)')
+    assert 'AND se.created_at >= ip.supplier_assigned_at' not in sql, (
+        'SEMA-16 must not scope on the short-ship\'s own write clock alone: '
+        'that is the receiving dock instant (20:35), after the 07:15 vendor '
+        'assignment, so it excludes none of the history it is meant to scope out')
+    # The channel rule it exists to hold is still intact, both arms.
+    assert "s.fulfillment_model = 'dsd'" in sql
+    assert "s.fulfillment_model = 'warehouse'" in sql
+    assert "se.detected_source = 'receiving'" in sql
+    assert "se.detected_source = 'dsd_delivery'" in sql
+    assert 'CURRENT_DATE' in sql
+
+    # The prose names the seam and the cards the scope is justified by.
+    assert 'supplier_assigned_at' in spec.note
+    assert 't_d51fc2ca' in spec.note
+    assert 't_6dde0c4a' in spec.note
+    assert 't_b5339905' in spec.note
+
+
+def test_the_committed_sql_sema16_block_scopes_through_the_store_order():
+    path = os.path.join(os.path.dirname(__file__), '..', 'sql',
+                        'check_cross_schema_integrity.sql')
+    text = open(path, encoding='utf-8').read()
+    block = text.split('-- [SEMA-16]')[1].split('-- [SEMA-17]')[0]
+    assert 'COALESCE(so.created_at, se.created_at) >= ip.supplier_assigned_at' in block
+    assert 'LEFT JOIN ordering.store_orders so' in block
+    assert 'supplier_assigned_at' in block

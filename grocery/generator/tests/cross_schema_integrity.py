@@ -1038,13 +1038,57 @@ written — is still caught.
         id="SEMA-16",
         dimension="semantic_type",
         title="a DSD short-ship must be flagged as detected at a DSD delivery",
+        note="""
+SCOPED to short-ships whose PARENT was written under the vendor assignment
+that is on disk now (t_d51fc2ca, the seam SEMA-14 and SEMA-30 use).
+
+`inv.short_ship_events.supplier_id` records the product's CURRENT vendor at
+the moment the row is written (`record_short_ships` reads
+`inv.products.supplier_id`), so a vendor change between a store order being
+raised and its goods being received re-labels the receipt against the NEW
+vendor. When the 1.3.22 coverage repair (t_b5339905) moved Deli from the
+INACTIVE DSD vendor FRFP — whose shelves fall back to warehouse ordering by
+design — to the ACTIVE DSD vendor KEHE, 158 Deli warehouse store orders had
+already been raised (2026-12-30 00:00:44 .. 00:59:09), before that boot's
+assignment at 07:15:52. Goods from them arrived at the receiving dock at
+20:35:34 .. 23:56:44 and those short-ships took the current vendor (KEHE,
+dsd) while `detected_source` stayed `'receiving'`: 411 rows on test/107 and
+246 on prod/109, all 45 / 44 Deli SKUs across 3 stores. Those orders were
+lawful warehouse-channel orders when raised and the vendor that supplied them
+at the time is recorded nowhere, exactly the history SEMA-30 scopes out
+(t_6dde0c4a).
+
+An epoch clause on the short-ship's own `se.created_at` does NOT exclude
+them: that clock is the receiving dock's write instant (20:35), already AFTER
+the 07:15 assignment. The scope therefore reaches the ORIGINATING store order
+through `se.fulfillment_id -> fulfillment.orders.store_order_id ->
+ordering.store_orders.created_at` and compares that write clock to
+`inv.products.supplier_assigned_at`. A `dsd_delivery` short has no
+fulfillment parent (its CHECK ties that to the source), so its own write
+clock is the only one there is; `COALESCE(so.created_at, se.created_at)`
+selects the parent clock where it exists. A live wrong-channel short — a
+receive of a post-assignment order, or a `dsd_delivery` against a warehouse
+vendor — is written after that assignment and is still caught, and a fresh
+seed has no history to scope out. Measured 2026-12-31 on test/107: 411
+offenders unscoped, 0 scoped; on prod/109: 246 unscoped, 0 scoped.
+""",
         sql="""
             SELECT se.short_ship_id, se.detected_source, s.fulfillment_model
             FROM inv.short_ship_events se
             JOIN inv.suppliers s ON s.supplier_id = se.supplier_id
+            JOIN inv.products ip ON ip.product_id = se.product_id
+            LEFT JOIN fulfillment.orders fo ON fo.fulfillment_id = se.fulfillment_id
+            LEFT JOIN ordering.store_orders so ON so.order_id = fo.store_order_id
             WHERE ((s.fulfillment_model = 'dsd' AND se.detected_source = 'receiving')
                OR (s.fulfillment_model = 'warehouse' AND se.detected_source = 'dsd_delivery'))
               AND se.event_dt::date < CURRENT_DATE
+              -- Only short-ships whose PARENT was written under the vendor
+              -- assignment that is on disk now. A receiving short-ship's parent
+              -- is the originating store order (`created_at`, not its own dock
+              -- write instant, which can postdate a vendor change); a
+              -- dsd_delivery short has no fulfillment parent, so its own write
+              -- clock is the only one there is. See the note above.
+              AND COALESCE(so.created_at, se.created_at) >= ip.supplier_assigned_at
         """,
     ),
     AssertionSpec(

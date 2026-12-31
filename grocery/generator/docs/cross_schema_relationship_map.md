@@ -333,11 +333,27 @@ order raised under the current assignment is still caught. The payload route
 `supplier_id`) so the raw landzone carries the same seam and data-lab's dbt
 mirror `assert_store_orders_exclude_dsd_vendor_skus` can apply the same scope.
 
+`SEMA-16` scopes to that same seam, through the ORIGINATING store order
+(t_d51fc2ca). A receiving short-ship records the product's CURRENT vendor at the
+dock's write instant; when the 1.3.22 coverage repair moved Deli from the
+inactive DSD vendor FRFP to the active DSD vendor KEHE, 158 Deli warehouse store
+orders raised before that boot's assignment (2026-12-30 00:00:44 .. 00:59:09)
+were received under the new epoch and their short-ships took KEHE (`dsd`) while
+`detected_source` stayed `'receiving'` — 411 rows on test/107 and 246 on
+prod/109. The short-ship's own `created_at` is the dock write instant (20:35),
+already after the assignment, so it cannot be the scope; the check reaches the
+originating store order through `se.fulfillment_id ->
+fulfillment.orders.store_order_id -> ordering.store_orders.created_at` and
+compares that to `inv.products.supplier_assigned_at`. A `dsd_delivery` short has
+no fulfillment parent, so its own write clock is the only one there is
+(`COALESCE(so.created_at, se.created_at)`). A wrong-channel short written under
+the current assignment is still caught.
+
 | Assertion | Rule |
 |---|---|
 | `SEMA-14` | a short-ship's `supplier_id` is the vendor that supplies that **product** (`inv.products.supplier_id`) — the vendor is derived from the goods, not from the load. Scoped to each product's short-ships **written** since its current vendor was installed (`inv.products.supplier_assigned_at`; see the paragraph above) because the map is current state and history cannot be re-derived |
 | `SEMA-15` | a short-ship's `quantity_requested` / `quantity_picked` mirror the `fulfillment.items` line it came from |
-| `SEMA-16` | `detected_source` matches the vendor's `fulfillment_model` — a DSD vendor's short is found at the shelf (`dsd_delivery`), a warehouse vendor's at the dock (`receiving`) |
+| `SEMA-16` | `detected_source` matches the vendor's `fulfillment_model` — a DSD vendor's short is found at the shelf (`dsd_delivery`), a warehouse vendor's at the dock (`receiving`). Scoped to the write clock of the short-ship's PARENT since the product's current vendor was installed — a receiving short through its originating store order's `created_at`, a `dsd_delivery` short through its own (`COALESCE(so.created_at, se.created_at) >= inv.products.supplier_assigned_at`; t_d51fc2ca, the seam `SEMA-14`/`SEMA-30` use) |
 | `SEMA-17` | a credit memo exists only against a short-ship flagged `is_creditable` — the vendor's terms decide, not the model's convenience |
 | `SEMA-18` | a memo's vendor, product and location all match the short-ship's |
 | `SEMA-19` | a memo's `credit_quantity` / `credit_amount` are the shortfall and its value — the claim is the shortfall priced at the same unit cost the receipt used for the goods that did arrive |
