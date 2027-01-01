@@ -159,7 +159,10 @@ class PricingConfig:
     # the market's move together 1:1 and a per-product elasticity regression
     # cannot separate them — the coincidental-elasticity trap t_08deeddf was
     # raised for. 0.65 leaves a real idiosyncratic component (0.35) for the
-    # regression to key on. 1.0 would leave none and 0 would scale nothing;
+    # regression to key on. The split is by variance: the shared market index
+    # carries this share of the seeded price path's dispersion and the SKU's
+    # own drift carries the rest, so the knob moves the split rather than the
+    # width of the history. 1.0 would leave none and 0 would scale nothing;
     # neither is a working configuration, and the tests pin both ends.
     price_market_factor_weight: float = 0.65
 

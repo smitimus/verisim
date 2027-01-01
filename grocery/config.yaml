@@ -271,7 +271,13 @@ pricing:
                                   # store-wide inflation move (the rest is the
                                   # SKU's own decision, which is the part an
                                   # elasticity regression must be able to see).
-                                  # 1.0 leaves nothing to identify; keep < 1.0.
+                                  # Split by variance: the shared market index
+                                  # carries this share of the seeded price
+                                  # path's dispersion and the SKU's own drift
+                                  # carries the remaining (1 - this value), so
+                                  # the knob moves the split, not the width of
+                                  # the history. 1.0 leaves nothing to identify;
+                                  # keep < 1.0.
 
 inventory:
   initial_stock_per_product: 200

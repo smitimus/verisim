@@ -30,7 +30,10 @@ What these tests pin:
 7. the price walk that `seed_price_history` writes carries a common market
    factor, so a product's own price change is separable from the market's
    (without it, per-product noise swamps the -0.5x signal and the elasticity
-   is genuinely not estimable from the data);
+   is genuinely not estimable from the data) — and the SKU's own drift it
+   carries is a real backward cumulative walk holding the documented
+   `(1 - price_market_factor_weight)` share of the seeded variance
+   (t_cc3bd1c3);
 8. the online channel uses the same law, so both channels agree on how price
    moves demand;
 9. a degenerate product (zero/negative price, no reference price) cannot make
@@ -46,6 +49,7 @@ costs units, exactly as a real store would experience it.
 """
 import math
 import random
+import statistics
 from datetime import date, datetime
 from unittest.mock import patch
 
@@ -435,6 +439,70 @@ def test_the_seeded_price_walk_has_a_common_market_factor():
             'the walk is market-factor-only, so no per-product elasticity is '
             'recoverable' % ratios
         )
+
+
+def _lag1_autocorr(values):
+    """Sample lag-1 autocorrelation of a series (mean-centred)."""
+    mean = sum(values) / len(values)
+    numerator = sum((values[i] - mean) * (values[i - 1] - mean)
+                    for i in range(1, len(values)))
+    denominator = sum((value - mean) ** 2 for value in values)
+    return numerator / denominator if denominator else float('nan')
+
+
+def test_the_seeded_own_drift_accumulates_and_carries_its_variance_share():
+    """t_cc3bd1c3: `own` is a backward cumulative drift, and it is REAL.
+
+    `sample_price_paths` used `previous = own[min(own)]`, and since every key
+    except the pre-seeded `0` is a positive `days_ago`, `min(own)` was always
+    `0` — so `previous` was always `own[0] = 1.0` and the own drift was
+    i.i.d. noise around 1.0 that never accumulated. Measured on the shipped
+    code: lag-1 autocorrelation of the own deviation mean -0.06 (only ~20% of
+    seeds >= +0.15) and own carrying 0.18% of the log-price variance, where
+    `price_market_factor_weight: 0.65` documents a 35% own share — the part
+    an elasticity regression keys on. Asserted on the RETURNED paths, never
+    on internals.
+    """
+    cfg = Config()
+    weight = cfg.pricing.price_market_factor_weight
+    assert 0.0 < weight < 1.0
+    autocorrelations, own_shares = [], []
+    for seed in range(200):
+        paths = pos.sample_price_paths(
+            [('p1', 100.0)], days=90, steps=12, cfg=cfg,
+            rng=random.Random(seed),
+        )
+        ordered = sorted(paths, key=lambda r: -r['days_ago'])   # oldest first
+        own = [r['price'] / (100.0 * r['market_index']) for r in ordered]
+        autocorrelations.append(_lag1_autocorr(own))
+        log_price = [math.log(r['price']) for r in ordered]
+        log_market = [math.log(r['market_index']) for r in ordered]
+        var_price = statistics.pvariance(log_price)
+        var_residual = statistics.pvariance(
+            [lp - lm for lp, lm in zip(log_price, log_market)])
+        own_shares.append(var_residual / var_price if var_price else 0.0)
+
+    # A backward walk shares each point with the one next to it, so the own
+    # deviation is positively autocorrelated for nearly every seed.
+    positive = sum(1 for ac in autocorrelations if ac >= 0.15)
+    assert positive / len(autocorrelations) >= 0.90, (
+        'own drift does not accumulate: only %d/200 seeds have lag-1 '
+        'autocorrelation >= +0.15 (mean %+.3f)' % (positive,
+                                                   statistics.mean(autocorrelations))
+    )
+    # ...and it carries its documented (1 - weight) share of the seeded
+    # price path's variance: the 65/35 split gives ~35% per SKU (median),
+    # not the 0.18% the never-accumulating code produced.
+    assert statistics.median(own_shares) >= 0.10, (
+        'own carries only %.4f of the log-price variance (median over 200 '
+        'seeds); the configured 65/35 split promises ~%.2f'
+        % (statistics.median(own_shares), 1.0 - weight)
+    )
+    assert statistics.mean(own_shares) >= 0.10, (
+        'own carries only %.4f of the log-price variance (mean over 200 '
+        'seeds); the configured 65/35 split promises ~%.2f'
+        % (statistics.mean(own_shares), 1.0 - weight)
+    )
 
 
 # ---------------------------------------------------------------------------

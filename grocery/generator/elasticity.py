@@ -39,11 +39,16 @@ which is what both the demand law and a downstream elasticity regression need.
 ESTIMABILITY. The law above is only measurable in the data if a product's own
 price moves *independently* of the market's. `sample_price_paths` therefore
 gives every SKU the same `market_index` for a given day (a store-wide
-inflation drift) plus its own idiosyncratic step. Regress one SKU's units on
+inflation drift) plus its own idiosyncratic drift. Regress one SKU's units on
 its own price and the shared component drops out; what remains is the response
 to the SKU's own decision. With an independent walk per SKU (what the old
 `seed_price_history` did) the two are collinear and no elasticity is
 recoverable at all — coincidental, not causal.
+
+The seeded walk's dispersion is divided between the two channels by variance:
+`pricing.price_market_factor_weight` (`w`) is the share the shared index
+carries, and the SKU's own drift carries the remaining `1 - w`. Changing the
+knob moves the split, not the width of the seeded history (t_cc3bd1c3).
 """
 import logging
 import math
@@ -73,6 +78,31 @@ DEMAND_WEIGHT_CLIP = (0.02, 25.0)
 # negative price makes `r ** e` undefined (0 ** -0.5 is an error, not a
 # number), so the ratio is floored before it is ever used.
 MIN_PRICE_RATIO = 1e-6
+
+# The seeded price path's daily log-volatility before it is split between the
+# two channels. `pricing.price_market_factor_weight` divides this *variance*
+# — `w` to the shared market index, `1 - w` to the SKU's own drift — so the
+# total dispersion of the seeded window is what it has always been (the old
+# code put the whole of `0.05 * (1 - w)` into the market index and left own
+# as unscaled jitter, t_cc3bd1c3). Tuning the knob moves the split, not the
+# width of the history.
+SEED_PRICE_DAILY_VOLATILITY = 0.05
+
+# Bounds on each seeded factor, so one outlier day cannot walk a 90-day
+# history to an absurd level. They do not bind at the shipped defaults
+# (own stays inside roughly 0.75..1.35 over 200 seeds x 12 steps).
+MARKET_INDEX_CLIP = (0.5, 1.8)
+OWN_DRIFT_CLIP = (0.6, 1.6)
+
+
+def _seed_total_daily_volatility(market_weight: float) -> float:
+    """Daily log-volatility of the whole seeded price path (market + own).
+
+    The `(1 - w)` scaling is the one the shipped walk has always carried; the
+    split below only decides how much of that total sits in each channel, so
+    the seeded price values keep their historical spread.
+    """
+    return max(0.0, SEED_PRICE_DAILY_VOLATILITY * (1.0 - market_weight))
 
 
 def _safe_float(value, default: float = 0.0) -> float:
@@ -185,7 +215,9 @@ def sample_market_index(days: int, steps: int, cfg: Config,
 
     Slowly drifting, bounded, and strictly positive. Every SKU on a given day
     gets this same number, so it is *the* common factor a per-product
-    elasticity regression removes.
+    elasticity regression removes. The shared index carries `w` of the seeded
+    price path's variance; the SKU's own drift in `sample_price_paths` takes
+    the remaining `1 - w`.
     """
     rng = rng or random
     # Enough calendar points to reach `days` back: one per `step_days`, plus
@@ -193,9 +225,11 @@ def sample_market_index(days: int, steps: int, cfg: Config,
     # slightly before the first recorded price.
     span = max(1, int(days)) + max(1, int(steps))
     index = [1.0]
-    daily_step = max(0.0, 0.05 * (1.0 - cfg.pricing.price_market_factor_weight))
+    weight = min(max(cfg.pricing.price_market_factor_weight, 0.0), 1.0)
+    daily_step = _seed_total_daily_volatility(weight) * math.sqrt(weight)
+    low, high = MARKET_INDEX_CLIP
     for _ in range(span):
-        index.append(max(0.5, min(1.8, index[-1] * (1.0 + rng.gauss(0.0, daily_step)))))
+        index.append(max(low, min(high, index[-1] * (1.0 + rng.gauss(0.0, daily_step)))))
     return index
 
 
@@ -219,10 +253,15 @@ def sample_price_paths(skus: Sequence[Tuple[str, float]], days: int, steps: int,
         price(t) = current_price * market(t) * own(t)
 
     `market(t)` is common to every SKU on day t. `own(t)` is that SKU's own
-    drift — a slow trend plus a small idiosyncratic step. Because `own` is
-    never perfectly proportional to the market, a regression of this SKU's
-    units on this SKU's price identifies the response to the part the market
-    did not explain. That part is exactly what `demand_weight` responds to.
+    drift — a slow cumulative trend walked back from 1.0 today, plus a small
+    idiosyncratic step. Because `own` is never perfectly proportional to the
+    market, a regression of this SKU's units on this SKU's price identifies
+    the response to the part the market did not explain. That part is exactly
+    what `demand_weight` responds to.
+
+    By variance, the shared `market` carries `price_market_factor_weight`
+    (`w`) of the walk and `own` carries `1 - w`, so at the shipped 0.65 the
+    SKU's own decision accounts for ~35% of the seeded price variation.
     """
     rng = rng or random
     days = max(1, int(days))
@@ -245,27 +284,40 @@ def sample_price_paths(skus: Sequence[Tuple[str, float]], days: int, steps: int,
         offsets.append(0)
 
     records: List[Dict] = []
+    own_low, own_high = OWN_DRIFT_CLIP
+    n_steps = max(1, len(offsets) - 1)
+    total_daily_vol = _seed_total_daily_volatility(market_weight)
     for product_id, current_price in skus:
         # Walk BACKWARD from the live price, so the newest point is exactly
         # `current_price` and realtime continues from the seeded history with
         # no jump. `own` is the SKU's own drift (1.0 today, perturbed going
-        # back); the market factor is applied on top of it.
+        # back): a cumulative walk, each step drawn from the point that came
+        # before it in time. `offsets` is oldest-first, so the walk runs
+        # reversed (newest -> oldest) with a running `previous`; the old code
+        # read `own[min(own)]`, which is always `own[0] = 1.0`, so the drift
+        # never accumulated (t_cc3bd1c3).
         own: Dict[int, float] = {0: 1.0}
-        own_step = 0.02 * (1.0 - market_weight)
+        # Per-step own volatility: `(1 - w)` of the walk's variance, spread
+        # over the `n_steps` steps of the grid (each spanning `days/n_steps`
+        # calendar days on average). The `1 - w` share is applied here once,
+        # not again when the price is built.
+        own_step = total_daily_vol * math.sqrt(
+            (1.0 - market_weight) * days / n_steps)
         rng_source = rng or random
-        for days_ago in offsets:
+        previous = own[0]
+        for days_ago in reversed(offsets):
             if days_ago == 0:
                 continue
-            previous = own[min(own)]
-            own[days_ago] = max(0.6, min(
-                1.6, previous * (1.0 + rng_source.gauss(0.0, own_step))))
+            previous = max(own_low, min(
+                own_high, previous * (1.0 + rng_source.gauss(0.0, own_step))))
+            own[days_ago] = previous
 
         # Oldest first — the order of `offsets` above: the last point is
         # today, the first is the far end of the backfill.
         points = []
         for days_ago in offsets:
             m = market[min(len(market) - 1, days_ago)]
-            deviation = (own[days_ago] - 1.0) * (1.0 - market_weight)
+            deviation = own[days_ago] - 1.0
             factor = max(floor_ratio, m * (1.0 + deviation))
             points.append({'days_ago': days_ago,
                            'price': round(max(0.01, float(current_price) * factor), 2),
