@@ -47,8 +47,11 @@ recoverable at all — coincidental, not causal.
 
 The seeded walk's dispersion is divided between the two channels by variance:
 `pricing.price_market_factor_weight` (`w`) is the share the shared index
-carries, and the SKU's own drift carries the remaining `1 - w`. Changing the
-knob moves the split, not the width of the seeded history (t_cc3bd1c3).
+carries, and the SKU's own drift carries the remaining `1 - w`. The walk keeps
+the legacy `SEED_PRICE_DAILY_VOLATILITY * (1 - w)` total scaling, so at a fixed
+knob value — the shipped 0.65 — this split leaves the seeded window's total
+dispersion where it was; tuning the knob changes the total width as well as
+the split (t_cc3bd1c3).
 """
 import logging
 import math
@@ -79,13 +82,15 @@ DEMAND_WEIGHT_CLIP = (0.02, 25.0)
 # number), so the ratio is floored before it is ever used.
 MIN_PRICE_RATIO = 1e-6
 
-# The seeded price path's daily log-volatility before it is split between the
-# two channels. `pricing.price_market_factor_weight` divides this *variance*
-# — `w` to the shared market index, `1 - w` to the SKU's own drift — so the
-# total dispersion of the seeded window is what it has always been (the old
-# code put the whole of `0.05 * (1 - w)` into the market index and left own
-# as unscaled jitter, t_cc3bd1c3). Tuning the knob moves the split, not the
-# width of the history.
+# Base multiplier for the seeded price path's daily log-volatility. It is NOT
+# the quantity the two channels split: `_seed_total_daily_volatility` first
+# applies the legacy `(1 - market_weight)` scaling, and
+# `price_market_factor_weight` then divides that total's *variance* — `w` to
+# the shared market index, `1 - w` to the SKU's own drift. At the shipped 0.65
+# the total is the `0.05 * (1 - w)` the old code put wholly in the market
+# index (it left own as unscaled jitter, t_cc3bd1c3), so the seeded window's
+# dispersion is what it has always been; the knob still scales that total
+# through `(1 - w)`, so moving it changes the width as well as the split.
 SEED_PRICE_DAILY_VOLATILITY = 0.05
 
 # Bounds on each seeded factor, so one outlier day cannot walk a 90-day
@@ -100,7 +105,8 @@ def _seed_total_daily_volatility(market_weight: float) -> float:
 
     The `(1 - w)` scaling is the one the shipped walk has always carried; the
     split below only decides how much of that total sits in each channel, so
-    the seeded price values keep their historical spread.
+    at any fixed knob value the seeded price values keep their historical
+    spread (the knob itself still scales this total through `(1 - w)`).
     """
     return max(0.0, SEED_PRICE_DAILY_VOLATILITY * (1.0 - market_weight))
 

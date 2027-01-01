@@ -273,10 +273,13 @@ pricing:
                                   # elasticity regression must be able to see).
                                   # Split by variance: the shared market index
                                   # carries this share of the seeded price
-                                  # path's dispersion and the SKU's own drift
-                                  # carries the remaining (1 - this value), so
-                                  # the knob moves the split, not the width of
-                                  # the history. 1.0 leaves nothing to identify;
+                                  # path's variance and the SKU's own drift
+                                  # carries the remaining (1 - this value),
+                                  # over the legacy 0.05 * (1 - this value)
+                                  # total width — a fixed knob keeps the
+                                  # seeded window's total dispersion unchanged,
+                                  # while tuning it rescales the width too.
+                                  # 1.0 leaves nothing to identify;
                                   # keep < 1.0.
 
 inventory:
